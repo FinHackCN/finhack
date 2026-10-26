@@ -1687,7 +1687,7 @@ class DataCenter:
 
         # 双重保险：过滤可能超过回测时间的数据
         if hasattr(result, 'index') and hasattr(result.index, 'names') and 'time' in getattr(result.index, 'names', []):
-            filtered = self._filter_future_data(result, backtest_time)
+            filtered = self._filter_future_data(result, backtest_time, freq=freq)
             if filtered.empty and not result.empty:
                 logger.warning(f"[get_quotes] 过滤后数据为空！原始shape={result.shape}, backtest_time={backtest_time}")
             # 【性能诊断】记录耗时
@@ -2354,7 +2354,7 @@ class DataCenter:
             # 【性能优化】改为debug级别，避免高频IO
             logger.debug(f"[DataCenter] 从缓存获取数据: shape={cached_result.shape}")
             # 仍然需要过滤未来数据
-            filtered = self._filter_future_data(cached_result, backtest_time)
+            filtered = self._filter_future_data(cached_result, backtest_time, freq=freq)
             logger.debug(f"[缓存] get_klines缓存命中: {len(filtered)}行")
             # 【性能诊断】
             _dt = _time.perf_counter() - _t0
@@ -2394,7 +2394,7 @@ class DataCenter:
                         sliced = daily_result
 
                     if not sliced.empty:
-                        filtered = self._filter_future_data(sliced, backtest_time)
+                        filtered = self._filter_future_data(sliced, backtest_time, freq=freq)
                         # 【性能诊断】
                         _dt = _time.perf_counter() - _t0
                         _key = 'get_klines(daily_cache)'
@@ -2448,7 +2448,7 @@ class DataCenter:
             self._write_back_to_cache(result, market, freq)
 
         # 双重保险：过滤可能超过回测时间的数据
-        filtered = self._filter_future_data(result, backtest_time)
+        filtered = self._filter_future_data(result, backtest_time, freq=freq)
         if filtered.empty and not result.empty:
             # 盘前场景：所有加载数据都在backtest_time之后（如09:20查询，数据从09:30开始）
             # 尝试回溯加载前一个交易日的数据
@@ -2464,7 +2464,7 @@ class DataCenter:
                     # 【O1优化】盘前回退数据也写回缓存
                     if not retry_result.empty:
                         self._write_back_to_cache(retry_result, market, freq)
-                    retry_filtered = self._filter_future_data(retry_result, backtest_time)
+                    retry_filtered = self._filter_future_data(retry_result, backtest_time, freq=freq)
                     if not retry_filtered.empty:
                         logger.info(f"[get_klines] 盘前回退成功: 获取到{len(retry_filtered)}行历史K线")
                         _record_klines_perf()
@@ -2589,7 +2589,7 @@ class DataCenter:
         # 防未来函数: 按 backtest_time 过滤(因子同样可能含当期/未来值, 如当日收盘才计算的因子)
         backtest_time = self._get_backtest_time()
         if backtest_time is not None and result is not None and not result.empty:
-            result = self._filter_future_data(result, backtest_time)
+            result = self._filter_future_data(result, backtest_time, freq=freq)
         return result
     
     def get_trading_calendar(self, market: str = None, start_date=None, end_date=None, **kwargs) -> List[date]:
@@ -2724,16 +2724,45 @@ class DataCenter:
 
         return min(t1, t2)
 
-    def _filter_future_data(self, df: pd.DataFrame, backtest_time: Optional[datetime]) -> pd.DataFrame:
+    def _get_daily_close_time(self) -> Optional[str]:
+        """获取当前市场的日线收盘时刻（'HH:MM:SS'），用于日线收盘守卫。
+
+        来源：MARKET_CONFIG[market]['daily_close_time']（cn 15:00 / hk、us 16:00 /
+        crypto 23:59:59）。取不到时返回 None（不启用守卫，保持旧行为）。
+        """
+        cached = getattr(self, '_daily_close_time_cache', None)
+        if cached is not None:
+            return cached if cached != '' else None
+        close_t = None
+        try:
+            from finhack.library.market_context import get_market_config
+            market = self._get_market_from_context()
+            if market:
+                val = get_market_config(market).get('daily_close_time')
+                if val:
+                    close_t = str(val)
+                    if len(close_t) == 5:  # 'HH:MM' -> 'HH:MM:SS'
+                        close_t += ':00'
+        except Exception as e:
+            logger.debug(f"[时间约束] 获取日线收盘时刻失败: {e}")
+        self._daily_close_time_cache = close_t or ''
+        return close_t
+
+    def _filter_future_data(self, df: pd.DataFrame, backtest_time: Optional[datetime],
+                            freq: str = None) -> pd.DataFrame:
         """过滤超过回测时间的数据（防止未来函数）
 
         注意：
         - 对于 get_klines 返回的 MultiIndex(time, symbol) 数据，进行时间过滤
         - 对于 get_quotes 返回的 index=symbol 数据，跳过过滤（无时间维度）
+        - 日线(freq=*d)额外施加"收盘前当日bar不可见"守卫：当日bar在回测时刻
+          未过市场收盘时刻(daily_close_time)前视为未来数据。撮合/收盘事件
+          发生在收盘时刻之后，仍可见当日bar，保持"当日收盘价成交"语义。
 
         Args:
             df: 数据DataFrame
             backtest_time: 回测当前时间
+            freq: 数据频率（日线时启用收盘守卫）
 
         Returns:
             过滤后的DataFrame
@@ -2805,10 +2834,28 @@ class DataCenter:
         valid_time_mask = time_index.notna()
         # 严格小于: 不返回 backtest_time 当根 bar(防未来函数)。
         # 1m: 策略在分钟M只能看到≤M-1的数据, 当根M的收盘价要到M+1才可见(配合撮合1分钟延迟)。
-        # 注: 1d bar时间戳为当日00:00, 严格<对1d日内(如14:50)仍会含当日bar(00:00<14:50),
-        #     1d未来函数需另行通过"日线bar按收盘时刻打时间戳"解决(设计变更, 暂未实施)。
         price_filter_mask = time_index < backtest_time_dt
         mask = valid_time_mask & price_filter_mask
+
+        # 日线收盘守卫：当日 bar 在回测时刻未过市场收盘时刻前不可见。
+        # 此前严格<对 1d 无效（bar时间戳为开盘时刻，盘中任意时刻都<回测时刻），
+        # 策略 09:35 即可看到当日 close 并以此成交——引擎级未来函数（bugverify v1 实锤）。
+        if freq and str(freq).endswith('d'):
+            close_t = self._get_daily_close_time()
+            if close_t:
+                bt_t = backtest_time_dt.strftime('%H:%M:%S')
+                if bt_t < close_t:
+                    # 收盘事件窗口容差：部分市场（如 hk）的日线撮合事件挂在
+                    # 收盘时刻前一分钟（15:59 vs 16:00），距收盘 ≤60s 视为收盘后放行
+                    _delta = (pd.Timestamp(f'2000-01-01 {close_t}')
+                              - pd.Timestamp(f'2000-01-01 {bt_t}'))
+                    in_close_window = _delta <= pd.Timedelta(seconds=60)
+                    if not in_close_window:
+                        same_day = time_index.normalize() == backtest_time_dt.normalize()
+                        if same_day.any():
+                            mask = mask & ~same_day
+                            logger.debug(f"[时间约束] 日线收盘守卫: 回测时刻{bt_t}早于收盘{close_t}，"
+                                        f"过滤当日bar {int(same_day.sum())}条")
         filtered = df[mask]
 
         # 记录被过滤的数据量

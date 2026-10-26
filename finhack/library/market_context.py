@@ -34,6 +34,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 1, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '15:00',
         'benchmark': '000300.SH', 'industry': 'astock', 'adapter': 'CnStockMarketAdapter',
     },
     # —— 中国基金/ETF ——
@@ -44,6 +45,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 1, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '15:00',
         'benchmark': 'skip', 'industry': 'skip', 'adapter': 'CnFundMarketAdapter',
     },
     # —— 中国指数（沿用 cn_stock 规则）——
@@ -54,6 +56,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 1, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '15:00',
         'benchmark': 'skip', 'industry': 'skip', 'adapter': 'CnStockMarketAdapter',
     },
     # —— 中国可转债（沿用 cn_stock 规则）——
@@ -64,6 +67,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 0, 'lot_size': 10,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '15:00',
         'benchmark': 'skip', 'industry': 'skip', 'adapter': 'CnStockMarketAdapter',
     },
     # —— 中国期货 ——
@@ -74,6 +78,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': True, 'margin_ratio': 0.12, 'has_funding_rate': False, 'funding': None,
         'has_delivery': True, 'tick_size_source': 'cn_future',
+        'daily_close_time': '15:00',
         'benchmark': 'skip', 'industry': 'skip', 'adapter': 'CnFutureMarketAdapter',
     },
     # —— 港股 ——
@@ -85,6 +90,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 0, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '16:00',
         'benchmark': 'HSI', 'industry': 'skip', 'adapter': 'HKStockMarketAdapter',
     },
     # —— 美股 ——
@@ -96,6 +102,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '16:00',
         'benchmark': 'SPX', 'industry': 'skip', 'adapter': 'USStockMarketAdapter',
     },
     # —— 加密现货 ——
@@ -106,6 +113,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '23:59:59',
         'benchmark': 'BTC', 'industry': 'skip', 'adapter': 'GlobalCryptoSpotMarketAdapter',
     },
     # —— 加密永续合约 ——
@@ -117,6 +125,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         'is_derivatives': True, 'margin_ratio': 0.10, 'has_funding_rate': True,
         'funding': {'mode': 'fixed', 'rate': 0.0001, 'interval_hours': 8},
         'has_delivery': False, 'tick_size_source': 'none',
+        'daily_close_time': '23:59:59',
         'benchmark': 'BTC', 'industry': 'skip', 'adapter': 'GlobalCryptoSwapMarketAdapter',
     },
 }
@@ -128,6 +137,7 @@ _DEFAULT = {
     'fees': _fees(), 't_plus': 0, 'lot_size': 1,
     'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
     'has_delivery': False, 'tick_size_source': 'none',
+    'daily_close_time': '15:00',
     'benchmark': 'skip', 'industry': 'skip', 'adapter': None,
 }
 
