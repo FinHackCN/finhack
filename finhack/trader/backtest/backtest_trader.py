@@ -1,4 +1,3 @@
-import asyncio
 import importlib.util
 import os
 import json
@@ -694,103 +693,23 @@ class PriceRelatedSlippage:
             return []
     
     def place_order_sync(self, adapter_id, symbol, side, order_type, volume, price=None, **kwargs):
-        """同步下单方法"""
+        """同步下单方法（薄壳：统一转调 TradeCenter.place_order_sync 核心下单链）。
+
+        核心链含：参数归一化(枚举安全) → 数量校验 → T+1 → 构造订单(市价固定价)
+        → validate_order_sync(做空准入/退市停牌/交割月/涨跌停/资金冻结) → 入列。
+        下单逻辑请勿在本层另起并行实现——历史上 async 双轨即因验证链分叉漏修。
+        """
+        if hasattr(self.engine, 'trade_center'):
+            return self.engine.trade_center.place_order_sync(
+                symbol, side, order_type, volume, price=price, **kwargs)
+        # 无 trade_center 的模拟下单路径（非回测引擎场景）
         try:
-            # 字符串到枚举的转换
-            # 注意：Side 是 str 子类枚举，isinstance(side, str) 对枚举成员也为 True，
-            # 必须排除枚举，否则 SHORT_OPEN/SHORT_CLOSE 会被折叠成 SELL
-            # （实测后果：期货平空单被转成 SELL 再触发"无多头转开空"，平空变加空）
-            if isinstance(side, str) and not isinstance(side, Side):
-                side = Side.BUY if side.upper() == 'BUY' else Side.SELL
-            if isinstance(order_type, str):
-                if order_type.upper() == 'MARKET':
-                    order_type = OrderType.MARKET
-                elif order_type.upper() == 'LIMIT':
-                    order_type = OrderType.LIMIT
-                else:
-                    order_type = OrderType.LIMIT  # 默认为限价单
-
-            # 订单数量校验
-            if volume is None or volume <= 0:
-                bt_time = self.context.get('current_dt')
-                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-                Log.logger.warning(f"[{time_str}] 订单数量无效({volume})，已拒绝: {symbol}")
-                return None
-
-            # T+1检查：仅在T+1市场中，卖出时验证可用持仓是否充足
-            if side == Side.SELL and hasattr(self.engine, 'trade_center'):
-                if self.engine.trade_center._is_t_plus_one():
-                    position = self.engine.trade_center.positions.get(symbol)
-                    available_volume = position.available_volume if position else 0
-                    if available_volume < volume:
-                        bt_time = self.context.get('current_dt')
-                        time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-                        Log.logger.warning(
-                            f"[{time_str}] T+1规则拦截: {symbol} 卖出{volume}股被拒绝，"
-                            f"可用{available_volume}股(含T+1冻结)"
-                        )
-                        return None
-
-            # 调用TradeCenter的下单方法
-            if hasattr(self.engine, 'trade_center'):
-                # 创建订单对象并添加到TradeCenter
-                from datetime import datetime
-                import uuid
-                order_id = f"order_{symbol}_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
-
-                # 对于市价单，获取并固定当前价格
-                market_price = None
-                if order_type == OrderType.MARKET:
-                    current_price = self.engine.trade_center._get_price_from_datacenter(symbol)
-                    if current_price and current_price > 0:
-                        market_price = current_price
-                        Log.logger.debug(f"市价单固定价格: {symbol} = {market_price:.2f}")
-
-                # 创建订单
-                order = Order(
-                    account_id=self.context['account']['account_id'],
-                    symbol=symbol,
-                    side=side,
-                    order_type=order_type,
-                    volume=volume,
-                    order_id=order_id,
-                    price=price,
-                    status=OrderStatus.PENDING_NEW,
-                    created_time=self.context.get('current_dt', datetime.now()),
-                    market_price=market_price  # 市价单的固定成交价
-                )
-
-                # 订单验证（资金充足性、交割月、持仓充足性等）
-                if hasattr(self.engine.trade_center, 'validate_order_sync'):
-                    if not self.engine.trade_center.validate_order_sync(order):
-                        bt_time = self.context.get('current_dt')
-                        time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-                        Log.logger.warning(f"[{time_str}] 订单验证未通过，已拒绝: {symbol} {side.value} {volume}")
-                        return None
-
-                # 添加到订单列表
-                self.engine.trade_center.orders[order_id] = order
-                self.engine.trade_center.active_orders[order_id] = order  # 同时添加到活跃订单
-                order.status = OrderStatus.NEW
-
-                # 格式化价格显示
-                price_str = "市价" if price is None else f"{price:.2f}"
-                # 获取回测时间
-                bt_time = self.context.get('current_dt')
-                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-                Log.logger.info(f"[{time_str}] 下单成功: {symbol} {side.value} {order_type.value} 数量:{volume} 价格:{price_str} | 活跃订单数: {len(self.engine.trade_center.active_orders)}")
-                return order_id
-            else:
-                bt_time = self.context.get('current_dt')
-                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-                Log.logger.debug(f"[{time_str}] 模拟下单: {symbol} {side} {order_type} 数量:{volume} 价格:{price}")
-                return f"order_{symbol}_{int(datetime.now().timestamp())}"
+            Log.logger.debug(f"模拟下单: {symbol} {side} {order_type} 数量:{volume} 价格:{price}")
+            return f"order_{symbol}_{int(datetime.now().timestamp())}"
         except Exception as e:
-            bt_time = self.context.get('current_dt')
-            time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
-            Log.logger.error(f"[{time_str}] 下单失败: {e}")
+            Log.logger.error(f"下单失败: {e}")
             return None
-    
+
     def cancel_order_sync(self, adapter_id, order_id, **kwargs):
         """同步撤单方法"""
         try:

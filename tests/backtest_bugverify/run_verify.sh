@@ -1,6 +1,6 @@
 #!/bin/bash
 # 回测 bug 验证套件 runner
-# 用法: ./run_verify.sh [v1|v2|v3|v3b|v4|v5|v6|v7|all]
+# 用法: ./run_verify.sh [v1|v2|v3|v3b|v4|v5|v6|v7|v8|all]
 set -u
 FINHACK=/root/anaconda3/envs/finhack-dev/bin/finhack
 PROJ=/mnt/ssd2/finhack-dev/demo_project
@@ -27,6 +27,7 @@ case "${1:-all}" in
   v5) run v5 market=cn_future start_time=2026-02-02 end_time=2026-02-06 freq=1d strategy=v5_shortclose_limit cash=200000 ;;
   v6) run v6 market=hk_stock start_time=2024-05-06 end_time=2024-05-14 freq=1d strategy=v6_hk_div cash=100000 ;;
   v7) run v7 market=cn_future start_time=2026-02-02 end_time=2026-02-10 freq=1d strategy=v7_mtm cash=200000 ;;
+  v8) run v8 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v8_order_value cash=100000 ;;
   all)
     run v1 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v1_lookahead cash=100000
     run v2 market=cn_stock start_time=2024-02-01 end_time=2024-02-07 freq=1d strategy=v2_limitdown cash=100000
@@ -36,6 +37,7 @@ case "${1:-all}" in
     run v3b market=cn_future start_time=2026-02-02 end_time=2026-02-05 freq=1d strategy=v3b_fee_today cash=200000
     run v5 market=cn_future start_time=2026-02-02 end_time=2026-02-06 freq=1d strategy=v5_shortclose_limit cash=200000
     run v7 market=cn_future start_time=2026-02-02 end_time=2026-02-10 freq=1d strategy=v7_mtm cash=200000
+    run v8 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v8_order_value cash=100000
     ;;
   *) echo "unknown $1"; exit 1;;
 esac

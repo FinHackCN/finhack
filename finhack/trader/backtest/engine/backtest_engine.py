@@ -5,7 +5,6 @@
 （策略调度由 EventCenter 的 scheduled_tasks + _handle_on_time_sync 驱动）
 """
 
-import asyncio
 import os
 import pickle
 from datetime import datetime, timedelta, date
@@ -561,86 +560,98 @@ class TradeCenter:
             
         return trades
         
-    async def place_order(self, adapter_id: str, symbol: str, side: Side, 
-                         order_type: OrderType, volume: float, price: Optional[float] = None,
-                         **kwargs) -> str:
-        """下单"""
-        # 生成订单ID
-        order_id = f"order_{self.order_id_counter:06d}"
-        self.order_id_counter += 1
-        
-        # 创建订单对象
-        order = Order(
-            account_id=self.account.account_id,
-            symbol=symbol,
-            side=side,
-            order_type=order_type,
-            volume=volume,
-            order_id=order_id,
-            price=price,
-            status=OrderStatus.PENDING_NEW,
-            created_time=self.context.get('current_dt', datetime.now())
-        )
-        
-        # 验证订单
-        if not await self._validate_order(order):
-            order.status = OrderStatus.REJECTED
-            order.rejected_reason = "订单验证失败"
-            Log.logger.warning(f"订单被拒绝: {order_id} - {order.rejected_reason}")
+    def place_order_sync(self, symbol: str, side, order_type, volume, price=None, **kwargs) -> Optional[str]:
+        """同步下单核心：参数归一化 → T+1 检查 → 构造订单(市价固定价) → validate_order_sync → 入列。
+
+        所有策略下单路径（order_buy/sell/short/close_short 与 order_value/order_volume）
+        统一经由本方法，保证验证链唯一（做空准入/退市停牌/交割月/涨跌停/资金冻结
+        全在 validate_order_sync 生效）。历史上的 async 双轨（place_order/_validate_order，
+        验证较弱）已删除，勿再引入并行下单入口。
+        """
+        try:
+            # 字符串到枚举的转换
+            # 注意：Side 是 str 子类枚举，isinstance(side, str) 对枚举成员也为 True，
+            # 必须排除枚举，否则 SHORT_OPEN/SHORT_CLOSE 会被折叠成 SELL
+            # （实测后果：期货平空单被转成 SELL 再触发"无多头转开空"，平空变加空）
+            if isinstance(side, str) and not isinstance(side, Side):
+                side = Side.BUY if side.upper() == 'BUY' else Side.SELL
+            if isinstance(order_type, str):
+                if order_type.upper() == 'MARKET':
+                    order_type = OrderType.MARKET
+                elif order_type.upper() == 'LIMIT':
+                    order_type = OrderType.LIMIT
+                else:
+                    order_type = OrderType.LIMIT  # 默认为限价单
+
+            # 订单数量校验
+            if volume is None or volume <= 0:
+                bt_time = self.context.get('current_dt')
+                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                Log.logger.warning(f"[{time_str}] 订单数量无效({volume})，已拒绝: {symbol}")
+                return None
+
+            # T+1检查：仅在T+1市场中，卖出时验证可用持仓是否充足
+            if side == Side.SELL and self._is_t_plus_one():
+                position = self.positions.get(symbol)
+                available_volume = position.available_volume if position else 0
+                if available_volume < volume:
+                    bt_time = self.context.get('current_dt')
+                    time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                    Log.logger.warning(
+                        f"[{time_str}] T+1规则拦截: {symbol} 卖出{volume}股被拒绝，"
+                        f"可用{available_volume}股(含T+1冻结)"
+                    )
+                    return None
+
+            import uuid
+            order_id = f"order_{symbol}_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
+
+            # 对于市价单，获取并固定当前价格
+            market_price = None
+            if order_type == OrderType.MARKET:
+                current_price = self._get_price_from_datacenter(symbol)
+                if current_price and current_price > 0:
+                    market_price = current_price
+                    Log.logger.debug(f"市价单固定价格: {symbol} = {market_price:.2f}")
+
+            # 创建订单
+            order = Order(
+                account_id=self.account.account_id,
+                symbol=symbol,
+                side=side,
+                order_type=order_type,
+                volume=volume,
+                order_id=order_id,
+                price=price,
+                status=OrderStatus.PENDING_NEW,
+                created_time=self.context.get('current_dt', datetime.now()),
+                market_price=market_price  # 市价单的固定成交价
+            )
+
+            # 订单验证（资金充足性、交割月、持仓充足性等）
+            if not self.validate_order_sync(order):
+                bt_time = self.context.get('current_dt')
+                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                Log.logger.warning(f"[{time_str}] 订单验证未通过，已拒绝: {symbol} {side.value} {volume}")
+                return None
+
+            # 添加到订单列表
+            self.orders[order_id] = order
+            self.active_orders[order_id] = order  # 同时添加到活跃订单
+            order.status = OrderStatus.NEW
+
+            # 格式化价格显示
+            price_str = "市价" if price is None else f"{price:.2f}"
+            bt_time = self.context.get('current_dt')
+            time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+            Log.logger.info(f"[{time_str}] 下单成功: {symbol} {side.value} {order_type.value} 数量:{volume} 价格:{price_str} | 活跃订单数: {len(self.active_orders)}")
+            return order_id
+        except Exception as e:
+            bt_time = self.context.get('current_dt')
+            time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+            Log.logger.error(f"[{time_str}] 下单失败: {e}")
             return None
-            
-        # 添加到订单列表
-        self.orders[order_id] = order
-        self.active_orders[order_id] = order  # 同时添加到活跃订单
-        order.status = OrderStatus.NEW
 
-        # 发布订单提交事件
-        if self.event_center:
-            self.event_center.publish_order_event(
-                event_type=EventTypeEnum.ORDER_SUBMISSION,
-                order_data={
-                    "order_id": order_id,
-                    "symbol": symbol,
-                    "side": side.value if hasattr(side, 'value') else str(side),
-                    "volume": volume,
-                    "price": price
-                }
-            )
-
-        Log.logger.info(f"订单提交成功: {order_id} {symbol} {side} {volume}@{price}")
-        return order_id
-        
-    async def cancel_order(self, adapter_id: str, order_id: str, **kwargs) -> bool:
-        """撤单"""
-        if order_id not in self.orders:
-            Log.logger.warning(f"订单不存在: {order_id}")
-            return False
-            
-        order = self.orders[order_id]
-        if order.status in [OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED]:
-            Log.logger.warning(f"订单状态不允许撤销: {order_id} {order.status}")
-            return False
-            
-        order.status = OrderStatus.CANCELLED
-        order.updated_time = self.context.get('current_dt', datetime.now())
-
-        # 发布订单撤销事件
-        if self.event_center:
-            self.event_center.publish_order_event(
-                event_type=EventTypeEnum.ORDER_CANCELLATION,
-                order_data={
-                    "order_id": order_id,
-                    "symbol": order.symbol
-                }
-            )
-
-        # 从活跃订单中移除
-        if order_id in self.active_orders:
-            del self.active_orders[order_id]
-
-        Log.logger.info(f"订单撤销成功: {order_id}")
-        return True
-        
     def try_match_orders(self, event):
         """尝试撮合订单（事件驱动接口）
 
@@ -699,202 +710,6 @@ class TradeCenter:
         if market_data:
             self.try_match_orders_sync(market_data)
             
-    async def _execute_trade(self, order: Order, price: float, trade_time: datetime):
-        """执行交易"""
-        # 应用滑点
-        slip_price = self._apply_slippage(price, order.side, order.symbol)
-        
-        # 计算手续费和税费
-        trade_amount = order.volume * slip_price
-        commission = self._calculate_commission(trade_amount, order.side)
-        tax = self._calculate_tax(trade_amount, order.side)
-        
-        # 检查资金充足性
-        if order.side == Side.BUY:
-            required_cash = trade_amount + commission + tax
-            if self.account.cash_available < required_cash:
-                order.status = OrderStatus.REJECTED
-                order.rejected_reason = "资金不足"
-                Log.logger.warning(f"资金不足，订单被拒绝: {order.order_id}")
-                return
-                
-        # 检查持仓充足性
-        if order.side == Side.SELL:
-            # 期货/合约市场无多头持仓时，SELL自动转为SHORT_OPEN（开空仓）
-            market = self.context.get('settings', {}).get('market', '')
-            if order.symbol not in self.positions:
-                if self._uses_margin():
-                    order.side = Side.SHORT_OPEN
-                else:
-                    order.status = OrderStatus.REJECTED
-                    order.rejected_reason = "无持仓"
-                    Log.logger.warning(f"无持仓，订单被拒绝: {order.order_id}")
-                    return
-            elif order.symbol in self.positions:
-                position = self.positions[order.symbol]
-                if position.available_volume < order.volume:
-                    # 期货/合约市场：无多头持仓(total≈0)时转为开空仓
-                    if self._uses_margin() and position.volume <= POSITION_DUST_THRESHOLD:
-                        order.side = Side.SHORT_OPEN
-                    # 有持仓但冻结中(available≈0)：拒绝
-                    elif self._uses_margin() and position.volume > POSITION_DUST_THRESHOLD and position.available_volume <= POSITION_DUST_THRESHOLD:
-                        order.status = OrderStatus.REJECTED
-                        order.rejected_reason = "持仓冻结中，无法卖出"
-                        Log.logger.warning(f"持仓冻结中，订单被拒绝: {order.order_id}")
-                        return
-                    # 期货/合约市场：有可用持仓但不足时，缩减至可用量（部分平仓）
-                    elif self._uses_margin() and position.available_volume > POSITION_DUST_THRESHOLD:
-                        original_volume = order.volume
-                        order.volume = position.available_volume
-                        Log.logger.info(
-                            f"持仓不足，缩减卖出量: {order.symbol} "
-                            f"申请{original_volume}手 → 实际{order.volume}手"
-                        )
-                    else:
-                        order.status = OrderStatus.REJECTED
-                        order.rejected_reason = "持仓不足"
-                        Log.logger.warning(f"持仓不足，订单被拒绝: {order.order_id}")
-                        return
-                
-        # 生成成交记录
-        trade_id = f"trade_{self.trade_id_counter:06d}"
-        self.trade_id_counter += 1
-        
-        trade = Trade(
-            account_id=self.account.account_id,
-            symbol=order.symbol,
-            order_id=order.order_id,
-            trade_id=trade_id,
-            side=order.side,
-            volume=order.volume,
-            price=slip_price,
-            trade_time=trade_time,
-            amount=trade_amount,
-            commission=commission,
-            tax=tax
-        )
-        
-        # 更新订单状态
-        order.status = OrderStatus.FILLED
-        order.filled_volume = order.volume
-        order.filled_amount = trade_amount
-        order.avg_fill_price = slip_price
-        order.updated_time = trade_time
-        
-        # 更新账户和持仓
-        await self._update_account_and_positions(trade)
-        
-        # 记录成交
-        self.trades.append(trade)
-        self.context['logs']['all_trades'].append(trade.to_dict())
-        
-        Log.logger.info(f"交易执行成功: {trade_id} {order.symbol} {order.side.value} {order.volume}@{slip_price:.4f}")
-        
-    async def _update_account_and_positions(self, trade: Trade):
-        """更新账户和持仓"""
-        if trade.side == Side.BUY:
-            # 买入：减少现金，增加持仓
-            self.account.cash_available -= (trade.amount + trade.commission + trade.tax)
-
-            if trade.symbol not in self.positions:
-                # 新建持仓
-                self.positions[trade.symbol] = Position(
-                    account_id=self.account.account_id,
-                    symbol=trade.symbol,
-                    position_side=PositionSide.LONG,
-                    volume=trade.volume,
-                    available_volume=trade.volume,
-                    cost_price=trade.price,
-                    market_value=trade.volume * trade.price,
-                    open_time=trade.trade_time
-                )
-            else:
-                # 增加持仓
-                position = self.positions[trade.symbol]
-                old_cost = position.volume * position.cost_price
-                new_cost = trade.volume * trade.price + trade.commission + trade.tax
-                position.volume += trade.volume
-                position.available_volume += trade.volume
-                position.cost_price = (old_cost + new_cost) / position.volume
-                position.market_value = position.volume * trade.price
-
-        elif trade.side == Side.SELL:
-            # 卖出：增加现金，减少持仓
-            self.account.cash_available += (trade.amount - trade.commission - trade.tax)
-
-            if trade.symbol in self.positions:
-                position = self.positions[trade.symbol]
-                position.volume -= trade.volume
-                position.available_volume -= trade.volume
-                position.market_value = position.volume * trade.price
-
-                # 计算已实现盈亏
-                realized_pnl = (trade.price - position.cost_price) * trade.volume - trade.commission - trade.tax
-                self.account.pnl_realized += realized_pnl
-
-                # 如果持仓清零，删除持仓记录（浮点精度容差）
-                if position.volume <= POSITION_DUST_THRESHOLD:
-                    position.volume = 0
-                    del self.positions[trade.symbol]
-
-        elif trade.side == Side.SHORT_OPEN:
-            # 开空仓：减少现金（衍生品扣保证金，现货扣全款）—— 统一走 adapter
-            if self.market_adapter and self.market_adapter.get_short_open_cash_model() == 'margin_only':
-                margin_ratio = self._get_margin_ratio(trade.symbol)
-                margin = trade.amount * margin_ratio
-                self.account.cash_available -= (margin + trade.commission + trade.tax)
-            else:
-                self.account.cash_available -= (trade.amount + trade.commission + trade.tax)
-
-            # 生成空头持仓的唯一key
-            short_key = f"{trade.symbol}{SHORT_POSITION_SUFFIX}"
-
-            if short_key not in self.positions:
-                # 新建空头持仓
-                self.positions[short_key] = Position(
-                    account_id=self.account.account_id,
-                    symbol=trade.symbol,
-                    position_side=PositionSide.SHORT,
-                    volume=trade.volume,
-                    available_volume=trade.volume,
-                    cost_price=trade.price,
-                    market_value=trade.volume * trade.price,
-                    open_time=trade.trade_time
-                )
-            else:
-                # 增加空头持仓
-                position = self.positions[short_key]
-                old_cost = position.volume * position.cost_price
-                new_cost = trade.volume * trade.price
-                position.volume += trade.volume
-                position.available_volume += trade.volume
-                position.cost_price = (old_cost + new_cost) / position.volume
-                position.market_value = position.volume * trade.price
-
-        elif trade.side == Side.SHORT_CLOSE:
-            # 平空仓：增加现金，减少空头持仓
-            self.account.cash_available += (trade.amount - trade.commission - trade.tax)
-
-            short_key = f"{trade.symbol}{SHORT_POSITION_SUFFIX}"
-
-            if short_key in self.positions:
-                position = self.positions[short_key]
-                position.volume -= trade.volume
-                position.available_volume -= trade.volume
-                position.market_value = position.volume * trade.price
-
-                # 计算已实现盈亏（空头：价格下跌盈利）
-                realized_pnl = (position.cost_price - trade.price) * trade.volume - trade.commission - trade.tax
-                self.account.pnl_realized += realized_pnl
-
-                # 如果持仓清零，删除持仓记录（浮点精度容差）
-                if position.volume <= POSITION_DUST_THRESHOLD:
-                    position.volume = 0
-                    del self.positions[short_key]
-
-        # 更新账户总资产
-        self._update_account_value()
-        
     def _update_account_value(self):
         """更新账户总资产"""
         # 记录更新前的总资产（用于异常检测）
@@ -979,143 +794,6 @@ class TradeCenter:
 
         # 打印更新后的账户信息
         Log.logger.debug(f"账户更新: 总资产={self.account.total_assets:.2f}, 持仓市值={self.account.market_value:.2f}")
-        
-    async def _validate_order(self, order: Order) -> bool:
-        """验证订单"""
-        # 基本验证
-        if order.volume <= 0:
-            return False
-
-        if order.order_type == OrderType.LIMIT and (not order.price or order.price <= 0):
-            return False
-
-        # 期货合约到期检查：拒绝已过期合约的新订单
-        if self._is_cn_future() and self.market_adapter and hasattr(self.market_adapter, 'get_delivery_info'):
-            try:
-                delivery_info = self.market_adapter.get_delivery_info(order.symbol)
-                natural_person_ban = delivery_info.get('natural_person_ban', {})
-                if natural_person_ban.get('is_banned', False):
-                    reason = natural_person_ban.get('reason', '合约已到期')
-                    Log.logger.warning(f"订单被拒绝: {order.symbol} {reason}")
-                    return False
-            except Exception:
-                pass  # 无法获取交割信息时放行，由其他验证逻辑处理
-
-        # 市场规则验证 - 委托给market_adapter
-        lot_size = self._get_lot_size(order.symbol)
-        if lot_size > 0 and order.side in (Side.BUY, Side.SHORT_OPEN):
-            # 买入/开空时检查手数（卖出/平空允许零股）
-            from ..utils.float_validation import is_valid_volume
-            if not is_valid_volume(order.volume, lot_size):
-                Log.logger.warning(f"订单数量必须是{lot_size}的整数倍: {order.volume}")
-                return False
-        # 如果adapter有validate_order方法，也调用它
-        if self.market_adapter and hasattr(self.market_adapter, 'validate_order'):
-            try:
-                is_valid, msg = self.market_adapter.validate_order(
-                    order.symbol, order.volume,
-                    order.price or 0, order.side.value
-                )
-                if not is_valid:
-                    Log.logger.warning(f"市场规则验证失败: {msg}")
-                    return False
-            except Exception:
-                pass
-
-        # 买入订单：检查资金是否充足
-        if order.side == Side.BUY:
-            # 获取成交价格（限价单使用订单价格，市价单使用最新价格）
-            if order.order_type == OrderType.LIMIT and order.price:
-                estimated_price = order.price
-            else:
-                # 市价单：尝试获取最新价格
-                estimated_price = self._get_last_price(order.symbol)
-                if estimated_price <= 0:
-                    Log.logger.warning(f"无法获取{order.symbol}的最新价格，无法验证资金")
-                    return False
-
-            # 计算预估成交金额（含手续费）
-            estimated_amount = order.volume * estimated_price
-            if self._is_cn_future() or self._is_crypto_swap():
-                # 期货/永续合约：按合约价值计算手续费，按保证金检查资金
-                contract_value = self._get_futures_contract_value(order.symbol, order.volume, estimated_price)
-                estimated_commission = self._calculate_commission(contract_value, Side.BUY)
-                estimated_tax = self._calculate_tax(estimated_amount, Side.BUY)
-                margin = self._get_futures_margin(order.symbol, order.volume, estimated_price)
-                total_required = margin + estimated_commission + estimated_tax
-            else:
-                estimated_commission = self._calculate_commission(estimated_amount, Side.BUY)
-                estimated_tax = self._calculate_tax(estimated_amount, Side.BUY)
-                total_required = estimated_amount + estimated_commission + estimated_tax
-
-            # 检查可用资金
-            if self.account.cash_available < total_required:
-                Log.logger.warning(
-                    f"资金不足，订单被拒绝: {order.symbol} {order.side} {order.volume}股 "
-                    f"需要{total_required:.2f}元，可用{self.account.cash_available:.2f}元"
-                )
-                return False
-
-        # 卖出订单：检查持仓是否充足
-        elif order.side == Side.SELL:
-            position = self.positions.get(order.symbol)
-            available_volume = position.available_volume if position else 0
-            if available_volume < order.volume:
-                # 期货市场：无多头持仓时允许SELL，后续撮合时转为SHORT_OPEN
-                market = self.context.get('settings', {}).get('market', '')
-                if self._uses_margin() and available_volume == 0:
-                    pass  # 允许通过，撮合时会转为SHORT_OPEN
-                else:
-                    Log.logger.warning(
-                        f"持仓不足，订单被拒绝: {order.symbol} 需要{order.volume}股，可用{available_volume}股"
-                    )
-                    return False
-
-        # 开空仓订单：检查资金是否充足（作为保证金）
-        elif order.side == Side.SHORT_OPEN:
-            # 获取成交价格
-            if order.order_type == OrderType.LIMIT and order.price:
-                estimated_price = order.price
-            else:
-                estimated_price = self._get_last_price(order.symbol)
-                if estimated_price <= 0:
-                    Log.logger.warning(f"无法获取{order.symbol}的最新价格，无法验证资金")
-                    return False
-
-            # 计算预估成交金额（含手续费）
-            # 开空仓需要冻结资金作为保证金
-            estimated_amount = order.volume * estimated_price
-            if self._is_cn_future() or self._is_crypto_swap():
-                # 期货/永续合约：按合约价值计算手续费，按保证金检查资金
-                contract_value = self._get_futures_contract_value(order.symbol, order.volume, estimated_price)
-                estimated_commission = self._calculate_commission(contract_value, Side.SHORT_OPEN)
-                estimated_tax = self._calculate_tax(estimated_amount, Side.SHORT_OPEN)
-                margin = self._get_futures_margin(order.symbol, order.volume, estimated_price)
-                total_required = margin + estimated_commission + estimated_tax
-            else:
-                estimated_commission = self._calculate_commission(estimated_amount, Side.SHORT_OPEN)
-                estimated_tax = self._calculate_tax(estimated_amount, Side.SHORT_OPEN)
-                total_required = estimated_amount + estimated_commission + estimated_tax
-
-            # 检查可用资金
-            if self.account.cash_available < total_required:
-                Log.logger.warning(
-                    f"资金不足，开空仓订单被拒绝: {order.symbol} 需要{total_required:.2f}元，可用{self.account.cash_available:.2f}元"
-                )
-                return False
-
-        # 平空仓订单：检查空头持仓是否充足
-        elif order.side == Side.SHORT_CLOSE:
-            short_key = f"{order.symbol}{SHORT_POSITION_SUFFIX}"
-            position = self.positions.get(short_key)
-            available_volume = position.available_volume if position else 0
-            if available_volume < order.volume:
-                Log.logger.warning(
-                    f"空头持仓不足，平空订单被拒绝: {order.symbol} 需要{order.volume}，可用{available_volume}"
-                )
-                return False
-
-        return True
         
     def _apply_slippage(self, price: float, side: Side, symbol: str = None) -> float:
         """应用滑点，并对期货价格做tick_size取整"""
@@ -3077,32 +2755,16 @@ class BacktestEngine:
                 elif side.lower() == "short_close":
                     order_side = Side.SHORT_CLOSE
                 
-                # 调用TradeCenter下单（同步版本）
-                import asyncio
-                try:
-                    # 尝试获取当前事件循环
-                    loop = asyncio.get_event_loop()
-                except RuntimeError:
-                    # 如果没有事件循环，创建一个新的
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-
-                # 调用异步方法
-                order_id = loop.run_until_complete(
-                    self.trade_center.place_order(
-                        adapter_id="default",
-                        symbol=security,
-                        side=order_side,
-                        order_type=order_type,
-                        volume=volume,
-                        price=price
-                    )
+                # 调用TradeCenter同步下单核心（与 order_buy/sell 同一验证链：
+                # 做空准入/退市停牌/涨跌停/资金冻结在 validate_order_sync 统一生效）
+                order_id = self.trade_center.place_order_sync(
+                    symbol=security,
+                    side=order_side,
+                    order_type=order_type,
+                    volume=volume,
+                    price=price
                 )
 
-                if order_id is not None:
-                    current_time = self.context.get('current_dt')
-                    time_str = TimeFormatter.format(current_time)
-                    Log.logger.info(f"[{time_str}] 下单成功: {security} {side} {volume:.2f} @ {price:.2f}, 订单ID: {order_id}")
                 return order_id
 
             except Exception as e:
@@ -3148,32 +2810,16 @@ class BacktestEngine:
                 elif side.lower() == "short_close":
                     order_side = Side.SHORT_CLOSE
                 
-                # 调用TradeCenter下单（同步版本）
-                import asyncio
-                try:
-                    # 尝试获取当前事件循环
-                    loop = asyncio.get_event_loop()
-                except RuntimeError:
-                    # 如果没有事件循环，创建一个新的
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                
-                # 调用异步方法
-                order_id = loop.run_until_complete(
-                    self.trade_center.place_order(
-                        adapter_id="default",
-                        symbol=security,
-                        side=order_side,
-                        order_type=order_type,
-                        volume=volume,
-                        price=price
-                    )
+                # 调用TradeCenter同步下单核心（与 order_buy/sell 同一验证链：
+                # 做空准入/退市停牌/涨跌停/资金冻结在 validate_order_sync 统一生效）
+                order_id = self.trade_center.place_order_sync(
+                    symbol=security,
+                    side=order_side,
+                    order_type=order_type,
+                    volume=volume,
+                    price=price
                 )
 
-                if order_id is not None:
-                    current_time = self.context.get('current_dt')
-                    time_str = TimeFormatter.format(current_time)
-                    Log.logger.info(f"[{time_str}] 下单成功: {security} {side} {volume:.2f} @ {price:.2f}, 订单ID: {order_id}")
                 return order_id
 
             except Exception as e:
