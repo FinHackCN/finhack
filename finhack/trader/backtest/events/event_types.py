@@ -63,6 +63,7 @@ class EventTypeEnum(Enum):
     
     # 公司行为事件
     CORPORATE_ACTION = "CORPORATE_ACTION"
+    DELISTING = "DELISTING"
 
 
 class EventPriorityEnum(Enum):
@@ -109,6 +110,34 @@ class TradeEvent(BaseEvent):
     symbol: Optional[str] = None
 
 
+@dataclass
+class DelistingEvent(BaseEvent):
+    """退市事件（摘牌日开盘前触发，强制清算持仓）
+
+    迁移自废弃的 events/base_event.py + corporate_action_events.py 树 B 实现
+    （priority 临时类 hack 一并消除）；data 携带：
+    delisting_date(ISO)/delisting_reason/last_trading_date/liquidation_price/delisting_type
+    """
+    symbol: str = ""
+
+    @property
+    def delisting_date(self) -> Optional[datetime]:
+        raw = self.data.get('delisting_date', '')
+        return datetime.fromisoformat(raw) if raw else None
+
+    @property
+    def delisting_reason(self) -> str:
+        return self.data.get('delisting_reason', '退市')
+
+    @property
+    def liquidation_price(self) -> float:
+        return self.data.get('liquidation_price', 0)
+
+    @property
+    def delisting_type(self) -> str:
+        return self.data.get('delisting_type', 'mandatory')
+
+
 # 导出所有事件类型
 __all__ = [
     "EventTypeEnum",
@@ -116,5 +145,6 @@ __all__ = [
     "BaseEvent",
     "MarketEvent",
     "TimeEvent",
-    "TradeEvent"
+    "TradeEvent",
+    "DelistingEvent"
 ] 

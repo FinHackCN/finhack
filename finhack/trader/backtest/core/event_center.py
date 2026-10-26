@@ -544,8 +544,7 @@ class EventCenter:
             return []
 
         import pandas as pd
-        from ..events.corporate_action_events import DelistingEvent
-        from ..events.base_event import EventType
+        from ..events.event_types import DelistingEvent, EventTypeEnum, EventPriorityEnum
 
         try:
             # 通过data_interface获取stock list
@@ -606,17 +605,20 @@ class EventCenter:
                     pass
 
                 delist_event = DelistingEvent(
+                    event_type=EventTypeEnum.DELISTING,
                     event_time=event_time,
-                    symbol=symbol,
-                    delisting_date=trade_date,
-                    delisting_reason='退市',
                     market=market,
-                    liquidation_price=liquidation_price,
-                    last_trading_date=trade_date,
-                    delisting_type='mandatory'
+                    priority=EventPriorityEnum.HIGH,  # 退市开盘前处理（沿用树 B 的 HIGH=2 语义）
+                    symbol=symbol,
+                    data={
+                        'symbol': symbol,
+                        'delisting_date': trade_date.isoformat(),
+                        'delisting_reason': '退市',
+                        'last_trading_date': trade_date.isoformat(),
+                        'liquidation_price': liquidation_price,
+                        'delisting_type': 'mandatory',
+                    },
                 )
-                # 添加priority属性以兼容事件排序
-                delist_event.priority = type('Priority', (), {'value': 2})()  # HIGH=2
 
                 events.append(delist_event)
                 logger.info(f"[EventCenter] 生成退市事件: {symbol}, delist_date={trade_date_int}, "

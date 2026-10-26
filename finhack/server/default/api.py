@@ -1586,3 +1586,63 @@ def cron_rm():
         return jsonify({'ok': True, 'removed': raw})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+# ===================== 统一调度器代理(scheduler :20100) =====================
+# dashboard 定时任务页的数据源: 转发到 finhack-dc 统一调度守护进程(tasks.yaml 管理),
+# 替代旧的"扫 crontab"机制(crontab 数据任务已全部迁入 scheduler)。
+_SCHED_URL = 'http://127.0.0.1:20100'
+_SCHED_TOKEN = None
+
+
+def _sched_token():
+    """从 scheduler/tasks.yaml 读 api_token(缓存; yaml 改 token 后重启 dashboard 生效)"""
+    global _SCHED_TOKEN
+    if _SCHED_TOKEN is None:
+        try:
+            import yaml
+            p = '/data/ssd2/finhack-dc/scheduler/tasks.yaml'
+            _SCHED_TOKEN = yaml.safe_load(open(p))['server']['api_token']
+        except Exception:
+            _SCHED_TOKEN = ''
+    return _SCHED_TOKEN
+
+
+@api_bp.route('/sched/health')
+def sched_health():
+    import requests as _rq
+    try:
+        r = _rq.get(f'{_SCHED_URL}/api/health', timeout=5)
+        return jsonify(r.json())
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)[:120]}), 502
+
+
+@api_bp.route('/sched/tasks', methods=['GET', 'POST'])
+def sched_tasks():
+    import requests as _rq
+    hdr = {'X-Token': _sched_token()}
+    try:
+        if request.method == 'GET':
+            r = _rq.get(f'{_SCHED_URL}/api/tasks', headers=hdr, timeout=10)
+        else:
+            r = _rq.post(f'{_SCHED_URL}/api/tasks', headers=hdr, timeout=10,
+                         json=request.get_json(silent=True) or {})
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)[:120]}), 502
+
+
+@api_bp.route('/sched/tasks/<path:sub>', methods=['GET', 'POST', 'PUT', 'DELETE'])
+def sched_task_op(sub):
+    """单任务操作: <name>/run | <name>/log | <name>(PUT改/DELETE删)"""
+    import requests as _rq
+    hdr = {'X-Token': _sched_token()}
+    url = f'{_SCHED_URL}/api/tasks/{sub}'
+    try:
+        r = _rq.request(request.method, url, headers=hdr, timeout=15,
+                        json=request.get_json(silent=True) if request.method in ('POST', 'PUT') else None,
+                        params=request.args)
+        return jsonify(r.json()), r.status_code
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)[:120]}), 502

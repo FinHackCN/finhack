@@ -3054,7 +3054,7 @@ class BacktestEngine:
             self._handle_before_market_sync(event)
         elif event.event_type == EventTypeEnum.CORPORATE_ACTION:
             self._handle_corporate_action_sync(event)
-        elif event.event_type.value == 'DELISTING':
+        elif event.event_type == EventTypeEnum.DELISTING:
             self._handle_delisting_sync(event)
         elif event.event_type == EventTypeEnum.MARGIN_CALL_CHECK:
             self._handle_margin_call_check_sync(event)
