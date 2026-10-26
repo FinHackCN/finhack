@@ -190,7 +190,8 @@ def _row_near_start(row: Optional[pd.Series], start: str, warmup_days: int) -> b
 
 def _attribute_cascade(base: VendorResult, other: VendorResult,
                        base_name: str, other_name: str,
-                       first_i: int, start: str, warmup_days: int) -> Optional[str]:
+                       first_i: int, start: str, warmup_days: int,
+                       fb=None, fo=None) -> Optional[str]:
     """首分歧点之前（含）的暖机窗口内一侧存在未成交单 → 冷启动语义级联归因。
 
     典型形态：首日两侧提交完全相同的订单（提交流前缀一致），一侧全部成交
@@ -209,6 +210,22 @@ def _attribute_cascade(base: VendorResult, other: VendorResult,
                 return (f"{name} 侧 #{i} {sym} 未成交（status={status}，冷启动窗口内）"
                         f"——首日/暖机撮合可用性语义差异（native 允许首日收盘撮合 vs "
                         f"外部框架首根 bar 前无 last 价拒单），其后数量级联发散")
+    # 形态二：首分歧点同标的同方向、仅数量不同、且都在冷启动窗口内成交
+    # → 首日 sizing 价基差（两侧策略可见价/扣费现金微差 → lots 整手取整放大）
+    # → 其后数量基数永久级联。典型：native 18800 vs rqalpha 19000（ma_cross 实证）。
+    if fb and fo and first_i < len(fb) and first_i < len(fo):
+        a, b = fb[first_i], fo[first_i]
+        if a[0] == b[0] and a[1] == b[1] and a[2] != b[2]:
+            ra = base.orders_df.iloc[first_i] if base.orders_df is not None \
+                and len(base.orders_df) > first_i else None
+            rb = other.orders_df.iloc[first_i] if other.orders_df is not None \
+                and len(other.orders_df) > first_i else None
+            if (_row_near_start(ra, start, warmup_days)
+                    and _row_near_start(rb, start, warmup_days)):
+                return (f"#{first_i} {a[0]} {a[1]}：{base_name}={a[2]} vs "
+                        f"{other_name}={b[2]}（同标的同方向仅数量差，均在冷启动窗口）"
+                        f"——首日 sizing 价基差（两侧策略可见价/扣费现金微差经整手"
+                        f"取整放大），其后数量基数级联发散")
     return None
 
 
@@ -261,7 +278,8 @@ def compare_results(base: VendorResult, other: VendorResult,
         if first_i < n:  # 有共同前缀的首分歧点（笔数不同但前缀内也有分歧）
             start = str(cb.get('start_time') or '')[:10]
             root = _attribute_cascade(base, other, base_name, other_name,
-                                      first_i, start, opts.warmup_days)
+                                      first_i, start, opts.warmup_days,
+                                      fb=fb, fo=fo)
             if root:
                 rep.cascade_root = root
                 rep.notes.append(f"首分歧点 #{first_i} 归因: {root}；"

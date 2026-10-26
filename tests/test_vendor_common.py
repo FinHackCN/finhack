@@ -234,3 +234,14 @@ def test_native_host_dump_hook_noop(monkeypatch):
     from finhack.trader.vendor_common import native_host
     monkeypatch.delenv(native_host.DUMP_ENV, raising=False)
     assert native_host.dump_hook(object()) is None   # 未设环境变量零开销
+
+
+def test_rq_symbol_mapping():
+    from finhack.trader.rqalpha.data_source import to_rq_symbol, from_rq_symbol
+    assert to_rq_symbol('600519.SH') == '600519.XSHG'
+    assert to_rq_symbol('000001.SZ') == '000001.XSHE'
+    assert from_rq_symbol('600519.XSHG') == '600519.SH'
+    assert from_rq_symbol('000001.XSHE') == '000001.SZ'
+    # 往返一致
+    for c in ('600036.SH', '601318.SH', '000858.SZ'):
+        assert from_rq_symbol(to_rq_symbol(c)) == c
