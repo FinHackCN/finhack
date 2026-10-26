@@ -135,7 +135,10 @@ def orchestrate(window: dict, vendors, tag: str) -> int:
     os.makedirs(out_dir, exist_ok=True)
     env = dict(os.environ,
                E2E_START=window['start_time'], E2E_END=window['end_time'],
-               E2E_STRATEGY=window['strategy'], E2E_CASH=str(window['cash']))
+               E2E_STRATEGY=window['strategy'], E2E_CASH=str(window['cash']),
+               E2E_MARKET=window.get('market', ''),
+               E2E_FREQ=window.get('freq', ''),
+               E2E_ACCOUNT=window.get('account_type', ''))
 
     def run(py, stage):
         cmd = [py, me, '--stage', stage, '--out', out_dir, '--window', tag]
@@ -172,10 +175,12 @@ def main() -> int:
     ap.add_argument('--vendors', default=','.join(VENDORS))
     a = ap.parse_args()
 
-    # E2E_* 环境变量覆盖窗口
+    # E2E_* 环境变量覆盖窗口（market/freq/account 支持多市场扩展）
     window = dict(PROBE if a.window == 'probe' else BASELINE)
     for k, env_k in (('start_time', 'E2E_START'), ('end_time', 'E2E_END'),
-                     ('strategy', 'E2E_STRATEGY'), ('cash', 'E2E_CASH')):
+                     ('strategy', 'E2E_STRATEGY'), ('cash', 'E2E_CASH'),
+                     ('market', 'E2E_MARKET'), ('freq', 'E2E_FREQ'),
+                     ('account_type', 'E2E_ACCOUNT'), ('benchmark', 'E2E_BENCHMARK')):
         if os.environ.get(env_k):
             window[k] = os.environ[env_k] if k != 'cash' else float(os.environ[env_k])
 
