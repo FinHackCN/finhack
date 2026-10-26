@@ -145,37 +145,9 @@ class Position:
 
         return True
 
-    # ========== 兼容属性（兼容 core/trade_center.py 的字段名） ==========
-
-    @property
-    def quantity(self) -> float:
-        """兼容字段：总持仓量（同 volume）"""
-        return self.volume
-
-    @quantity.setter
-    def quantity(self, value: float):
-        """设置持仓量（同时更新兼容字段）"""
-        self.volume = value
-
-    @property
-    def available_quantity(self) -> float:
-        """兼容字段：可用持仓量（同 available_volume）"""
-        return self.available_volume
-
-    @available_quantity.setter
-    def available_quantity(self, value: float):
-        """设置可用持仓量（同时更新兼容字段）"""
-        self.available_volume = value
-
-    @property
-    def avg_cost(self) -> float:
-        """兼容字段：平均成本（同 cost_price）"""
-        return self.cost_price
-
-    @avg_cost.setter
-    def avg_cost(self, value: float):
-        """设置平均成本（同时更新兼容字段）"""
-        self.cost_price = value
+    # ========== 兼容属性 ==========
+    # 仅保留 core/context.py 市值兜底分支实际使用的两个字段
+    # （原 11 个兼容字段是为已删除的 core/trade_center.py 准备的，其余全部零引用，已清理）
 
     @property
     def amount(self) -> float:
@@ -183,54 +155,9 @@ class Position:
         return self.volume
 
     @property
-    def enable_amount(self) -> float:
-        """兼容字段：可用数量（同 available_volume）"""
-        return self.available_volume
-
-    @property
-    def cost_basis(self) -> float:
-        """兼容字段：成本基础（同 cost_price）"""
-        return self.cost_price
-
-    @property
     def last_sale_price(self) -> float:
         """兼容字段：最新售价（同 last_price）"""
         return self.last_price
-
-    @last_sale_price.setter
-    def last_sale_price(self, value: float):
-        """设置最新售价（同时更新 last_price）"""
-        self.last_price = value
-
-    @property
-    def current_price(self) -> float:
-        """兼容字段：当前价格（同 last_price）"""
-        return self.last_price
-
-    @current_price.setter
-    def current_price(self, value: float):
-        """设置当前价格（同时更新 last_price）"""
-        self.last_price = value
-
-    @property
-    def total_value(self) -> float:
-        """兼容字段：总市值（同 market_value）"""
-        return self.market_value
-
-    @property
-    def total_cost(self) -> float:
-        """兼容字段：总成本"""
-        return self.cost_price * self.volume
-
-    @property
-    def updated_at(self) -> Optional[datetime]:
-        """兼容字段：更新时间（同 timestamp_updated）"""
-        return self.timestamp_updated
-
-    @updated_at.setter
-    def updated_at(self, value: Optional[datetime]):
-        """设置更新时间"""
-        self.timestamp_updated = value
 
     def get_sellable_quantity(self, current_date: datetime) -> float:
         """
