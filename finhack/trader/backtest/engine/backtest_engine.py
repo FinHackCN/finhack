@@ -1487,6 +1487,27 @@ class TradeCenter:
                     del self.active_orders[order_id]
                 continue
 
+            # ===== 撮合时刻封板校验（adapter 层，默认生效）=====
+            # 下单时的校验用的是当时可见价（收盘守卫生效后盘中为前收），
+            # 而成交发生在收盘事件、以当日收盘价撮合——若撮合价已达涨/跌停
+            # （封板），按"涨跌停无法买入/卖出"的现实约束拒单。
+            # （bugverify v2 实测：跌停日市价卖出曾以下单时校验盲区成交 @跌停价）
+            if self.market_adapter and hasattr(self.market_adapter, 'validate_order'):
+                try:
+                    ok_limit, limit_msg = self.market_adapter.validate_order(
+                        symbol, order.volume, current_price, order.side.value)
+                    if not ok_limit and current_price > 0:
+                        order.status = OrderStatus.REJECTED
+                        order.rejected_reason = f"涨跌停封板: {limit_msg}"
+                        Log.logger.warning(
+                            f"[{time_str}] 订单被拒(封板): {symbol} {order.side.value} "
+                            f"撮合价{current_price:.2f} —— {limit_msg}")
+                        if order_id in self.active_orders:
+                            del self.active_orders[order_id]
+                        continue
+                except Exception as _e:
+                    Log.logger.debug(f"[{time_str}] 封板校验异常 {symbol}: {_e}，放行")
+
             # 【修复】基于市场成交量的成交限制配置 - 通过adapter获取市场规则
             max_fill_ratio = 0.15  # 单笔成交不超过市场成交量的15%
             min_fill_volume = self._get_min_fill_volume(symbol)

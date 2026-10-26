@@ -65,6 +65,80 @@ class CnFundMarketAdapter(BaseMarket):
 
         logger.info(f"中国基金市场适配器初始化完成，支持频率: {self.supported_frequencies}, 当前日期: {self._current_date}")
 
+    def validate_order(self, symbol: str, volume: float, price: float,
+                       side: str) -> Tuple[bool, str]:
+        """下单关卡：ETF 涨跌停校验（此前未接线，ETF 涨跌停约束在回测中缺失）
+
+        复用 cn_stock 的 StockPriceCalculator（按代码前缀识别科创/创业板 20%），
+        ETF 无 ST 概念。封板容差 0.005 与 cn_stock 一致（float32 数据尾差问题）。
+        """
+        try:
+            is_valid, msg = super().validate_order(symbol, volume, price, side)
+            if not is_valid:
+                return is_valid, msg
+        except Exception:
+            return True, ""
+
+        if not self._data_center or not price or price <= 0:
+            return True, ""
+
+        try:
+            prev_close = self._get_prev_close(symbol)
+            if not prev_close or prev_close <= 0:
+                return True, ""
+
+            from ..cn_stock.cn_stock_calculator import StockPriceCalculator
+            result = StockPriceCalculator.validate_order_price(
+                symbol, price, side, prev_close, self._current_date,
+                is_st=False,
+            )
+            if not result['valid']:
+                return False, result['message']
+
+            upper = result.get('limit_upper')
+            lower = result.get('limit_lower')
+            eps = 0.005
+            if upper and abs(price - upper) < eps and str(side).lower() == 'buy':
+                return False, f'{symbol} ETF已涨停，买入被拒（涨停价 {upper:.2f}）'
+            if lower and abs(price - lower) < eps and str(side).lower() == 'sell':
+                return False, f'{symbol} ETF已跌停，卖出被拒（跌停价 {lower:.2f}）'
+
+            return True, ""
+        except Exception as e:
+            logger.debug(f"ETF涨跌停校验异常 {symbol}: {e}，放行")
+            return True, ""
+
+    def _get_prev_close(self, symbol: str) -> float:
+        """取严格早于当前交易日的最后一根日 K 收盘价（与 cn_stock 同口径）"""
+        if not self._data_center:
+            return 0.0
+        try:
+            start_date = self._current_date - timedelta(days=30)
+            df = self._data_center.get_klines(
+                [symbol], freq='1d',
+                start_time=start_date.strftime('%Y-%m-%d'),
+                end_time=self._current_date.strftime('%Y-%m-%d')
+            )
+            if df is None or getattr(df, 'empty', True):
+                return 0.0
+            work = df.reset_index() if df.index.names != [None] else df.copy()
+            if 'time' not in work.columns or 'code' not in work.columns:
+                return 0.0
+            work = work[work['code'] == symbol]
+            cur = self._current_date
+            times = work['time']
+            if hasattr(times.iloc[0], 'date'):
+                mask = times.map(lambda t: t.date() < cur)
+            else:
+                mask = times.map(lambda t: str(t)[:10] < str(cur))
+            work = work[mask]
+            if work.empty:
+                return 0.0
+            return float(work.sort_values('time').iloc[-1]['close'])
+        except Exception as e:
+            logger.debug(f"获取 {symbol} 前收盘失败: {e}")
+            return 0.0
+
     def set_current_date(self, current_date: date):
         """设置当前日期（用于回测时动态切换规则版本）
 

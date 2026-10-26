@@ -91,9 +91,13 @@ class CnStockMarketAdapter(BaseMarket):
 
             # 封板语义（价格近似）：买入价==涨停价 → 视为封涨停，拒买；
             # 卖出价==跌停价 → 视为封跌停，拒卖。
+            # 容差说明：K线数据为 float32（如 8.020000457763672），而涨跌停价
+            # 是 float64 round 值（8.02），尾差可达 ~5e-7——原 eps=1e-9 在真实
+            # 数据上永不命中，封板拒单形同虚设（bugverify v2c 实测）。
+            # 取 0.005（即半个最小变动价位）作为价格相等判定。
             upper = result.get('limit_upper')
             lower = result.get('limit_lower')
-            eps = 1e-9
+            eps = 0.005
             if upper and abs(price - upper) < eps and str(side).lower() == 'buy':
                 return False, f'{symbol} 已涨停，买入被拒（涨停价 {upper:.2f}）'
             if lower and abs(price - lower) < eps and str(side).lower() == 'sell':
@@ -109,8 +113,15 @@ class CnStockMarketAdapter(BaseMarket):
         if not self._data_center:
             return 0.0
         try:
+            # 显式回溯 30 个自然日：get_klines 的 start_time=None 默认仅回溯 2 个
+            # 自然日，周一/节后首日的前一交易日落在窗口外，导致 prev_close=0、
+            # 涨跌停校验静默放行（bugverify v2b 实测：周一 002830.SZ 跌停卖出成交）
+            from datetime import timedelta as _td
+            start_date = self._current_date - _td(days=30)
             df = self._data_center.get_klines(
-                [symbol], freq='1d', end_time=self._current_date
+                [symbol], freq='1d',
+                start_time=start_date.strftime('%Y-%m-%d'),
+                end_time=self._current_date.strftime('%Y-%m-%d')
             )
             if df is None or getattr(df, 'empty', True):
                 return 0.0
