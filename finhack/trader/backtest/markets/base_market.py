@@ -159,86 +159,13 @@ class BaseMarket(ABC):
         """
         pass
     
-    def calculate_commission(self, volume: float, price: float, side: str, 
-                           asset_type: str = 'stock') -> float:
-        """计算手续费
-        
-        Args:
-            volume: 交易数量
-            price: 交易价格
-            side: 交易方向 ('buy' or 'sell')
-            asset_type: 资产类型
-            
-        Returns:
-            float: 手续费金额
-        """
-        commission_rates = self.commission_config.get(asset_type, {})
-        
-        if side == 'buy':
-            rate = commission_rates.get('open_commission', 0.0003)
-        else:
-            rate = commission_rates.get('close_commission', 0.0003)
-        
-        amount = volume * price
-        commission = amount * rate
-        
-        # 最低手续费
-        min_commission = commission_rates.get('min_commission', 5.0)
-        return max(commission, min_commission)
-    
-    def calculate_tax(self, volume: float, price: float, side: str,
-                     asset_type: str = 'stock') -> float:
-        """计算税费
-        
-        Args:
-            volume: 交易数量
-            price: 交易价格
-            side: 交易方向
-            asset_type: 资产类型
-            
-        Returns:
-            float: 税费金额
-        """
-        commission_rates = self.commission_config.get(asset_type, {})
-        
-        if side == 'buy':
-            rate = commission_rates.get('open_tax', 0.0)
-        else:
-            rate = commission_rates.get('close_tax', 0.001)  # 印花税
-        
-        amount = volume * price
-        return amount * rate
-    
-    def calculate_slippage(self, price: float, volume: float, side: str) -> float:
-        """计算滑点
-        
-        Args:
-            price: 原始价格
-            volume: 交易数量
-            side: 交易方向
-            
-        Returns:
-            float: 滑点后的价格
-        """
-        slip_type = self.slippage_config.get('slip_type', 'pricerelated')
-        slip_value = self.slippage_config.get('slip_value', 0.001)
-        
-        if slip_type == 'pricerelated':
-            # 按比例滑点
-            if side == 'buy':
-                return price * (1 + slip_value)
-            else:
-                return price * (1 - slip_value)
-        elif slip_type == 'fixed':
-            # 固定滑点
-            if side == 'buy':
-                return price + slip_value
-            else:
-                return price - slip_value
-        else:
-            return price
-    
-    def validate_order(self, symbol: str, volume: float, price: float, 
+    # 【历史注记】原 calculate_commission / calculate_tax / calculate_slippage
+    # 三个实例方法（读 adapter 自身 commission_config/slippage_config）已删除——
+    # 全库零调用点（实际费用由 TradeCenter._calculate_* 按用户 settings 生效，
+    # cn_future 走 FutureCommissionCalculator 版本化查表）。此处保留空缺防止
+    # 按"三套费用"旧印象再往 adapter 基类加并行实现。
+
+    def validate_order(self, symbol: str, volume: float, price: float,
                       side: str) -> tuple[bool, str]:
         """验证订单是否符合市场规则
         
