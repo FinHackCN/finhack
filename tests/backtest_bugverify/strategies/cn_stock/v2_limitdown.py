@@ -3,6 +3,7 @@
 class V2LimitDownStrategy:
     def __init__(self, config=None):
         self.event_handlers = {}
+        self.universe = ['002830.SZ']   # vendor 宿主 data feed 注册用
         self.day = 0
         self.sym = '002830.SZ'
 
