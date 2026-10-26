@@ -63,9 +63,11 @@ class DictObj:
 
 
 class ContextManager:
-    """上下文管理器
-    
-    负责回测上下文的生命周期管理
+    """回测参数上下文的持久化管理器（load_or_create/save/load/delete/list/clean）
+
+    管理的是回测**参数上下文**（id/settings/params 等可序列化配置，落盘复用），
+    不是回测运行时状态——那在 core/context.Context（账户/持仓/日收益）。
+    两者仅命名相近，职责正交，勿合并。
     """
     
     def __init__(self, config: Dict[str, Any]):

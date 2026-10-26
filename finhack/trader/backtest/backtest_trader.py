@@ -58,6 +58,31 @@ from .models.order import Order
 from .models.trade import Trade
 
 
+class AttrDict(dict):
+    """dict 子类 + 属性协议（__getattr__/__setattr__/__delattr__）。
+
+    供 context['g'] 策略全局变量命名空间（策略可 g.xxx 或 g['xxx'] 双访问）。
+    原 __init__ 内的局部类上移到模块级，行为不变。
+    与 finhack.core.classes.DictObj（非 dict 子类、pickle 递归契约）和
+    engine/context_manager.DictObj（递归转换 + to_dict 序列化契约）是三个
+    不同行为契约的实现，勿混用/勿合并。
+    """
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
+
+    def __setattr__(self, key, value):
+        self[key] = value
+
+    def __delattr__(self, key):
+        try:
+            del self[key]
+        except KeyError:
+            raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
+
+
 def _collect_trades(trader, context, engine):
     """收集真实成交记录。优先 engine.trades（撮合成交 list，含真实成交价/手续费），
     回退 trader._trades_list（order_buy/sell_sync 的下单意图，price 可能 0）。"""
@@ -226,23 +251,6 @@ class BacktestTrader:
             except:
                 pass
         
-        # 创建一个简单的字典类，支持属性访问
-        class DictObj(dict):
-            def __getattr__(self, key):
-                try:
-                    return self[key]
-                except KeyError:
-                    raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
-            
-            def __setattr__(self, key, value):
-                self[key] = value
-            
-            def __delattr__(self, key):
-                try:
-                    del self[key]
-                except KeyError:
-                    raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
-        
         self.context = {
             'id': context_id,
             'current_dt': None,
@@ -318,7 +326,7 @@ class BacktestTrader:
                 'client': None,
             },
             
-            'g': DictObj(),  # 全局变量命名空间，支持字典和属性访问
+            'g': AttrDict(),  # 全局变量命名空间，支持字典和属性访问
             'scheduled_tasks': [],
             
             'logs': {
@@ -463,6 +471,31 @@ if _finhack_path not in sys.path:
 
 from finhack.trader.backtest.events.event_types import EventTypeEnum
 from finhack.core.classes.dictobj import DictObj
+
+
+class AttrDict(dict):
+    """dict 子类 + 属性协议（__getattr__/__setattr__/__delattr__）。
+
+    用于 context['g'] 策略全局变量命名空间（策略可 g.xxx 或 g['xxx'] 双访问）。
+    与 finhack.core.classes.DictObj（非 dict 子类、pickle 递归契约）和
+    engine/context_manager.DictObj（递归转换 + to_dict 序列化契约）是三个
+    不同行为契约的实现，勿混用/勿合并。
+    """
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
+
+    def __setattr__(self, key, value):
+        self[key] = value
+
+    def __delattr__(self, key):
+        try:
+            del self[key]
+        except KeyError:
+            raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{key}'")
+
 
 # 创建全局变量对象g
 g = DictObj()

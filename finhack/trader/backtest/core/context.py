@@ -244,8 +244,14 @@ class DataConfig:
 
 
 class Context:
-    """回测上下文管理器"""
-    
+    """回测运行时状态容器（账户/持仓/组合/日收益/交易与订单日志）。
+
+    注意与 engine/context_manager.ContextManager 是两个不同的东西，仅命名相近：
+    本类 = 回测**运行时状态**（随回测推进实时更新，仅 backtest_engine 一个使用方）；
+    ContextManager = 回测**参数上下文的持久化管理**（save/load/delete/list，
+    仅 backtest_trader 一个使用方）。二者职责正交，勿合并。
+    """
+
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         """
         初始化上下文
