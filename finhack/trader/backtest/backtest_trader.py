@@ -359,18 +359,29 @@ class BacktestTrader:
         account['currency'] = cfg['currency']
         account['account_type'] = getattr(AccountTypeEnum, cfg['account_type'], AccountTypeEnum.CASH)
 
-        # 费率（用户 args 优先，否则用市场默认）
+        # 费率回填（优先级: CLI 显式传参 > 市场默认(MARKET_CONFIG.fees) > conf 默认值）
+        # 修复前 bug：回填条件检查的是 args_dict（conf 默认值也占据其中），导致
+        # trader.conf 的 A 股费率被套用到所有市场——期货误收 0.1% 印花税、佣金按
+        # 万3 收（实测 bugverify v3：ZN2611 平仓 tax=50.21），市场费率个性化全部失效。
+        # 兼容性：cn 系市场保留 conf 覆盖（A 股项目的 conf 费率习惯）；非 cn 市场
+        # 一律用市场默认，除非 CLI 显式传参。
+        cmdline_args = getattr(self.args, '_cmdline_args', {}) or {}
+        # conf 费率兼容仅限 A 股现货类市场；期货/港美/crypto 的 conf 默认
+        # （A 股口径）本身就是本次修复的对象，一律用市场默认
+        cn_family = str(market).startswith('cn_') and market != 'cn_future'
         args_dict = self.args.__dict__
         fees = cfg.get('fees', {})
         for fee_key in ['open_tax', 'close_tax', 'open_commission', 'close_commission',
                         'min_commission', 'slip_value']:
-            # 滑点特例：CLI 键名是 slip（settings 键是 slip_value），用户显式传了
-            # slip 就不能再被市场默认覆盖（否则 slip=0 等设置静默失效）
-            if fee_key == 'slip_value' and getattr(self.args, 'slip', None) is not None:
+            # 滑点特例：CLI 键名是 slip（settings 键是 slip_value）
+            cli_key = 'slip' if fee_key == 'slip_value' else fee_key
+            if cli_key in cmdline_args and cmdline_args.get(cli_key) is not None:
+                continue  # CLI 显式传参最优先，不被覆盖
+            if fee_key not in fees:
                 continue
-            if fee_key not in args_dict or getattr(self.args, fee_key, None) is None:
-                if fee_key in fees:
-                    settings[fee_key] = fees[fee_key]
+            if cn_family and cli_key in args_dict and args_dict.get(cli_key) is not None:
+                continue  # cn 系市场保留 conf 默认（向后兼容）
+            settings[fee_key] = fees[fee_key]
 
         # 资金费率（cryptoswap）
         funding = cfg.get('funding')
