@@ -24,7 +24,7 @@ if [ "$MODE" = "quick" ]; then
   bash $RUNNER v1 > "$LOGDIR/v1.out" 2>&1 || FAIL=1
   bash $RUNNER v9 > "$LOGDIR/v9.out" 2>&1 || FAIL=1
   grep -q "final cash=99985.56" "$LOGDIR/v1.out" || { echo "v1 final cash 基线漂移"; FAIL=1; }
-  grep -q "强制清仓" "$LOGDIR/v9.out" || { echo "v9 退市清仓缺失"; FAIL=1; }
+  grep -q "day14 cash=99990.91.*positions=\[\]" "$LOGDIR/v9.out" || { echo "v9 退市清仓缺失"; FAIL=1; }
 else
   step "bugverify all (v1-v9)"
   bash $RUNNER all > "$LOGDIR/all.out" 2>&1 || FAIL=1
@@ -33,7 +33,7 @@ else
   grep -q "跌停拒卖生效" "$LOGDIR/all.out" || { echo "v2 跌停拒卖失效"; FAIL=1; }
   grep -q "tax=0.0000" "$LOGDIR/all.out" || { echo "v3 期货零税失效"; FAIL=1; }
   grep -q "order_short 返回=None" "$LOGDIR/all.out" || { echo "v4 做空准入失效"; FAIL=1; }
-  grep -q "强制清仓" "$LOGDIR/all.out" || { echo "v9 退市清仓失效"; FAIL=1; }
+  grep -q "day14 cash=99990.91.*positions=\[\]" "$LOGDIR/all.out" || { echo "v9 退市清仓失效"; FAIL=1; }
   grep -q "A)order_value short_open -> None" "$LOGDIR/all.out" || { echo "v8 order_value 做空准入失效"; FAIL=1; }
 fi
 
