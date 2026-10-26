@@ -22,6 +22,24 @@ class _Pos:
         self.volume = volume
         self.avg_price = avg_price
 
+    @property
+    def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
+        return self.avg_price
+
+
+
+class _FillView:
+    """成交视图对象（探针属性访问：t.symbol/t.side/t.volume/t.price/t.commission）。"""
+
+    def __init__(self, symbol, side, volume, price, commission=0.0, order_id=None):
+        self.symbol = symbol
+        self.side = side
+        self.volume = volume
+        self.price = price
+        self.commission = commission
+        self.order_id = order_id
+
+
 
 class _Account:
     def __init__(self, cash, total, mv=0.0):
@@ -267,12 +285,14 @@ class _Host:
         # 卖出 clamp 影子持仓（不透支）
         if amt < 0 and self._shadow_pos.get(code, 0) < 0:
             self._shadow_pos.pop(code, None)
-        self._order_log.append({
+        entry = {
             'order_ref': oid, 'symbol': symbol_code, 'side': str(side).upper(),
             'type': 'LIMIT' if price else 'MARKET',
             'price': px, 'volume': vol,
             'ts': self._current_dt.isoformat() if self._current_dt else None,
-        })
+        }
+        self._order_log.append(entry)
+        self._note_fill(dict(entry))
         return oid
 
     def place_order(self, adapter_id, symbol, side, order_type, volume, price=None, **kw):
@@ -326,8 +346,13 @@ class _Host:
     def get_orders(self, **kw):
         return list(self._order_log)
 
-    def get_trades(self, **kw):
-        return list(self._fills)
+    def _note_fill(self, e):
+        self._fills.append(e)
+
+    def get_trades(self, context=None, **kw):
+        return [_FillView(f['symbol'], f['side'], f['volume'], f['price'],
+                          f.get('commission', 0.0), f.get('order_ref'))
+                for f in self._fills]
 
     # ---------- 配置 ----------
 

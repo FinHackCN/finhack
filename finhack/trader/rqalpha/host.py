@@ -36,6 +36,24 @@ class _Pos:
         self.volume = volume
         self.avg_price = avg_price
 
+    @property
+    def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
+        return self.avg_price
+
+
+
+class _FillView:
+    """成交视图对象（探针属性访问：t.symbol/t.side/t.volume/t.price/t.commission）。"""
+
+    def __init__(self, symbol, side, volume, price, commission=0.0, order_id=None):
+        self.symbol = symbol
+        self.side = side
+        self.volume = volume
+        self.price = price
+        self.commission = commission
+        self.order_id = order_id
+
+
 
 class _Account:
     def __init__(self, cash: float, total: float, market_value: float = 0.0):
@@ -59,6 +77,7 @@ class RqalphaHost:
         self._strategy_impl = None
         self._env = None                      # rqalpha Environment（_rq_init 后可用）
         self._rq_orders: List[Any] = []       # 提交的 rqalpha Order 对象
+        self._trades_view: List[Dict[str, Any]] = []   # analyzer trades（build_result 前）
         self.bound_apis: List[str] = []
         self._meta_fill_semantics = {
             'entry_price': 'current_bar_close',
@@ -378,12 +397,15 @@ class RqalphaHost:
     def get_orders(self, **kw):
         return list(self._order_log)
 
-    def get_trades(self, **kw):
+    def get_trades(self, context=None, **kw):
+        from finhack.trader.rqalpha.data_source import from_rq_symbol
         out = []
-        for ob in self._rq_orders:
-            out.append({'order_id': getattr(ob, 'order_id', None),
-                        'symbol': getattr(ob, 'order_book_id', None),
-                        'filled': getattr(ob, 'filled_quantity', None)})
+        for t in self._trades_view:
+            out.append(_FillView(
+                symbol=from_rq_symbol(t['symbol']) if '.' in str(t['symbol']) else t['symbol'],
+                side=t.get('side'), volume=t.get('volume'),
+                price=t.get('price'), commission=t.get('commission', 0.0),
+                order_id=t.get('order_id')))
         return out
 
     # ================================================================
@@ -463,6 +485,7 @@ class RqalphaHost:
                     'ts': str(t[c_dt]) if c_dt else '',
                 })
             r.trades_df = pd.DataFrame(trows)
+            self._trades_view = trows
             orders_df = pd.DataFrame(rows)   # 回填后重建
         r.orders_df = orders_df
         # equity：前置初始资金行（与 native_host 对称）

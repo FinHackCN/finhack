@@ -50,6 +50,24 @@ class _Pos:
         self.volume = volume
         self.avg_price = avg_price
 
+    @property
+    def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
+        return self.avg_price
+
+
+
+class _FillView:
+    """成交视图对象（探针属性访问：t.symbol/t.side/t.volume/t.price/t.commission）。"""
+
+    def __init__(self, symbol, side, volume, price, commission=0.0, order_id=None):
+        self.symbol = symbol
+        self.side = side
+        self.volume = volume
+        self.price = price
+        self.commission = commission
+        self.order_id = order_id
+
+
 
 class _Account:
     def __init__(self, cash: float, total: float, market_value: float = 0.0):
@@ -399,14 +417,17 @@ class VeighnaHost:
     def get_orders(self, **kw):
         return list(self._order_log)
 
-    def get_trades(self, **kw):
+    def get_trades(self, context=None, **kw):
         eng = self._engine
         out = []
         for t in (getattr(eng, 'trades', None) or {}).values():
-            out.append({'order_id': getattr(t, 'vt_orderid', None),
-                        'symbol': from_vt_symbol(getattr(t, 'vt_symbol', '')),
-                        'price': getattr(t, 'price', None),
-                        'volume': getattr(t, 'volume', None)})
+            d = getattr(t, 'direction', None)
+            side = 'SELL' if str(getattr(d, 'value', d)) in ('空', 'SHORT') else 'BUY'
+            out.append(_FillView(
+                symbol=from_vt_symbol(getattr(t, 'vt_symbol', '')),
+                side=side, volume=getattr(t, 'volume', None),
+                price=getattr(t, 'price', None),
+                order_id=getattr(t, 'vt_orderid', None)))
         return out
 
     # ================================================================

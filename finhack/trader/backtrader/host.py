@@ -27,6 +27,23 @@ class _Pos:
         self.volume = volume
         self.avg_price = avg_price
 
+    @property
+    def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
+        return self.avg_price
+
+
+class _Fill:
+    """成交视图对象（探针用属性访问：t.symbol/t.side/t.volume/t.price/t.commission）。"""
+
+    def __init__(self, d: Dict[str, Any]):
+        self.symbol = d.get('symbol')
+        self.side = d.get('side')
+        self.volume = d.get('volume')
+        self.price = d.get('price')
+        self.commission = d.get('commission', 0.0)
+        self.order_id = d.get('order_ref')
+        self.ts = d.get('ts')
+
 
 class _Account:
     def __init__(self, cash: float, total: float, market_value: float = 0.0):
@@ -344,7 +361,7 @@ class BacktraderHost:
         return list(self._order_log)
 
     def get_trades(self, **kw):
-        return list(self._fills)
+        return [_Fill(f) for f in self._fills]
 
     # ================================================================
     # 配置域
