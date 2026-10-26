@@ -1,8 +1,8 @@
 """
 主回测引擎
 
-协调EventCenter、TradeCenter、DataCenter、StrategyExecutor四大组件
-实现完整的回测流程
+协调EventCenter、TradeCenter、DataCenter三大组件实现完整的回测流程
+（策略调度由 EventCenter 的 scheduled_tasks + _handle_on_time_sync 驱动）
 """
 
 import asyncio

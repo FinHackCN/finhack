@@ -39,7 +39,6 @@ class EventCenter:
         # 其他组件引用
         self.trade_center = None
         self.data_center = None
-        self.strategy_executor = None
         
         # 当前处理的日期和频率
         self.current_date = None
@@ -101,11 +100,7 @@ class EventCenter:
     def set_data_center(self, data_center):
         """设置数据中心"""
         self.data_center = data_center
-    
-    def set_strategy_executor(self, strategy_executor):
-        """设置策略执行器"""
-        self.strategy_executor = strategy_executor
-    
+
     def set_scheduled_tasks(self, scheduled_tasks: List[Dict[str, Any]]):
         """设置定时任务列表
         

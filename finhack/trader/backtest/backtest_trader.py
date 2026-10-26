@@ -49,7 +49,6 @@ import finhack.library.log as Log
 # 导入我们的事件驱动架构组件
 from .engine.backtest_engine import BacktestEngine
 from .engine.context_manager import ContextManager
-from .engine.scheduler import Scheduler
 from .core.data_center import DataCenter
 from .core.event_center import EventCenter
 from .events.event_bus import EventBus
