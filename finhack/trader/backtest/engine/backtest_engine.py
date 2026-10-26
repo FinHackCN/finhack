@@ -375,6 +375,16 @@ class TradeCenter:
         if order.order_type == OrderType.LIMIT and (not order.price or order.price <= 0):
             return False
 
+        # 做空准入：非衍生品市场（现货股票/ETF等）不允许开空/平空。
+        # 此前该约束靠"Side 枚举被折叠成 SELL + T+1 拦截"两个 bug 相互抵消意外达成，
+        # 属于巧合而非设计；显式拒绝避免折叠修复后做空落入错误的账务分支。
+        if order.side in (Side.SHORT_OPEN, Side.SHORT_CLOSE) and not self._uses_margin():
+            Log.logger.warning(
+                f"订单被拒绝: {order.symbol} {order.side.value} —— 当前市场为非衍生品市场，不支持做空"
+            )
+            order.rejected_reason = "非衍生品市场不支持做空"
+            return False
+
         # 退市/停牌状态检查
         if hasattr(self, 'data_center') and self.data_center:
             if hasattr(self.data_center, 'is_tradable') and not self.data_center.is_tradable(order.symbol):
@@ -1578,17 +1588,17 @@ class TradeCenter:
                         fill_volume = self._normalize_volume(fill_volume, symbol)
                         fill_volume = max(min_fill_volume, fill_volume)
                     Log.logger.debug(f"[{time_str}] [撮合] {order_id} {symbol} 限价开空单可成交: {order.price}>={current_price}, 成交{fill_volume}股")
-                # 平空仓限价单：买方逻辑（价格高于等于限价时成交）
-                elif order.side == Side.SHORT_CLOSE and order.price <= current_price:
+                # 平空仓限价单：买方逻辑（限价=可接受的最高买回价，现价不高于限价时成交，以较优价成交）
+                elif order.side == Side.SHORT_CLOSE and order.price >= current_price:
                     can_fill = True
-                    fill_price = max(order.price, current_price)
+                    fill_price = min(order.price, current_price)
                     if is_daily_freq:
                         fill_volume = order.remaining_volume
                     else:
                         fill_volume = min(order.remaining_volume, max_fill_by_market)
                         fill_volume = self._normalize_volume(fill_volume, symbol)
                         fill_volume = max(min_fill_volume, fill_volume)
-                    Log.logger.debug(f"[{time_str}] [撮合] {order_id} {symbol} 限价平空单可成交: {order.price}<={current_price}, 成交{fill_volume}股")
+                    Log.logger.debug(f"[{time_str}] [撮合] {order_id} {symbol} 限价平空单可成交: {order.price}>={current_price}, 成交{fill_volume}股")
                 else:
                     Log.logger.debug(f"[{time_str}] 订单 {order_id} 限价单价格不匹配: {order.price} vs {current_price}")
 

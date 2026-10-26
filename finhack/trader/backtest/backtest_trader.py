@@ -688,7 +688,10 @@ class PriceRelatedSlippage:
         """同步下单方法"""
         try:
             # 字符串到枚举的转换
-            if isinstance(side, str):
+            # 注意：Side 是 str 子类枚举，isinstance(side, str) 对枚举成员也为 True，
+            # 必须排除枚举，否则 SHORT_OPEN/SHORT_CLOSE 会被折叠成 SELL
+            # （实测后果：期货平空单被转成 SELL 再触发"无多头转开空"，平空变加空）
+            if isinstance(side, str) and not isinstance(side, Side):
                 side = Side.BUY if side.upper() == 'BUY' else Side.SELL
             if isinstance(order_type, str):
                 if order_type.upper() == 'MARKET':
