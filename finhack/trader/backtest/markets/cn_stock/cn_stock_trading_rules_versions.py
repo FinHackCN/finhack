@@ -14,21 +14,13 @@ ST5%、新股N日无限制），因此**直接复用** `cn_fund.etf_trading_rule
 
 from typing import Optional
 
-# 复用 cn_fund 的A股版本规则（单一真相源）
-try:
-    from ..cn_fund.etf_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-    )
-except ImportError:  # 单元测试 / 直接运行（cn_fund 在 sys.path，按裸模块导入以绕开包 __init__）
-    from etf_trading_rules_versions import (  # type: ignore
-        PRICE_LIMIT_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-    )
+# 复用 cn_fund 的A股版本规则（单一真相源；原 except 裸导入兜底已删——包内相对导入恒可达）
+from ..cn_fund.etf_trading_rules_versions import (
+    PRICE_LIMIT_VERSIONS,
+    LIMIT_PRICE_CALCULATION_VERSIONS,
+    RuleVersion,
+    get_exchange_from_symbol,
+)
 
 
 # A股个股代码前缀 → 板块（key 与 PRICE_LIMIT_VERSIONS 的板块 key 完全一致）

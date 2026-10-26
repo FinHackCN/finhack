@@ -9,34 +9,18 @@ from datetime import date, time, timedelta
 from typing import Dict, Tuple, Optional
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP
 
-try:
-    from .hk_trading_rules_versions import (
-        COMMISSION_VERSIONS,
-        VCM_VERSIONS,
-        TICK_SIZE_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        RuleVersion,
-        get_hk_stock_board_type,
-        get_exchange_from_symbol,
-        is_vcm_stock,
-        get_lot_size_by_price,
-        get_tick_size_by_price,
-    )
-except ImportError:
-    from hk_trading_rules_versions import (
-        COMMISSION_VERSIONS,
-        VCM_VERSIONS,
-        TICK_SIZE_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        RuleVersion,
-        get_hk_stock_board_type,
-        get_exchange_from_symbol,
-        is_vcm_stock,
-        get_lot_size_by_price,
-        get_tick_size_by_price,
-    )
-
-
+from .hk_trading_rules_versions import (
+    COMMISSION_VERSIONS,
+    VCM_VERSIONS,
+    TICK_SIZE_VERSIONS,
+    LOT_SIZE_VERSIONS,
+    RuleVersion,
+    get_hk_stock_board_type,
+    get_exchange_from_symbol,
+    is_vcm_stock,
+    get_lot_size_by_price,
+    get_tick_size_by_price,
+)
 class HKStockPriceCalculator:
     """港股价格计算器"""
 
@@ -483,38 +467,3 @@ class HKRandomClosingCalculator:
         # 生成16:08:00到16:10:00之间的随机时间
         random_seconds = seed % 121  # 0-120秒
         return time(16, 8, 0) + timedelta(seconds=random_seconds)
-
-
-if __name__ == '__main__':
-    from datetime import timedelta
-
-    # 测试代码
-    test_date = date(2024, 1, 15)
-
-    print("=== 港股最小交易单位测试 ===")
-    test_prices = [0.10, 0.50, 5.00, 15.00, 50.00, 150.00, 300.00]
-    for price in test_prices:
-        lot_info = HKStockLotSizeCalculator.get_lot_size_info('00700.HK', price, test_date)
-        tick = get_tick_size_by_price(price)
-        print(f"价格 {price:8.2f}: 最小单位={lot_info['min_buy']:4d}股, tick={tick}")
-
-    print("\n=== VCM机制测试 ===")
-    vcm_result = HKVCMValidator.check_vcm_trigger('00700.HK', 400.0, 360.0, test_date)
-    print(f"腾讯: VCM股票={vcm_result['is_vcm_stock']}, "
-          f"触发={vcm_result['triggered']}, "
-          f"变动={vcm_result['change_pct']:.2%}")
-
-    print("\n=== 手续费计算测试 ===")
-    fee = HKStockCommissionCalculator.calculate_commission('00700.HK', 1000, 380.0, 'buy', test_date)
-    print(f"腾讯买入1000股@380港元:")
-    print(f"  佣金: {fee['commission']:.2f} 港元")
-    print(f"  交易费: {fee['trading_fee']:.2f} 港元")
-    print(f"  交易征费: {fee['trading_levy']:.2f} 港元")
-    print(f"  交收费: {fee['clearing_fee']:.2f} 港元")
-    print(f"  总费用: {fee['total_fee']:.2f} 港元")
-
-    fee_sell = HKStockCommissionCalculator.calculate_commission('00700.HK', 1000, 380.0, 'sell', test_date)
-    print(f"\n腾讯卖出1000股@380港元:")
-    print(f"  佣金: {fee_sell['commission']:.2f} 港元")
-    print(f"  印花税: {fee_sell['stamp_tax']:.2f} 港元")
-    print(f"  总费用: {fee_sell['total_fee']:.2f} 港元")

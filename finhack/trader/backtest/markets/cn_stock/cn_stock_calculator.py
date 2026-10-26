@@ -15,24 +15,13 @@ from datetime import date
 from typing import Dict, Optional
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 
-try:
-    from .cn_stock_trading_rules_versions import (
-        get_stock_board_type,
-        PRICE_LIMIT_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-    )
-except ImportError:  # 单元测试 / 直接运行
-    from cn_stock_trading_rules_versions import (  # type: ignore
-        get_stock_board_type,
-        PRICE_LIMIT_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-    )
-
-
+from .cn_stock_trading_rules_versions import (
+    get_stock_board_type,
+    PRICE_LIMIT_VERSIONS,
+    LIMIT_PRICE_CALCULATION_VERSIONS,
+    RuleVersion,
+    get_exchange_from_symbol,
+)
 class StockPriceCalculator:
     """A股涨跌停价计算器"""
 

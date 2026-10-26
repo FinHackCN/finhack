@@ -10,34 +10,18 @@ from typing import Dict, Tuple, Optional, Union
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP
 
 # 尝试相对导入
-try:
-    from .us_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        SHORT_SALE_RULES_VERSIONS,
-        PDT_RULE_VERSIONS,
-        SETTLEMENT_VERSIONS,
-        PRICE_PRECISION_VERSIONS,
-        COMMISSION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-        get_stock_type,
-    )
-except ImportError:
-    from us_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        SHORT_SALE_RULES_VERSIONS,
-        PDT_RULE_VERSIONS,
-        SETTLEMENT_VERSIONS,
-        PRICE_PRECISION_VERSIONS,
-        COMMISSION_VERSIONS,
-        RuleVersion,
-        get_exchange_from_symbol,
-        get_stock_type,
-    )
-
-
+from .us_trading_rules_versions import (
+    PRICE_LIMIT_VERSIONS,
+    LOT_SIZE_VERSIONS,
+    SHORT_SALE_RULES_VERSIONS,
+    PDT_RULE_VERSIONS,
+    SETTLEMENT_VERSIONS,
+    PRICE_PRECISION_VERSIONS,
+    COMMISSION_VERSIONS,
+    RuleVersion,
+    get_exchange_from_symbol,
+    get_stock_type,
+)
 class USCircuitBreakerCalculator:
     """熔断机制计算器"""
 
@@ -535,37 +519,3 @@ class USSettlementCalculator:
             'settlement_cycle': cycle,
             'settlement_date': settlement_date
         }
-
-
-if __name__ == '__main__':
-    # 测试代码
-    test_date = date(2024, 6, 1)
-
-    # 测试零碎股
-    print("=== 零碎股计算测试 ===")
-    info = USLotSizeCalculator.get_lot_size_info('AAPL', test_date)
-    print(f"AAPL: {info}")
-
-    # 测试手续费
-    print("\n=== 手续费计算测试 ===")
-    fee = USCommissionCalculator.calculate_commission('AAPL', 100, 175.0, 'buy', test_date)
-    print(f"AAPL买入100股@175: {fee}")
-
-    fee = USCommissionCalculator.calculate_commission('AAPL', 100, 175.0, 'sell', test_date)
-    print(f"AAPL卖出100股@175: {fee}")
-
-    # 测试结算周期
-    print("\n=== 结算周期测试 ===")
-    settlement_2023 = USSettlementCalculator.get_settlement_info(date(2023, 6, 1))
-    print(f"2023年: {settlement_2023}")
-
-    settlement_2024 = USSettlementCalculator.get_settlement_info(date(2024, 6, 1))
-    print(f"2024年: {settlement_2024}")
-
-    # 测试熔断
-    print("\n=== 熔断测试 ===")
-    breaker = USCircuitBreakerCalculator.check_circuit_breaker(
-        index_level=4500, previous_close=5000,
-        trigger_time=time(10, 0), query_date=test_date
-    )
-    print(f"S&P 500下跌10%: {breaker}")

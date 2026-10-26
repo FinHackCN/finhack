@@ -10,42 +10,22 @@ from typing import Dict, Tuple, Optional, List
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP, ROUND_CEILING, ROUND_FLOOR
 
 # 尝试相对导入，如果失败则使用绝对导入
-try:
-    from .future_trading_rules_versions import (
-        get_future_exchange,
-        get_future_type,
-        get_future_product,
-        get_tick_size,
-        get_tick_value,
-        get_contract_size,
-        get_price_limit,
-        get_margin_ratio,
-        get_commission_info,
-        SPECIFIC_PRICE_LIMITS,
-        TICK_SIZE_RULES,
-        POSITION_LIMITS,
-        DELIVERY_MONTH_RESTRICTIONS,
-        RuleVersion,
-    )
-except ImportError:
-    from future_trading_rules_versions import (
-        get_future_exchange,
-        get_future_type,
-        get_future_product,
-        get_tick_size,
-        get_tick_value,
-        get_contract_size,
-        get_price_limit,
-        get_margin_ratio,
-        get_commission_info,
-        SPECIFIC_PRICE_LIMITS,
-        TICK_SIZE_RULES,
-        POSITION_LIMITS,
-        DELIVERY_MONTH_RESTRICTIONS,
-        RuleVersion,
-    )
-
-
+from .future_trading_rules_versions import (
+    get_future_exchange,
+    get_future_type,
+    get_future_product,
+    get_tick_size,
+    get_tick_value,
+    get_contract_size,
+    get_price_limit,
+    get_margin_ratio,
+    get_commission_info,
+    SPECIFIC_PRICE_LIMITS,
+    TICK_SIZE_RULES,
+    POSITION_LIMITS,
+    DELIVERY_MONTH_RESTRICTIONS,
+    RuleVersion,
+)
 class FuturePriceCalculator:
     """期货价格计算器"""
 
@@ -771,52 +751,3 @@ class FuturePositionValidator:
             'max_position': max_position,
             'message': f'临近交割月，需将持仓减至{max_position}手以下',
         }
-
-
-if __name__ == '__main__':
-    # 测试代码
-    test_date = date(2024, 1, 15)
-
-    # 测试涨跌停价计算
-    print("=== 涨跌停价计算测试 ===")
-    test_cases = [
-        ('IF2406.CFFEX', 3500.0),  # 股指期货
-        ('CU2406.SHFE', 68000.0),  # 铜期货
-        ('RB2406.SHFE', 3800.0),   # 螺纹钢期货
-    ]
-
-    for symbol, prev_close in test_cases:
-        result = FuturePriceCalculator.calculate_limit_prices(symbol, prev_close, test_date)
-        print(f"{symbol} (前结算: {prev_close}):")
-        print(f"  涨停: {result['upper_limit']}, 跌停: {result['lower_limit']}, 涨跌幅: {result['limit_ratio']}")
-        print()
-
-    # 测试保证金计算
-    print("=== 保证金计算测试 ===")
-    for symbol, prev_close in test_cases:
-        margin = FutureMarginCalculator.calculate_margin(symbol, 10, prev_close, 'initial', test_date)
-        print(f"{symbol}: 10手保证金 = {margin['margin']:.2f} 元")
-        print()
-
-    # 测试手续费计算
-    print("=== 手续费计算测试 ===")
-    for symbol, prev_close in test_cases:
-        commission = FutureCommissionCalculator.calculate_commission(
-            symbol, 10, prev_close, 'open', test_date
-        )
-        print(f"{symbol}: 开仓10手手续费 = {commission['commission']:.2f} 元")
-        print()
-
-    # 测试交割月验证
-    print("=== 交割月验证测试 ===")
-    symbol = 'IF2406.CFFEX'
-    test_dates = [
-        date(2024, 5, 1),
-        date(2024, 6, 1),
-        date(2024, 6, 15),
-    ]
-
-    for test_d in test_dates:
-        is_delivery = FutureDeliveryValidator.is_delivery_month(symbol, test_d)
-        ban_info = FutureDeliveryValidator.check_natural_person_ban(symbol, test_d)
-        print(f"{test_d}: 交割月={is_delivery}, 禁止={ban_info['is_banned']}, 原因={ban_info['reason']}")

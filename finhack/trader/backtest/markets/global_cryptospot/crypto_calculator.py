@@ -9,40 +9,21 @@ from datetime import date, timedelta
 from typing import Dict, Tuple, Optional, Union
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP, ROUND_CEILING, ROUND_FLOOR
 
-try:
-    from .crypto_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        COMMISSION_VERSIONS,
-        FUNDING_RATE_VERSIONS,
-        LEVERAGE_VERSIONS,
-        LIQUIDATION_VERSIONS,
-        PRICE_PRECISION_VERSIONS,
-        RuleVersion,
-        get_crypto_exchange,
-        get_crypto_pair_type,
-        get_base_currency,
-        get_quote_currency,
-        get_crypto_precision,
-    )
-except ImportError:
-    from crypto_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        COMMISSION_VERSIONS,
-        FUNDING_RATE_VERSIONS,
-        LEVERAGE_VERSIONS,
-        LIQUIDATION_VERSIONS,
-        PRICE_PRECISION_VERSIONS,
-        RuleVersion,
-        get_crypto_exchange,
-        get_crypto_pair_type,
-        get_base_currency,
-        get_quote_currency,
-        get_crypto_precision,
-    )
-
-
+from .crypto_trading_rules_versions import (
+    PRICE_LIMIT_VERSIONS,
+    LOT_SIZE_VERSIONS,
+    COMMISSION_VERSIONS,
+    FUNDING_RATE_VERSIONS,
+    LEVERAGE_VERSIONS,
+    LIQUIDATION_VERSIONS,
+    PRICE_PRECISION_VERSIONS,
+    RuleVersion,
+    get_crypto_exchange,
+    get_crypto_pair_type,
+    get_base_currency,
+    get_quote_currency,
+    get_crypto_precision,
+)
 class CryptoPriceCalculator:
     """加密货币价格计算器"""
 
@@ -655,39 +636,3 @@ class CryptoLiquidationCalculator:
             'bankruptcy_price': bankruptcy_price,
             'maintenance_margin': entry_price * mmr,
         }
-
-
-if __name__ == '__main__':
-    # 测试代码
-    test_date = date(2024, 1, 15)
-
-    # 测试涨跌停价计算
-    print("=== 涨跌停价计算测试 ===")
-    test_cases = [
-        ('BTCUSDT', 45000.0),    # 现货
-        ('ETHUSDT', 2500.0),     # 现货
-        ('BTCPERP', 45000.0),    # 合约
-    ]
-
-    for symbol, prev_close in test_cases:
-        result = CryptoPriceCalculator.calculate_limit_prices(symbol, prev_close, test_date)
-        print(f"{symbol} (前收盘: {prev_close}):")
-        print(f"  涨停: {result['upper_limit']}, 跌停: {result['lower_limit']}")
-        print(f"  熔断机制: {result['has_circuit_breaker']}")
-
-    # 测试手续费
-    print("\n=== 手续费计算测试 ===")
-    for symbol, _ in test_cases:
-        fee = CryptoCommissionCalculator.calculate_commission(symbol, 1.0, 45000, 'buy', 'limit', test_date)
-        print(f"{symbol}: 手续费={fee['commission']}, 费率={fee['fee_rate']}")
-
-    # 测试资金费率
-    print("\n=== 资金费率计算测试 ===")
-    for symbol, _ in test_cases:
-        funding = CryptoFundingRateCalculator.calculate_funding_rate(symbol, 45100, 45000, test_date)
-        print(f"{symbol}: 资金费率={funding['funding_rate']}")
-
-    # 测试强平价格（合约）
-    print("\n=== 强平价格计算测试 ===")
-    liq_price = CryptoLiquidationCalculator.calculate_liquidation_price('BTCPERP', 45000, 10, 'long', test_date)
-    print(f"BTCPERP 10倍做多开仓价45000: 强平价={liq_price['liquidation_price']}, 破产价={liq_price['bankruptcy_price']}")

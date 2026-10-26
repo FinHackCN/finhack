@@ -10,27 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirna
 
 from datetime import date
 
-# 直接导入模块
-import importlib.util
-
-# 加载 future_trading_rules_versions
-spec = importlib.util.spec_from_file_location(
-    "future_trading_rules_versions",
-    "/mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/cn_future/future_trading_rules_versions.py"
-)
-future_trading_rules_versions = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(future_trading_rules_versions)
-
-# 加载 future_calculator
-spec = importlib.util.spec_from_file_location(
-    "future_calculator",
-    "/mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/cn_future/future_calculator.py"
-)
-future_calculator = importlib.util.module_from_spec(spec)
-
-# 注入依赖
-sys.modules['future_trading_rules_versions'] = future_trading_rules_versions
-spec.loader.exec_module(future_calculator)
+# 正常包导入（原 spec_from_file_location 文件级加载依赖被删的裸 import 兜底分支）
+from finhack.trader.backtest.markets.cn_future import future_trading_rules_versions, future_calculator
 
 
 def test_helper_functions():

@@ -10,32 +10,17 @@ from typing import Dict, Tuple, Optional, Union
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP, ROUND_CEILING, ROUND_FLOOR
 
 # 尝试相对导入，如果失败则使用绝对导入
-try:
-    from .etf_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        PRICE_CAGE_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        COMMISSION_VERSIONS,
-        RuleVersion,
-        get_etf_board_type,
-        get_etf_type,
-        get_exchange_from_symbol,
-    )
-except ImportError:
-    from etf_trading_rules_versions import (
-        PRICE_LIMIT_VERSIONS,
-        LOT_SIZE_VERSIONS,
-        PRICE_CAGE_VERSIONS,
-        LIMIT_PRICE_CALCULATION_VERSIONS,
-        COMMISSION_VERSIONS,
-        RuleVersion,
-        get_etf_board_type,
-        get_etf_type,
-        get_exchange_from_symbol,
-    )
-
-
+from .etf_trading_rules_versions import (
+    PRICE_LIMIT_VERSIONS,
+    LOT_SIZE_VERSIONS,
+    PRICE_CAGE_VERSIONS,
+    LIMIT_PRICE_CALCULATION_VERSIONS,
+    COMMISSION_VERSIONS,
+    RuleVersion,
+    get_etf_board_type,
+    get_etf_type,
+    get_exchange_from_symbol,
+)
 class ETFPriceCalculator:
     """ETF价格计算器"""
 
@@ -542,33 +527,3 @@ class ETFDividendAdjuster:
         truncated = truncated.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
         return float(truncated)
-
-
-if __name__ == '__main__':
-    # 测试代码
-    test_date = date(2024, 1, 15)
-
-    # 测试涨跌停价计算
-    print("=== 涨跌停价计算测试 ===")
-    test_cases = [
-        ('510300.SH', 4.500),  # 主板ETF
-        ('588000.SH', 1.200),  # 科创板ETF
-        ('159915.SZ', 2.300),  # 创业板ETF
-    ]
-
-    for symbol, prev_close in test_cases:
-        result = ETFPriceCalculator.calculate_limit_prices(symbol, prev_close, test_date)
-        print(f"{symbol} (前收盘: {prev_close}):")
-        print(f"  涨停: {result['upper_limit']}, 跌停: {result['lower_limit']}, 涨跌幅: {result['limit_ratio']}")
-
-    # 测试最小交易单位
-    print("\n=== 最小交易单位测试 ===")
-    for symbol, _ in test_cases:
-        info = ETFLotSizeCalculator.get_lot_size_info(symbol, test_date)
-        print(f"{symbol}: 最小买入={info['min_buy']}, 增量={info['buy_increment']}")
-
-    # 测试手续费
-    print("\n=== 手续费计算测试 ===")
-    for symbol, _ in test_cases:
-        fee = ETFCommissionCalculator.calculate_commission(symbol, 1000, 4.5, 'buy', test_date)
-        print(f"{symbol}: 佣金={fee['commission']}, 印花税={fee['stamp_tax']}, 总费用={fee['total_fee']}")
