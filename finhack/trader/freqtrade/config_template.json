@@ -1,0 +1,38 @@
+{
+ "strategy": "BuyholdBridgeStrategy",
+ "max_open_trades": 1,
+ "stake_currency": "USDT",
+ "stake_amount": "unlimited",
+ "tradable_balance_ratio": 1.0,
+ "dry_run": true,
+ "exchange": {
+  "name": "binance",
+  "pair_whitelist": [
+   "BTC/USDT"
+  ],
+  "pair_blacklist": [],
+  "skip_pair_validation": true,
+  "skip_opening_update": true
+ },
+ "entry_pricing": {
+  "use_order_book": false
+ },
+ "exit_pricing": {
+  "use_order_book": false
+ },
+ "timerange": "20240501-20240531",
+ "starting_balance": 100000,
+ "fee": 0.0,
+ "timeframe": "1d",
+ "strategy_path": "/tmp/ft_ws/strategies",
+ "datadir": "/tmp/ft_ws/data/binance",
+ "user_data_dir": "/tmp/ft_ws",
+ "export": "none",
+ "logfile": "/tmp/ft_ws/ft.log",
+ "pairlists": [
+  {
+   "method": "StaticPairList"
+  }
+ ],
+ "dataformat_ohlcv": "json"
+}
