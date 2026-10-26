@@ -471,8 +471,11 @@ class TradeCenter:
                     )
                     return None
 
-            import uuid
-            order_id = f"order_{symbol}_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
+            # 确定性 order_id：自增计数器（同输入两次回测逐字可复现）。
+            # 历史教训：曾用 uuid4 导致同策略两次运行漂移 ±8pp——部分成交随机
+            # 比例以 crc32(order_id|bar_time) 为种子，uuid4 使种子每次不同。
+            order_id = f"order_{symbol}_{self.order_id_counter:06d}"
+            self.order_id_counter += 1
 
             # 对于市价单，获取并固定当前价格
             market_price = None
