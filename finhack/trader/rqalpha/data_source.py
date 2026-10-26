@@ -220,6 +220,7 @@ def build_data_source(klines_df: pd.DataFrame, skeleton_dir: str,
                     'de_listed_date': '2999-12-31',
                     'exchange': obi.split('.')[1],
                     'board_type': '主板',   # KSH/BJS 才特殊；主板 10% 涨跌停
+                    'market_tplus': 1,      # A股 T+1（默认 0 会放行当日卖——T+1 探针实证）
                     'dominant_commission_ratio': 0, 'commission_type': 'BY_MONEY',
                 }, market=market))
             # 指数（available_data_range 硬编码查 '000001.XSHG'）
