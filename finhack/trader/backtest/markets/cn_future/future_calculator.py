@@ -605,6 +605,16 @@ class FutureDeliveryValidator:
         exchange = get_future_exchange(symbol)
         delivery_year, delivery_month = FutureDeliveryValidator.parse_delivery_month(symbol)
 
+        # 连续合约（如 A.DCE）解析不出交割月 → parse 返回 (0,0)。
+        # 此类合成标的无交割概念，不适用自然人交割月禁令；
+        # 否则 year > 0 分支会把 (0,0) 误判为「合约已过期」（实测拒单根因）。
+        if delivery_year == 0 and delivery_month == 0:
+            return {
+                'is_banned': False,
+                'reason': '',
+                'days_until_ban': None,
+            }
+
         # 获取禁止规则
         ban_days_ahead = DELIVERY_MONTH_RESTRICTIONS['natural_person_ban_days'].get(exchange, 15)
 

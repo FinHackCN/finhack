@@ -48,6 +48,24 @@ class CnStockMarketAdapter(BaseMarket):
 
         logger.info(f"中国股票市场适配器初始化完成，支持频率: {self.supported_frequencies}")
 
+    def get_lot_size(self, symbol: str) -> int:
+        """按证券类型返回最小交易单位（覆盖 BaseMarket 的静态 100）。
+
+        - 可转债（沪 11xxxx / 深 12xxxx）：1 手 = 10 张（沪深一致）
+        - 期权（.SHO/.SZO 后缀）：按张 = 1
+        - 股票/场内基金：100 股
+        （cn_cb/cn_option 市场共用本 adapter——MARKET_ADAPTERS 别名复用）
+        """
+        try:
+            code, _, suffix = symbol.partition('.')
+            if suffix in ('SH', 'SZ') and code[:2] in ('11', '12'):
+                return 10
+            if suffix in ('SHO', 'SZO'):
+                return 1
+        except Exception:
+            pass
+        return self.trading_limits.get('lot_size', 100)
+
     # ==================== 涨跌停校验 ====================
 
     def validate_order(self, symbol: str, volume: float, price: float,

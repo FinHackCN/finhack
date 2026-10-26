@@ -1015,7 +1015,14 @@ class TradeCenter:
                     continue
 
             if symbol not in market_data:
-                Log.logger.debug(f"[{time_str}] 跳过订单 {order_id}: {symbol} 不在市场数据中")
+                # 静默黑洞可见性：订单提交后因标的不在行情快照而永挂，
+                # 需 WARNING 级别暴露（us_stock tz 数据实测静默丢单根因）。
+                # 每订单仅警告一次防刷屏。
+                if not getattr(order, '_warned_no_data', False):
+                    order._warned_no_data = True
+                    Log.logger.warning(
+                        f"[{time_str}] 跳过订单 {order_id}: {symbol} 不在市场数据中"
+                        f"（可用标的: {list(market_data.keys())[:5]}）")
                 continue
 
             quote = market_data[symbol]

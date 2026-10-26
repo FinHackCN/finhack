@@ -14,6 +14,26 @@ from datetime import date
 from finhack.trader.backtest.markets.cn_future import future_trading_rules_versions, future_calculator
 
 
+def test_continuous_contract_not_banned():
+    """连续合约（无 YYMM，如 A.DCE）不得被交割月禁令误杀。
+
+    回归锚点：修复前 parse_delivery_month 返回 (0,0) 安全默认值，
+    check_natural_person_ban 的 year > delivery_year 分支把它判成
+    「合约已过期」拒单（2026-03 A.DCE 实测）。
+    """
+    V = future_calculator.FutureDeliveryValidator
+    # 解析不出交割月 → (0,0)
+    assert V.parse_delivery_month('A.DCE') == (0, 0)
+    assert V.parse_delivery_month('RB.SHFE') == (0, 0)
+    # 连续合约不适用自然人交割月禁令
+    info = V.check_natural_person_ban('A.DCE', date(2026, 3, 2))
+    assert info['is_banned'] is False, info
+    # 真实合约语义不受影响：过期/交割月照常禁止
+    assert V.check_natural_person_ban('IF2406.CFFEX', date(2026, 3, 2))['is_banned'] is True
+    assert V.check_natural_person_ban('IF2406.CFFEX', date(2024, 6, 14))['is_banned'] is True
+    assert V.check_natural_person_ban('IF2406.CFFEX', date(2024, 4, 1))['is_banned'] is False
+
+
 def test_helper_functions():
     """测试辅助函数"""
     print("=" * 50)

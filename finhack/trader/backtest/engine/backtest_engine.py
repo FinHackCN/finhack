@@ -1238,8 +1238,10 @@ class BacktestEngine:
                 func(self.context)
                 Log.logger.debug(f"执行定时任务成功: {function_name}")
 
-                # 注意：不再立即撮合，让订单在后续的分钟级撮合事件中自然成交
-                # 分钟级回测中，后续每分钟都会触发撮合事件
+                # 注意：不在此处立即擬合——部分市场（cn_stock）当日后续还有
+                # TRY_MATCH 事件，提前擬合会改变撮合时点/价格语义（v1/ma_cross
+                # 基线漂移实测）。当日无后续擬合事件的订单由
+                # _handle_market_end_sync 的收盘前兜底擬合救回（us_stock 黑洞修复）。
 
             else:
                 Log.logger.warning(f"未找到定时任务函数: {function_name}")
@@ -1280,6 +1282,11 @@ class BacktestEngine:
                     quote_df = self.data_center.get_quotes(symbols_list, freq=freq, time=current_time, fields=['close', 'volume'])
                     if not quote_df.empty:
                         market_data = _match_quote_symbols(quote_df, symbols_list)
+                    else:
+                        # 静默黑洞可见性：行情快照为空时活跃订单永挂（us_stock 实测）
+                        Log.logger.warning(
+                            f"[{TimeFormatter.format(current_time)}] 定时任务后撮合: "
+                            f"get_quotes 返回空（symbols={symbols_list[:3]}, freq={freq}）")
                 else:
                     # 分钟线数据
                     start_time = current_time - timedelta(minutes=5)
@@ -1411,6 +1418,19 @@ class BacktestEngine:
 
     def _handle_market_end_sync(self, event):
         """处理收盘事件 - 同步版本"""
+        # 收盘前兜底擬合（仅 1d）：部分市场 adapter 的 1d 事件序列中
+        # TRY_MATCH 早于策略调度时刻（us_stock 09:30 vs 策略 09:35），
+        # 当日再无擬合事件 → 订单被收盘静默撤销永不成交（实测黑洞）。
+        # 在收盘守卫窗口内（daily_close_time+60s 容差），get_quotes 可见
+        # 当日 bar → 兜底擬合用当日收盘价，与 cn_stock 原生 TRY_MATCH 语义一致。
+        # 1m 不兑底：每分钟都有 TRY_MATCH，提前兑底会破坏防未来函数的延迟擬合。
+        try:
+            freq_me = self.context.get('settings', {}).get('freq', '1d')
+            if freq_me == '1d' and self.trade_center.active_orders:
+                self._try_match_after_scheduled_task_sync()
+        except Exception as e:
+            Log.logger.error(f"收盘前兜底擬合失败: {e}")
+
         # 取消所有未成交订单（市价单和限价单）
         # 限价单不应跨日存活：A股限价单有效期仅为当日，期货亦然
         for order_id, order in list(self.trade_center.active_orders.items()):

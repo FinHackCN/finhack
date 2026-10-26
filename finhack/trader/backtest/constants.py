@@ -65,6 +65,8 @@ MIN_ORDER_QUANTITY = {
     'cn_stock': 100,
     'cn_fund': 100,
     'cn_future': 1,
+    'cn_cb': 10,        # 可转债 1 手 = 10 张（沪深一致），非 100 股
+    'cn_option': 1,     # 期权按张
     'global_cryptospot': 0.0001,  # 支持小数，但设置最小阈值避免浮点精度问题
     'global_cryptoswap': 0.0001,
     'hk_stock': 100,

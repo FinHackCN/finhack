@@ -178,8 +178,10 @@ class BaseMarket(ABC):
         Returns:
             tuple[bool, str]: (是否有效, 错误信息)
         """
-        # 检查数量限制
-        min_volume = self.trading_limits.get('min_order_volume', 0)
+        # 检查数量限制（最小下单量与证券类型 lot 一致——可转债 10 张/期权 1 张，
+        # 取配置 min_order_volume 与 get_lot_size 较小者，避免 cn_cb 误用股票 100 股下限）
+        min_volume = min(self.trading_limits.get('min_order_volume', 0) or 0,
+                         self.get_lot_size(symbol))
         if volume < min_volume:
             return False, f"交易数量不能小于 {min_volume}"
         
