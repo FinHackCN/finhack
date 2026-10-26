@@ -246,7 +246,13 @@ class NautilusHost:
         factory = self._bridge.order_factory
         instrument_id = self._instrument_ids[symbol]
         o_side = OrderSide.BUY if str(side).upper().endswith('BUY') else OrderSide.SELL
-        qty = Quantity(int(volume), 0)  # v2 无 factory.quantity 辅助，直接构造
+        # 小数市场（crypto 0.01 BTC）：int() 截 0 → Quantity not positive 报错。
+        # 精度自适应：v>=1 取整（整数股/手），v<1 保留 8 位小数（crypto 精度）。
+        v = float(volume)
+        if v >= 1:
+            qty = Quantity(int(v), 0)
+        else:
+            qty = Quantity(round(v, 8), 8)
         if price is not None:
             order = factory.limit(instrument_id, o_side, qty, Price(float(price), 2))
         else:
@@ -319,17 +325,26 @@ class NautilusHost:
         return self._bridge.cache.orders()
 
     def get_trades(self, context=None, **kw):
-        return self._bridge.cache.orders_filled()
+        # nautilus rc7 Cache 无 orders_filled（orders_closed 存在）——
+        # 过滤 FILLED 状态单保证语义一致
+        return [o for o in self._bridge.cache.orders()
+                if getattr(o.status, 'value', str(o.status)) == 'FILLED']
 
     # ================================================================
     # 便利域（与 order_buy_sync 同语义：市价/限价直接转发）
     # ================================================================
 
     def order_buy(self, context, symbol, volume, price=None, **kw):
-        return self._to_nautilus_order(symbol, 'BUY', int(volume), price)
+        return self._to_nautilus_order(symbol, 'BUY', self._norm_vol(volume), price)
 
     def order_sell(self, context, symbol, volume, price=None, **kw):
-        return self._to_nautilus_order(symbol, 'SELL', int(volume), price)
+        return self._to_nautilus_order(symbol, 'SELL', self._norm_vol(volume), price)
+
+    @staticmethod
+    def _norm_vol(volume) -> float:
+        """整数市场去尾差；小数市场（crypto）保留（int() 截 0 实测）。"""
+        v = float(volume)
+        return int(v) if v >= 1 else v
 
     def order_short(self, context, symbol, volume, price=None, **kw):
         # 现货市场做空准入与 native 对齐：拒绝（native 3396e99 修复后语义）

@@ -106,13 +106,18 @@ class NautilusTrader:
         from nautilus_trader.config import BacktestEngineConfig
         from nautilus_trader.execution import MakerTakerFeeModel
         from nautilus_trader.model import (
-            AccountType, Bar, BarType, Currency, Equity, InstrumentId,
+            AccountType, Bar, BarType, Currency, CurrencyPair, Equity, InstrumentId,
             Money, OmsType, Price, Quantity, Symbol, Venue, TraderId,
         )
 
         venue_name = host._venue_name
         venue = Venue(venue_name)
-        currency = Currency.from_str("CNY")
+        # crypto 系市场：小数数量（0.01 BTC）——Equity 固定整数股，会把 0.01
+        # 规约成 0 静默不成交（BTCUSDT 实测）；CurrencyPair 带 size_precision=8。
+        # 计价随之切 USDT（相对收益 gap_bp 对账不受计价币影响）。
+        is_crypto = any('USDT' in str(s) for s in universe) or \
+            getattr(ctx, 'market', '') in ('global_cryptospot', 'global_cryptoswap')
+        currency = Currency.from_str('USDT' if is_crypto else 'CNY')
 
         engine = BacktestEngine(config=BacktestEngineConfig(
             trader_id=TraderId("FINHACK-001"),
@@ -123,7 +128,9 @@ class NautilusTrader:
         engine.add_venue(
             venue=venue,
             oms_type=OmsType.NETTING,
-            account_type=AccountType.CASH,
+            # 多币现货（CurrencyPair）要求 MARGIN 账户（CASH 仅单币）；
+            # 非加密市场保持 CASH 语义不变
+            account_type=AccountType.MARGIN if is_crypto else AccountType.CASH,
             starting_balances=[Money(ctx.cash, currency)],
             base_currency=currency,
             # v2 要求显式 fee_model：v1 对账先零费（费用语义差异进白名单，后续与 native 费率参数对齐）
@@ -142,15 +149,33 @@ class NautilusTrader:
         for sym in universe:
             instrument_id = InstrumentId(Symbol(sym), venue)
             host._instrument_ids[sym] = instrument_id
-            instr = Equity(
-                instrument_id=instrument_id,
-                raw_symbol=Symbol(sym),
-                currency=currency,
-                price_precision=2,
-                price_increment=Price(0.01, 2),
-                ts_event=0,
-                ts_init=0,
-            )
+            if is_crypto:
+                # BTCUSDT → base BTC / quote USDT（尾部 USDT/USD/BTC 依次剥离）
+                s = str(sym)
+                quote = next((q for q in ('USDT', 'USDC', 'USD') if s.endswith(q)), 'USDT')
+                base = s[:-len(quote)] or s
+                instr = CurrencyPair(
+                    instrument_id=instrument_id,
+                    raw_symbol=Symbol(sym),
+                    base_currency=Currency.from_str(base),
+                    quote_currency=Currency.from_str(quote),
+                    price_precision=2,
+                    size_precision=8,
+                    price_increment=Price(0.01, 2),
+                    size_increment=Quantity(1e-8, 8),
+                    ts_event=0,
+                    ts_init=0,
+                )
+            else:
+                instr = Equity(
+                    instrument_id=instrument_id,
+                    raw_symbol=Symbol(sym),
+                    currency=currency,
+                    price_precision=2,
+                    price_increment=Price(0.01, 2),
+                    ts_event=0,
+                    ts_init=0,
+                )
             engine.add_instrument(instr)
 
             bt = BarType.from_str(f"{instrument_id}-1-DAY-LAST-EXTERNAL")
@@ -160,7 +185,7 @@ class NautilusTrader:
             df = host._kline_view([sym], ctx.start_time, None)
             if df.empty:
                 continue
-            bars = self._df_to_bars(df, bt)
+            bars = self._df_to_bars(df, bt, vol_precision=8 if is_crypto else 0)
             engine.add_data(bars)
 
         # ---- bridge strategy ----
@@ -173,10 +198,13 @@ class NautilusTrader:
         print("[nautilus-trader] engine.run() 完成", flush=True)
         return host.build_result()
 
-    def _df_to_bars(self, df, bar_type):
+    def _df_to_bars(self, df, bar_type, vol_precision: int = 0):
         """finhack klines（time 索引，OHLCV 列）→ nautilus Bar 列表。
 
         时间戳语义：日线 bar 的 ts_event = 当日 15:00（收盘时刻）→ epoch ns。
+        vol_precision：须与 instrument size_precision 一致——crypto=8 时
+        volume 用 0 精度会被 matching engine 跳过（Invalid bar volume
+        precision，BTCUSDT 实测 → No market → 全部拒单）。
         """
         from nautilus_trader.model import Bar, Price, Quantity
 
@@ -194,7 +222,7 @@ class NautilusTrader:
                 Price(float(r['high']), 2),
                 Price(float(r['low']), 2),
                 Price(float(r['close']), 2),
-                Quantity(float(r.get('volume', 0) or 0), 0),
+                Quantity(float(r.get('volume', 0) or 0), vol_precision),
                 ns, ns,
             ))
         return rows
