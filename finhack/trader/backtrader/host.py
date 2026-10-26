@@ -1,0 +1,407 @@
+# -*- coding: utf-8 -*-
+"""
+BacktraderTrader vendor 宿主（v1：cn_stock 1d；镜像 veighna/rqalpha host 架构）。
+
+引擎：backtrader Cerebro（cheat_on_close=True → 当根收盘成交，与 native 同语义）
+- 数据：bt.feeds.PandasData 逐标的灌入（仅回测窗口；暖机历史由 host._kline_view 供策略）
+- 桥接：bt.Strategy 子类 next() → 宿主 → finhack 策略 23-API
+- 撮合：市价单在当根 close 成交（coc）——四个外部引擎中与 native 语义最贴近
+"""
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+
+from finhack.trader.vendor_common.base import (
+    VendorContext, VendorResult, bind_strategy_apis, compute_summary,
+    capability_matrix,
+)
+
+
+class _Pos:
+    def __init__(self, symbol: str, volume: int, avg_price: float):
+        self.symbol = symbol
+        self.volume = volume
+        self.avg_price = avg_price
+
+
+class _Account:
+    def __init__(self, cash: float, total: float, market_value: float = 0.0):
+        self.cash_available = cash
+        self.total_assets = total
+        self.market_value = market_value
+
+
+class BacktraderHost:
+    def __init__(self):
+        self.ctx: Optional[VendorContext] = None
+        self.capability_gaps: List[str] = []
+        self._klines: Optional[pd.DataFrame] = None
+        self._klines_loaded = False
+        self._dc = None
+        self._current_dt: Optional[datetime] = None
+        self._daily_tasks: List[Dict[str, Any]] = []
+        self._g: Dict[str, Any] = {}
+        self._equity_rows: List[Dict[str, Any]] = []
+        self._order_log: List[Dict[str, Any]] = []
+        self._fills: List[Dict[str, Any]] = []     # notify_order 捕获的成交
+        self._strategy_impl = None
+        self._bridge = None                        # bt.Strategy 桥实例
+        self._data_map: Dict[str, Any] = {}        # code → bt data feed
+        self.bound_apis: List[str] = []
+        self._meta_fill_semantics = {
+            'entry_price': 'current_bar_close（cheat_on_close）',
+            'partial_fill': False, 'liquidity': False,
+            't_plus_1': False, 'modify': False,
+        }
+
+    # ================================================================
+    # 数据（与其他 host 同逻辑）
+    # ================================================================
+
+    def setup(self, ctx: VendorContext) -> None:
+        self.ctx = ctx
+
+    def _ensure_klines(self, codes=None):
+        if self._klines_loaded:
+            return
+        ctx = self.ctx
+        warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
+        df = None
+        try:
+            from finhack.trader.backtest.core.data_center import DataCenter
+            dc = DataCenter(project_path=ctx.project_path, market=ctx.market, freq=ctx.freq)
+            self._dc = dc
+            df = dc.get_klines(codes=codes, freq=ctx.freq,
+                               start_time=warmup_start, end_time=ctx.end_time)
+        except Exception as e:
+            print(f"[bt-host] DataCenter 不可用（{type(e).__name__}: {e}），回退 parquet 直读", flush=True)
+        if df is None or (hasattr(df, 'empty') and df.empty):
+            df = self._load_klines_parquet(codes, start_override=warmup_start)
+        if df is None or df.empty:
+            raise RuntimeError(f"[bt-host] 无数据: {ctx.market} {ctx.start_time}~{ctx.end_time}")
+        names = getattr(df.index, 'names', None) or []
+        if 'time' not in names:
+            df = df.set_index(['time', 'code']) if 'time' in df.columns else df.set_index(df.columns[0])
+        if 'code' not in (getattr(df.index, 'names', None) or []):
+            if 'code' in df.columns:
+                df = df.reset_index().set_index(['time', 'code'])
+        self._klines = df.sort_index()
+        self._klines_loaded = True
+
+    def _load_klines_parquet(self, codes=None, start_override=None):
+        base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
+                            'codebased', self.ctx.market, self.ctx.freq)
+        start = start_override or self.ctx.start_time
+        y0 = int(start[:4]); y1 = int(self.ctx.end_time[:4])
+        frames = []
+        for y in range(y0, y1 + 1):
+            p = os.path.join(base, f"{y}.parquet")
+            if os.path.exists(p):
+                frames.append(pd.read_parquet(p))
+        if not frames:
+            return None
+        df = pd.concat(frames, ignore_index=True)
+        df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
+        if codes:
+            cl = [codes] if isinstance(codes, str) else list(codes)
+            df = df[df['code'].isin(cl)]
+        df = df[(df['time'] >= pd.Timestamp(start)) &
+                (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
+        return df.set_index(['time', 'code']).sort_index()
+
+    def _stock_universe(self, limit: int = 10) -> List[str]:
+        names = getattr(self._klines.index, 'names', None) or []
+        if 'code' in names:
+            return [str(c) for c in self._klines.index.get_level_values('code').unique()[:limit]]
+        if 'code' in self._klines.columns:
+            return [str(c) for c in self._klines['code'].unique()[:limit]]
+        return []
+
+    def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any]):
+        self._strategy_impl = strategy_cls(config=strategy_config)
+        self.bound_apis = bind_strategy_apis(self, self._strategy_impl, strict=False)
+
+    # ================================================================
+    # 桥回调（bt.Strategy.next 链内）
+    # ================================================================
+
+    def on_bt_next(self, dt: datetime) -> None:
+        self._current_dt = dt
+        ctx = self._fh_context()
+        for task in sorted(self._daily_tasks, key=lambda t: t['time']):
+            try:
+                task['func'](ctx)
+            except Exception as e:
+                import traceback
+                print(f"[bt-host] 回调 {task['func'].__name__} 异常: {e}")
+                traceback.print_exc()
+        self._record_equity()
+
+    def on_bt_notify_order(self, order) -> None:
+        """notify_order → 记录成交（executed 才有成交价）。"""
+        try:
+            if order.executed and order.executed.size:
+                self._fills.append({
+                    'order_ref': order.ref,
+                    'symbol': self._vt_of_data(order.data),
+                    'side': 'BUY' if order.isbuy() else 'SELL',
+                    'price': float(order.executed.price),
+                    'volume': float(abs(order.executed.size)),
+                    'ts': self._current_dt.isoformat() if self._current_dt else None,
+                })
+        except Exception:
+            pass
+
+    def _vt_of_data(self, data) -> str:
+        for code, d in self._data_map.items():
+            if d is data:
+                return code
+        return getattr(data, '_name', '?')
+
+    def _record_equity(self):
+        try:
+            br = self._bridge.broker
+            cash = float(br.getcash())
+            total = float(br.getvalue())
+            mv = total - cash
+            prev = self._equity_rows[-1]['total'] if self._equity_rows else (self.ctx.cash if self.ctx else 0)
+            self._equity_rows.append({
+                'date': self._current_dt.strftime('%Y-%m-%d') if self._current_dt else '',
+                'cash': round(cash, 4), 'market_value': round(mv, 4),
+                'total': round(total, 4),
+                'returns': (total / prev - 1) if prev else 0.0,
+            })
+        except Exception as e:
+            print(f"[bt-host] 权益记录异常: {e}")
+
+    def _fh_context(self) -> Dict[str, Any]:
+        return {'current_dt': self._current_dt, 'g': self._g,
+                'scheduled_tasks': self._daily_tasks}
+
+    # ================================================================
+    # 调度域
+    # ================================================================
+
+    def run_daily(self, func, time="14:50:00"):
+        self._daily_tasks.append({'func': func, 'time': time})
+
+    def run_weekly(self, func, weekday=None, time="09:30"):
+        pass
+
+    def run_monthly(self, func, monthday=1, time="09:30"):
+        pass
+
+    def run_interval(self, func, seconds=60):
+        pass
+
+    # ================================================================
+    # 行情域（直查预加载 df）
+    # ================================================================
+
+    def _kline_view(self, codes=None, start_time=None, end_time=None, freq=None):
+        df = self._klines
+        if df is None or df.empty:
+            return pd.DataFrame()
+        if codes:
+            codes = [codes] if isinstance(codes, str) else codes
+            lvl = 'code' if (hasattr(df.index, 'names') and 'code' in (df.index.names or [])) else None
+            if lvl:
+                df = df[df.index.get_level_values('code').isin(codes)]
+        if hasattr(df.index, 'names') and 'time' in (df.index.names or []):
+            tidx = df.index.get_level_values('time')
+        else:
+            tidx = df.index
+        keep = pd.Series(True, index=tidx)
+        if start_time is not None:
+            keep &= tidx >= pd.Timestamp(start_time)
+        if end_time is not None:
+            keep &= tidx <= pd.Timestamp(end_time)
+        if self._current_dt is not None:
+            keep &= tidx <= pd.Timestamp(self._current_dt)
+        return df[keep.values].sort_index()
+
+    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
+        return self._kline_view(codes, start_time, end_time)
+
+    def get_kline(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
+        return self._kline_view(codes, start_time, end_time)
+
+    def get_price(self, code, time=None):
+        return self.get_current_price(None, code, time)
+
+    def get_quotes(self, codes, freq=None, time=None, fields=None):
+        df = self._kline_view(codes, None, time)
+        return df[fields] if fields and not df.empty else df
+
+    def get_factors(self, names, codes, start_time=None, end_time=None, freq=None):
+        raise NotImplementedError("[bt-host] factors 未接入（v2 计划）")
+
+    def get_stock_list(self, market=None, use_cache=True):
+        try:
+            return self._dc.get_stock_list(market=market or self.ctx.market, use_cache=use_cache)
+        except Exception:
+            names = getattr(self._klines.index, 'names', None) or []
+            if 'code' in names:
+                return self._klines.index.get_level_values('code').unique().tolist()
+            return []
+
+    def get_trading_calendar(self, start_time=None, end_time=None):
+        names = getattr(self._klines.index, 'names', None) or []
+        tidx = self._klines.index.get_level_values('time') if 'time' in names else self._klines.index
+        return sorted({pd.Timestamp(t).strftime('%Y-%m-%d') for t in tidx})
+
+    def get_current_price(self, context, code, time=None):
+        df = self._kline_view([code], None, None)
+        if df.empty:
+            return None
+        return float(df['close'].iloc[-1])
+
+    # ================================================================
+    # 下单域：市价单 + cheat_on_close（当根收盘成交）
+    # ================================================================
+
+    def _bt_submit(self, symbol: str, side: str, volume: int, price=None):
+        import backtrader as bt
+        data = self._data_map.get(symbol)
+        if data is None:
+            raise KeyError(f"[bt-host] 标的未注册 data feed: {symbol}")
+        vol = abs(int(volume))
+        if vol <= 0:
+            return None
+        br = self._bridge
+        if str(side).upper().startswith('BUY'):
+            order = br.buy(data=data, size=vol,
+                           exectype=bt.Order.Market if price is None else bt.Order.Limit,
+                           price=price)
+        else:
+            order = br.sell(data=data, size=vol,
+                            exectype=bt.Order.Market if price is None else bt.Order.Limit,
+                            price=price)
+        self._order_log.append({
+            'order_ref': order.ref if order else None,
+            'symbol': symbol, 'side': str(side).upper(),
+            'type': 'LIMIT' if price else 'MARKET',
+            'price': float(price) if price else None,
+            'volume': vol,
+            'ts': self._current_dt.isoformat() if self._current_dt else None,
+        })
+        return order
+
+    def place_order(self, adapter_id, symbol, side, order_type, volume, price=None, **kw):
+        return self._bt_submit(symbol, getattr(side, 'value', side), int(volume), price)
+
+    def order_buy(self, context, symbol, volume, price=None, **kw):
+        return self._bt_submit(symbol, 'BUY', int(volume), price)
+
+    def order_sell(self, context, symbol, volume, price=None, **kw):
+        return self._bt_submit(symbol, 'SELL', int(volume), price)
+
+    def order_short(self, context, symbol, volume, price=None, **kw):
+        raise NotImplementedError("[bt-host] v1 不做空")
+
+    def close_short(self, context, symbol, volume=None, price=None, **kw):
+        raise NotImplementedError("[bt-host] v1 不做空")
+
+    def close_long(self, context, symbol, volume=None, price=None, **kw):
+        vol = volume
+        if vol is None:
+            for p in self.get_positions(context):
+                if p.symbol == symbol:
+                    vol = p.volume
+        return self._bt_submit(symbol, 'SELL', int(vol or 0), price) if vol else None
+
+    def cancel_order(self, order_id, **kw):
+        return False
+
+    # ================================================================
+    # 查询域
+    # ================================================================
+
+    def get_positions(self, context=None, symbol=None, **kw):
+        out = []
+        for code, d in self._data_map.items():
+            pos = self._bridge.getposition(d)
+            vol = int(pos.size or 0)
+            if not vol:
+                continue
+            out.append(_Pos(code, vol, float(pos.price or 0)))
+        return out
+
+    def get_account(self, context=None, **kw):
+        br = self._bridge.broker
+        cash = float(br.getcash())
+        total = float(br.getvalue())
+        return _Account(cash, total, total - cash)
+
+    def get_cash(self, context=None, **kw):
+        return float(self._bridge.broker.getcash())
+
+    def get_orders(self, **kw):
+        return list(self._order_log)
+
+    def get_trades(self, **kw):
+        return list(self._fills)
+
+    # ================================================================
+    # 配置域
+    # ================================================================
+
+    def set_benchmark(self, code):
+        self._g.setdefault('benchmark', code)
+
+    def set_option(self, key, value):
+        self._g.setdefault('options', {})[key] = value
+
+    def set_order_cost(self, cost, type="stock"):
+        self._g.setdefault('order_cost', {})[str(type)] = str(cost)
+
+    def set_slippage(self, slippage):
+        self._g['slippage'] = str(slippage)
+
+    def set_funding_rate(self, cfg):
+        pass
+
+    # ================================================================
+    # 结果回收
+    # ================================================================
+
+    def build_result(self) -> VendorResult:
+        r = VendorResult()
+        fills = list(self._fills)
+        rows = []
+        by_ref = {f['order_ref']: f for f in fills}
+        for e in self._order_log:
+            f = by_ref.get(e['order_ref'])
+            rows.append({
+                'order_id': e['order_ref'], 'symbol': e['symbol'], 'side': e['side'],
+                'type': e['type'], 'price': e['price'], 'volume': float(e['volume']),
+                'filled_volume': float(f['volume']) if f else 0.0,
+                'avg_fill_price': float(f['price']) if f else 0.0,
+                'status': 'FILLED' if f else 'SUBMITTED',
+                'submit_ts': e['ts'], 'fill_ts': f['ts'] if f else None,
+            })
+        r.orders_df = pd.DataFrame(rows)
+        r.trades_df = pd.DataFrame([{
+            'order_id': f['order_ref'], 'symbol': f['symbol'], 'side': f['side'],
+            'price': f['price'], 'volume': f['volume'],
+            'commission': 0.0, 'tax': 0.0, 'ts': f['ts'],
+        } for f in fills])
+        eq_rows = list(self._equity_rows)
+        if self.ctx and eq_rows:
+            eq_rows.insert(0, {'date': str(self.ctx.start_time or '1970-01-01'),
+                               'cash': self.ctx.cash, 'market_value': 0.0,
+                               'total': self.ctx.cash, 'returns': 0.0})
+        r.equity_df = pd.DataFrame(eq_rows)
+        r.summary = compute_summary(r.equity_df, r.trades_df)
+        r.summary['orders_submitted'] = len(self._order_log)
+        r.summary['bound_apis'] = len(self.bound_apis)
+        r.meta = {'ctx': self.ctx.snapshot() if self.ctx else {},
+                  'fills_semantics': self._meta_fill_semantics,
+                  'capability': capability_matrix('backtrader'),
+                  'capability_gaps': self.capability_gaps,
+                  'order_log': self._order_log}
+        return r
