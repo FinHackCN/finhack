@@ -47,29 +47,9 @@ DEFAULT_MIN_COMMISSION = 5.0        # 最低佣金5元
 DEFAULT_SLIPPAGE = 0.001            # 默认滑点
 
 # ==============================================================================
-# 滑点调整系数
-# ==============================================================================
-
-SLIPPAGE_MARKET_ADJUSTMENT = {
-    'cn_stock': 1.0,
-    'cn_fund': 1.0,
-    'cn_future': 1.2,
-    'global_cryptospot': 1.5,
-    'global_cryptoswap': 1.5,
-    'hk_stock': 1.0,
-    'us_stock': 1.0,
-}
-
-SLIPPAGE_VOLUME_THRESHOLDS = [
-    (100000, 2.0),   # 巨额订单
-    (50000, 1.5),    # 超大额订单
-    (10000, 1.2),    # 大额订单
-]
-
-SLIPPAGE_ORDER_TYPE_ADJUSTMENT = {
-    'market': 1.5,
-    'limit': 1.0,
-}
+# 滑点上下限
+# （原 SLIPPAGE_MARKET_ADJUSTMENT/VOLUME_THRESHOLDS/ORDER_TYPE_ADJUSTMENT 随
+#   core/trade_center.py 废弃移除；现役滑点实现见 backtest_engine._apply_slippage）
 
 SLIPPAGE_MIN = 0.0001
 SLIPPAGE_MAX = 0.05
@@ -77,9 +57,8 @@ SLIPPAGE_MAX = 0.05
 # ==============================================================================
 # 订单限制
 # ==============================================================================
-
-MAX_SINGLE_FILL_MARKET = 100000     # 市价单最大单次成交量
-MAX_SINGLE_FILL_LIMIT = 50000       # 限价单最大单次成交量
+# （原 MAX_SINGLE_FILL_MARKET/LIMIT 随 core/trade_center.py 废弃移除；
+#   现役成交量限制按 bar 成交量 15% 计算，见 try_match_orders_sync）
 
 # 最小下单量（按市场）
 MIN_ORDER_QUANTITY = {
@@ -125,11 +104,6 @@ DEFAULT_FACTOR_LOOKBACK_DAYS = 30      # 因子查询默认回溯天数
 # 交易时间（A股）
 # ==============================================================================
 
-CN_STOCK_TRADING_SESSIONS = [
-    ('09:30', '11:30'),
-    ('13:00', '15:00'),
-]
-
 DEFAULT_SCHEDULED_TASK_TIME = '14:50:00'
 DEFAULT_REFERENCE_TIME = '09:30:00'
 CORPORATE_ACTION_EVENT_TIME = '08:30:00'
@@ -137,10 +111,8 @@ CORPORATE_ACTION_EVENT_TIME = '08:30:00'
 # ==============================================================================
 # 期货相关
 # ==============================================================================
-
-DEFAULT_MARGIN_RATIO = 0.10          # 默认保证金比例 10%
-DEFAULT_CRYPTO_MARGIN_RATIO = 0.10   # 加密货币默认保证金比例 10%
-FUTURE_COMMISSION_RATE = 0.0001      # 期货佣金万分之一
+# （原 DEFAULT_MARGIN_RATIO/DEFAULT_CRYPTO_MARGIN_RATIO/FUTURE_COMMISSION_RATE 随
+#   core/trade_center.py 废弃移除；现役保证金/费率见 MARKET_CONFIG 与各市场 calculator）
 
 # ==============================================================================
 # 资金费率（Funding Rate）默认值

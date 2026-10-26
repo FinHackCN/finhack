@@ -57,7 +57,6 @@ from .models.account import Account
 from .models.position import Position
 from .models.order import Order
 from .models.trade import Trade
-from .models.instrument import Instrument
 
 
 def _collect_trades(trader, context, engine):

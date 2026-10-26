@@ -6,15 +6,15 @@
 - Order: 订单模型
 - Trade: 成交模型
 - Position: 持仓模型
-- Instrument: 合约模型
 - 以及各种枚举定义
+
+（原 Instrument 合约模型随 core/trade_center.py 废弃移除，未在现役引擎使用）
 """
 
 from .account import Account
 from .order import Order
 from .trade import Trade
 from .position import Position
-from .instrument import Instrument
 from .enums import (
     PlatformEnum, ExchangeEnum, AccountTypeEnum, AssetTypeEnum,
     Side, OrderSide, PositionEffect, PositionSide, OrderType, OrderStatus,
@@ -28,7 +28,6 @@ __all__ = [
     "Order",
     "Trade",
     "Position",
-    "Instrument",
 
     # 枚举类型
     "PlatformEnum",
