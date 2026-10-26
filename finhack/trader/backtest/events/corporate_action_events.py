@@ -43,15 +43,8 @@ class CorporateActionEvent(BaseEvent):
         try:
             # 更新当前时间
             context.current_dt = self.event_time
-            
-            # 调用事件管理器的处理方法
-            if hasattr(context, 'event_manager'):
-                result = context.event_manager.process_event(self)
-                if result:
-                    self.processed = True
-                return result
-            
-            # 如果没有事件管理器，使用默认处理
+
+            # 默认处理（原 event_manager 路径已随旧事件管理器废弃移除）
             return self._default_process(context)
             
         except Exception as e:
