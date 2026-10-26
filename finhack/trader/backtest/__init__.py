@@ -12,7 +12,9 @@ from .backtest_trader import BacktestTrader
 from .engine.backtest_engine import BacktestEngine
 from .engine.context_manager import ContextManager
 from .core.event_center import EventCenter
-from .core.trade_center import TradeCenter
+# TradeCenter 唯一真身在 engine/backtest_engine.py（适配器驱动版）；
+# 原 core/trade_center.py 为废弃并行实现（规则硬编码、账务错误），已删除。
+from .engine.backtest_engine import TradeCenter
 from .core.data_center import DataCenter
 from .core.strategy_executor import StrategyExecutor
 
