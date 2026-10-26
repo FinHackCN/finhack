@@ -265,6 +265,14 @@ def compare_results(base: VendorResult, other: VendorResult,
             f"成交流一致（{len(fillb)} 笔）：提交数差异全部由未成交单解释"
             f"（{base_name} 多 {extra_b} 笔、{other_name} 多 {extra_o} 笔拒单/未触发）"
             f"→ 拒单语义白名单（如首日无 last 价 MARKET_PRICE_UNAVAILABLE）")
+    if rep.same_orders and not rep.same_filled:
+        # 镜像形态：提交流一致，一侧部分拒单/未成交（同一白名单的另一面）
+        ub = len(fb) - len(fillb)
+        uo = len(fo) - len(fillo)
+        if ub or uo:
+            rep.notes.append(
+                f"提交流一致而成交流不一致：一侧存在拒单/未成交（{base_name} 未成交 "
+                f"{ub} 笔、{other_name} 未成交 {uo} 笔）→ 拒单语义白名单")
 
     # ---- 1c. 首分歧点归因（冷启动语义级联）----
     # 场景：首日/暖机窗口内一侧拒单（如 nautilus MARKET_PRICE_UNAVAILABLE）而
@@ -332,6 +340,10 @@ def compare_results(base: VendorResult, other: VendorResult,
             and not rep.price_diffs and (rep.same_final_equity or equity_unknown):
         # 订单/成交流一致 + 价格无超差 + 权益在容差内（或无权益数据可核验）
         # → 差异归入语义白名单
+        rep.verdict = 'KNOWN_DIFF'
+    elif rep.same_orders and not rep.same_filled and not rep.price_diffs \
+            and (rep.same_final_equity or equity_unknown):
+        # 镜像拒单白名单：提交流一致，一侧部分未成交，权益无异常 → 已知差异
         rep.verdict = 'KNOWN_DIFF'
     elif rep.cascade_root and not rep.price_diffs:
         # 首分歧点已归因冷启动语义 + 后续全为机械级联 → 已知差异（非引擎 bug）

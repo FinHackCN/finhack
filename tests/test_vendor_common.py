@@ -245,3 +245,88 @@ def test_rq_symbol_mapping():
     # 往返一致
     for c in ('600036.SH', '601318.SH', '000858.SZ'):
         assert from_rq_symbol(to_rq_symbol(c)) == c
+
+
+# ---------- matrix：多 vendor 投票归因（C 类判定） ----------
+
+def _mk_matrix_result(order_log, orders_rows, final=990000.0, filled=True):
+    return VendorResult(
+        orders_df=pd.DataFrame(orders_rows),
+        meta={'ctx': {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+                      'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000},
+              'order_log': order_log},
+        summary={'final_equity': final})
+
+
+def _std_orders(vol=100):
+    return [
+        {'symbol': '600519.SH', 'side': 'BUY', 'volume': vol, 'filled_volume': vol,
+         'avg_fill_price': 10.0, 'status': 'FILLED', 'submit_ts': '2024-03-05T15:00:00'},
+        {'symbol': '600519.SH', 'side': 'SELL', 'volume': vol, 'filled_volume': vol,
+         'avg_fill_price': 10.2, 'status': 'FILLED', 'submit_ts': '2024-04-01T15:00:00'},
+    ]
+
+
+def _std_log(vol=100):
+    return [{'symbol': '600519.SH', 'side': 'BUY', 'volume': vol},
+            {'symbol': '600519.SH', 'side': 'SELL', 'volume': vol}]
+
+
+def test_matrix_all_known_diff_no_bug():
+    """外部两引擎成交流一致（含 native）→ 无 C 类，native 属多数派。"""
+    from finhack.trader.vendor_common.matrix import compare_matrix
+    native = _mk_matrix_result(_std_log(), _std_orders(), final=990000.0)
+    a = _mk_matrix_result(_std_log(), _std_orders(), final=991000.0)
+    b = _mk_matrix_result(_std_log(), _std_orders(), final=989500.0)
+    rep = compare_matrix(native, {'rqalpha': a, 'veighna': b})
+    assert rep.native_in_majority is True
+    assert rep.native_suspect is False
+    assert len(rep.rows) == 3
+
+
+def test_matrix_native_suspect_when_majority_differs():
+    """两外部引擎成交流一致（vol=200），native 独异（vol=100）且全部 MISMATCH → C 类。
+    分歧点置于窗口中段（避开冷启动级联归因，保证 verdict=MISMATCH）。"""
+    from finhack.trader.vendor_common.matrix import compare_matrix
+    mid = '2024-05-10T15:00:00'
+    native = _mk_matrix_result(_std_log(100), _std_orders(100))
+    a = _mk_matrix_result(
+        _std_log(200),
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 200, 'filled_volume': 200,
+          'avg_fill_price': 10.0, 'status': 'FILLED', 'submit_ts': mid},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 200, 'filled_volume': 200,
+          'avg_fill_price': 10.2, 'status': 'FILLED', 'submit_ts': mid}],
+        final=995000.0)
+    b = _mk_matrix_result(
+        _std_log(200),
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 200, 'filled_volume': 200,
+          'avg_fill_price': 10.0, 'status': 'FILLED', 'submit_ts': mid},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 200, 'filled_volume': 200,
+          'avg_fill_price': 10.2, 'status': 'FILLED', 'submit_ts': mid}],
+        final=996000.0)
+    rep = compare_matrix(native, {'rqalpha': a, 'veighna': b})
+    assert rep.native_in_majority is False
+    assert rep.majority == ['rqalpha', 'veighna']
+    assert all(rep.reports[n].verdict == 'MISMATCH' for n in rep.majority)
+    assert rep.native_suspect is True
+    assert any('C 类候选' in n for n in rep.notes)
+
+
+def test_matrix_whitelisted_divergence_not_bug():
+    """外部多数派与 native 流不同，但可白名单归因（KNOWN_DIFF）→ 非 C 类。"""
+    from finhack.trader.vendor_common.matrix import compare_matrix
+    native = _mk_matrix_result(_std_log(100), _std_orders(100))
+    # 首日冷启动拒单形态：外部首单未成交但提交流一致、后续成交一致
+    ext_orders = [
+        {'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 0,
+         'avg_fill_price': 0.0, 'status': 'DENIED', 'submit_ts': '2024-03-01T15:00:00'},
+        {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100, 'filled_volume': 100,
+         'avg_fill_price': 10.2, 'status': 'FILLED', 'submit_ts': '2024-04-01T15:00:00'},
+    ]
+    a = _mk_matrix_result(_std_log(), ext_orders, final=991000.0)
+    b = _mk_matrix_result(_std_log(), ext_orders, final=992000.0)
+    rep = compare_matrix(native, {'rqalpha': a, 'veighna': b})
+    # 外部成交流（仅 SELL）与 native（BUY+SELL）不同 → native 独异；
+    # 但拒单白名单使 verdict=KNOWN_DIFF → 判语义差异而非 bug
+    assert rep.native_suspect is False
+    assert any('语义差异' in n or '白名单' in n for n in rep.notes)
