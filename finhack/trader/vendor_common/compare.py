@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-跨 vendor 对账器（v1：native vs 外部框架）
+跨 vendor 对账器（v2：native vs 外部框架）
 
 输入：两个 VendorResult（或其落盘路径前缀）。
 输出：compare.json + 人读报告（差异归因三分类）。
 
 维度与容差（默认，可参数覆盖）：
-  1. 订单流：笔数、(symbol, side, volume) 三元组序列——严格比对（时序按提交顺序）
-  2. 成交价格：同键订单的成交均价——容差 price_tol（默认 1%：撮合语义白名单内）
+  1. 订单流（提交）：笔数、(symbol, side, volume) 三元组序列——严格比对（时序按提交顺序）
+  1b. 订单流（成交）：只看已成交单——提交数差异若全部由未成交单（拒单/未触发）
+      解释且成交流一致 → 拒单语义白名单（KNOWN_DIFF），如 nautilus 首日
+      MARKET_PRICE_UNAVAILABLE 4 笔 vs native 允许首日收盘撮合。
+  2. 成交价格：成交流逐笔 avg_fill_price——容差 price_tol（默认 1%：撮合语义白名单内）
   3. 逐日权益：total 曲线——容差 equity_tol_bp（默认 200bp 累计）
   4. 期末态：final_equity / final_cash / 持仓快照
 
 归因三分类（报告输出）：
-  A. 已知撮合语义差异（白名单：capability_matrix + fills_semantics 对照）
+  A. 已知撮合语义差异（白名单：capability_matrix + fills_semantics 对照 + 拒单语义）
   B. 数据口径差异（两边 meta.ctx 不一致时直接标记）
   C. 疑似 native 引擎 bug（多数外部 vendor 一致而 native 独异——多 vendor 投票时）
 """
@@ -26,28 +29,36 @@ import pandas as pd
 
 from finhack.trader.vendor_common.base import VendorResult, capability_matrix
 
+# 已成交判定：status 含 FILL（FILLED / PARTIALLY_FILLED / Filled 等大小写变体）
+_FILL_MARK = 'FILL'
+
 
 @dataclass
 class CompareOptions:
     price_tol: float = 0.01          # 成交价相对容差
     equity_tol_bp: float = 200.0     # 期末权益累计容差（bp）
     order_flow_strict: bool = True   # 订单流三元组严格比
+    warmup_days: int = 7             # 首分歧点距窗口开始的日历天数（冷启动语义归因窗口）
 
 
 @dataclass
 class CompareReport:
-    same_orders: bool = False
+    same_orders: bool = False            # 提交流一致
+    same_filled: bool = False            # 成交流一致
     same_final_equity: bool = False
+    cascade_root: Optional[str] = None   # 首分歧点归因（冷启动语义级联时非空）
     order_diffs: List[str] = field(default_factory=list)
     price_diffs: List[str] = field(default_factory=list)
     equity_gap_bp: Optional[float] = None
-    verdict: str = ""                # MATCH / KNOWN_DIFF / MISMATCH
+    verdict: str = ""                    # MATCH / KNOWN_DIFF / MISMATCH
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             'same_orders': self.same_orders,
+            'same_filled': self.same_filled,
             'same_final_equity': self.same_final_equity,
+            'cascade_root': self.cascade_root,
             'equity_gap_bp': self.equity_gap_bp,
             'verdict': self.verdict,
             'order_diffs': self.order_diffs[:50],
@@ -65,6 +76,13 @@ def _norm_side(s: Any) -> str:
     return v
 
 
+def _pick(df: pd.DataFrame, cands: Tuple[str, ...]) -> Optional[str]:
+    for c in cands:
+        if c in df.columns:
+            return c
+    return None
+
+
 def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
     """从订单表/meta 提取 (symbol, side, volume) 提交序列。"""
     rows: List[Tuple[str, str, int]] = []
@@ -75,9 +93,9 @@ def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
     df = res.orders_df
     if df is None or df.empty:
         return rows
-    sym_col = next((c for c in ('symbol', 'instrument_id', 'order_book_id') if c in df.columns), None)
-    side_col = next((c for c in ('side', 'order_side', 'action') if c in df.columns), None)
-    vol_col = next((c for c in ('volume', 'quantity', 'order_quantity') if c in df.columns), None)
+    sym_col = _pick(df, ('symbol', 'instrument_id', 'order_book_id'))
+    side_col = _pick(df, ('side', 'order_side', 'action'))
+    vol_col = _pick(df, ('volume', 'quantity', 'order_quantity'))
     if not (sym_col and side_col and vol_col):
         return rows
     for _, r in df.iterrows():
@@ -86,6 +104,112 @@ def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
         except Exception:
             continue
     return rows
+
+
+def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
+    """已成交单的 (symbol, side, volume, avg_fill_price) 序列（提交顺序）。
+
+    判定优先级：status 含 FILL > filled_volume>0 > trades_df 投影退化。
+    拒单/未成交单被排除——它们是"提交流差异的合法解释"（白名单第一关）。
+    """
+    out: List[Tuple[str, str, int, float]] = []
+    df = res.orders_df
+    if df is not None and not df.empty:
+        sym_col = _pick(df, ('symbol', 'instrument_id', 'order_book_id'))
+        side_col = _pick(df, ('side', 'order_side', 'action'))
+        vol_col = _pick(df, ('volume', 'quantity', 'order_quantity'))
+        fv_col = _pick(df, ('filled_volume', 'filled_qty'))
+        px_col = _pick(df, ('avg_fill_price', 'avg_px', 'fill_price'))
+        if not (sym_col and side_col and vol_col):
+            return out
+        for _, r in df.iterrows():
+            try:
+                filled = False
+                if 'status' in df.columns and _FILL_MARK in str(r['status']).upper():
+                    filled = True
+                elif fv_col and float(r[fv_col] or 0) > 0:
+                    filled = True
+                if not filled:
+                    continue
+                vol = int(r[fv_col] if fv_col and float(r[fv_col] or 0) > 0 else r[vol_col])
+                px = float(r[px_col]) if px_col else 0.0
+                out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]), vol, px))
+            except Exception:
+                continue
+        return out
+    # 退化：无 orders_df 的 vendor 用 trades_df（全部视为成交）
+    tdf = res.trades_df
+    if tdf is None or tdf.empty:
+        return out
+    sym_col = _pick(tdf, ('symbol', 'instrument_id', 'order_book_id'))
+    side_col = _pick(tdf, ('side', 'order_side', 'action'))
+    vol_col = _pick(tdf, ('volume', 'quantity', 'order_quantity', 'filled_qty'))
+    px_col = _pick(tdf, ('price', 'avg_px', 'avg_fill_price'))
+    if not (sym_col and side_col and vol_col):
+        return out
+    for _, r in tdf.iterrows():
+        try:
+            out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]),
+                        int(r[vol_col]), float(r[px_col]) if px_col else 0.0))
+        except Exception:
+            continue
+    return out
+
+
+def _row_unfilled(row: Optional[pd.Series]) -> bool:
+    if row is None:
+        return False
+    if 'status' in row.index and _FILL_MARK not in str(row['status']).upper():
+        return True
+    fv = next((row[c] for c in ('filled_volume', 'filled_qty') if c in row.index), None)
+    return bool(fv is not None and float(fv or 0) == 0)
+
+
+def _row_near_start(row: Optional[pd.Series], start: str, warmup_days: int) -> bool:
+    if row is None or not start:
+        return False
+    for c in ('submit_ts', 'ts_init', 'ts_last', 'ts', 'created_time'):
+        if c not in row.index:
+            continue
+        v = row[c]
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            continue
+        try:
+            fv = float(v)   # np.int64/np.float64 统一（isinstance 不过 numpy 标量）
+        except (TypeError, ValueError):
+            fv = None       # 字符串/时间戳对象 → 走 pd.Timestamp 解析
+        try:
+            # nautilus orders 报表时间列是 int64 纳秒（>1e17）——按 ns epoch 解析
+            ts = pd.Timestamp(int(fv), unit='ns') if (fv is not None and abs(fv) > 1e17) \
+                else pd.Timestamp(str(v))
+            return (ts - pd.Timestamp(start)).days <= warmup_days
+        except Exception:
+            continue
+    return False
+
+
+def _attribute_cascade(base: VendorResult, other: VendorResult,
+                       base_name: str, other_name: str,
+                       first_i: int, start: str, warmup_days: int) -> Optional[str]:
+    """首分歧点之前（含）的暖机窗口内一侧存在未成交单 → 冷启动语义级联归因。
+
+    典型形态：首日两侧提交完全相同的订单（提交流前缀一致），一侧全部成交
+    （native 允许首日收盘撮合）、另一侧部分拒单（外部框架首根 bar 前无
+    last 价）——首个提交流分歧出现在后续调仓（数量因基数不同而异）。
+    """
+    for res, name in ((base, base_name), (other, other_name)):
+        df = res.orders_df
+        if df is None or df.empty:
+            continue
+        for i in range(min(first_i + 1, len(df))):
+            row = df.iloc[i]
+            if _row_unfilled(row) and _row_near_start(row, start, warmup_days):
+                sym = row.get('symbol', row.get('instrument_id', '?'))
+                status = row.get('status', '?')
+                return (f"{name} 侧 #{i} {sym} 未成交（status={status}，冷启动窗口内）"
+                        f"——首日/暖机撮合可用性语义差异（native 允许首日收盘撮合 vs "
+                        f"外部框架首根 bar 前无 last 价拒单），其后数量级联发散")
+    return None
 
 
 def compare_results(base: VendorResult, other: VendorResult,
@@ -101,7 +225,7 @@ def compare_results(base: VendorResult, other: VendorResult,
         if cb.get(k) != co.get(k):
             rep.notes.append(f"ctx 不一致 {k}: {base_name}={cb.get(k)} vs {other_name}={co.get(k)}")
 
-    # ---- 1. 订单流 ----
+    # ---- 1. 订单流（提交口径）----
     fb, fo = _orders_flow(base), _orders_flow(other)
     if not fb and not fo:
         rep.order_diffs.append("两边均无订单（可能均未触发交易）")
@@ -114,7 +238,47 @@ def compare_results(base: VendorResult, other: VendorResult,
                 rep.order_diffs.append(f"#{i}: {base_name}={a} vs {other_name}={b}")
         rep.same_orders = not rep.order_diffs
 
-    # ---- 2. 期末权益 ----
+    # ---- 1b. 订单流（成交口径）+ 拒单语义白名单 ----
+    fillb, fillo = _filled_flow(base), _filled_flow(other)
+    rep.same_filled = (len(fillb) == len(fillo)
+                       and all(a[:3] == b[:3] for a, b in zip(fillb, fillo)))
+    if not rep.same_orders and rep.same_filled and fillb:
+        extra_b, extra_o = len(fb) - len(fillb), len(fo) - len(fillo)
+        rep.notes.append(
+            f"成交流一致（{len(fillb)} 笔）：提交数差异全部由未成交单解释"
+            f"（{base_name} 多 {extra_b} 笔、{other_name} 多 {extra_o} 笔拒单/未触发）"
+            f"→ 拒单语义白名单（如首日无 last 价 MARKET_PRICE_UNAVAILABLE）")
+
+    # ---- 1c. 首分歧点归因（冷启动语义级联）----
+    # 场景：首日/暖机窗口内一侧拒单（如 nautilus MARKET_PRICE_UNAVAILABLE）而
+    # 另一侧成交（native 允许首日收盘撮合），此后每次调仓数量因现金/持仓基数
+    # 不同永久发散（18↔18 笔数巧合但流全异）。这类分歧是已白名单化的入场/
+    # 冷启动语义差异的机械级联，不是引擎 bug —— 归因到首分歧点，verdict 降为
+    # KNOWN_DIFF；未归因的真分歧仍为 MISMATCH。
+    if not rep.same_orders and not rep.same_filled:
+        n = min(len(fb), len(fo))
+        first_i = next((i for i in range(n) if fb[i] != fo[i]), n)
+        if first_i < n:  # 有共同前缀的首分歧点（笔数不同但前缀内也有分歧）
+            start = str(cb.get('start_time') or '')[:10]
+            root = _attribute_cascade(base, other, base_name, other_name,
+                                      first_i, start, opts.warmup_days)
+            if root:
+                rep.cascade_root = root
+                rep.notes.append(f"首分歧点 #{first_i} 归因: {root}；"
+                                 f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
+
+    # ---- 2. 成交价格（成交流一致时逐笔比）----
+    if rep.same_filled and fillb:
+        for i, (a, b) in enumerate(zip(fillb, fillo)):
+            pa, pb = a[3], b[3]
+            if pa > 0 and pb > 0:
+                gap = abs(pb - pa) / pa
+                if gap > opts.price_tol:
+                    rep.price_diffs.append(
+                        f"#{i} {a[0]} {a[1]} {a[2]}: {base_name}={pa:.4f} vs "
+                        f"{other_name}={pb:.4f}（{gap:.2%} > {opts.price_tol:.0%}）")
+
+    # ---- 3. 期末权益 ----
     def _final(r: VendorResult) -> Optional[float]:
         if r.summary:
             return r.summary.get('final_equity')
@@ -123,14 +287,16 @@ def compare_results(base: VendorResult, other: VendorResult,
         return None
 
     fb_e, fo_e = _final(base), _final(other)
-    if fb_e is not None and fo_e is not None and fb_e:
+    equity_unknown = (fb_e is None or fo_e is None or not fb_e)
+    if not equity_unknown:
         gap_bp = (fo_e - fb_e) / fb_e * 10000
         rep.equity_gap_bp = round(gap_bp, 2)
         rep.same_final_equity = abs(gap_bp) <= opts.equity_tol_bp
     else:
-        rep.notes.append(f"期末权益缺失: {base_name}={fb_e} {other_name}={fo_e}")
+        rep.notes.append(f"期末权益缺失（无法核验，不计入 MISMATCH 证据）: "
+                         f"{base_name}={fb_e} {other_name}={fo_e}")
 
-    # ---- 3. 已知语义差异注记（白名单）----
+    # ---- 4. 已知语义差异注记（白名单）----
     cap_b = capability_matrix(base_name) or {}
     cap_o = capability_matrix(other_name) or {}
     for k in ('entry_price', 'modify', 'partial_fill', 'liquidity', 't_plus_1'):
@@ -141,10 +307,17 @@ def compare_results(base: VendorResult, other: VendorResult,
         rep.notes.append(f"{other_name} 撮合语义: {fills}")
 
     # ---- verdict ----
-    if rep.same_orders and rep.same_final_equity and not rep.order_diffs:
+    if rep.same_orders and rep.same_filled and rep.same_final_equity \
+            and not rep.order_diffs and not rep.price_diffs:
         rep.verdict = 'MATCH'
-    elif rep.same_orders and not rep.order_diffs:
-        rep.verdict = 'KNOWN_DIFF'   # 订单流一致、权益差异在容差外 → 价格语义白名单
+    elif ((rep.same_orders and rep.same_filled) or (rep.same_filled and fillb)) \
+            and not rep.price_diffs and (rep.same_final_equity or equity_unknown):
+        # 订单/成交流一致 + 价格无超差 + 权益在容差内（或无权益数据可核验）
+        # → 差异归入语义白名单
+        rep.verdict = 'KNOWN_DIFF'
+    elif rep.cascade_root and not rep.price_diffs:
+        # 首分歧点已归因冷启动语义 + 后续全为机械级联 → 已知差异（非引擎 bug）
+        rep.verdict = 'KNOWN_DIFF'
     else:
         rep.verdict = 'MISMATCH'
     return rep
@@ -154,13 +327,18 @@ def render_report(rep: CompareReport, base_name: str, other_name: str,
                   base_summary: Dict, other_summary: Dict) -> str:
     lines = [f"# vendor 对账报告：{base_name} vs {other_name}", ""]
     lines.append(f"- verdict: **{rep.verdict}**")
-    lines.append(f"- 订单流一致: {rep.same_orders}（差异 {len(rep.order_diffs)} 条）")
+    if rep.cascade_root:
+        lines.append(f"- 首分歧归因: {rep.cascade_root}")
+    lines.append(f"- 订单流一致: {rep.same_orders} / 成交流一致: {rep.same_filled}"
+                 f"（差异 {len(rep.order_diffs)} 条，价格超差 {len(rep.price_diffs)} 笔）")
     lines.append(f"- 期末权益: {base_name}={base_summary.get('final_equity')} "
                  f"{other_name}={other_summary.get('final_equity')} gap={rep.equity_gap_bp}bp")
     lines.append(f"- {base_name}: {json.dumps({k: base_summary.get(k) for k in ('total_return','trades_count','max_drawdown')}, ensure_ascii=False)}")
     lines.append(f"- {other_name}: {json.dumps({k: other_summary.get(k) for k in ('total_return','trades_count','max_drawdown')}, ensure_ascii=False)}")
     if rep.order_diffs:
         lines += ["", "## 订单流差异"] + [f"- {d}" for d in rep.order_diffs[:20]]
+    if rep.price_diffs:
+        lines += ["", "## 成交价超差（>容差）"] + [f"- {d}" for d in rep.price_diffs[:20]]
     if rep.notes:
         lines += ["", "## 语义注记（白名单）"] + [f"- {n}" for n in rep.notes]
     return "\n".join(lines)

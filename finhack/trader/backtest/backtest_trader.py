@@ -142,9 +142,20 @@ class BacktestTrader:
             
             # 5. 运行回测 - 直接调用同步版本
             self.run_backtest_sync()
-            
+
             Log.logger.info("回测完成")
-            
+
+            # vendor 对账钩子：FINHACK_VENDOR_DUMP=<dir>/<name> 设定时，在
+            # context（trade_center / daily_history）尚存活时提取 VendorResult
+            # 落盘，供 vendor_common.native_host（CLI 子进程模式）回收。
+            try:
+                from finhack.trader.vendor_common import native_host
+                dumped = native_host.dump_hook(self)
+                if dumped:
+                    Log.logger.info(f"[VENDOR_DUMP] VendorResult 已落盘: {dumped}")
+            except Exception as e:
+                Log.logger.warning(f"[VENDOR_DUMP] 落盘失败（不影响回测）: {e}")
+
         except Exception as e:
             Log.logger.error(f"回测运行失败: {e}")
             raise

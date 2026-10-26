@@ -3,19 +3,32 @@
 NativeHost：把 finhack 内置回测引擎（trader/backtest）适配为 ITraderHost，
 产出与外部 vendor 同构的 VendorResult —— 对账流水线的基线方。
 
-用法（编程式）：
+用法（CLI 子进程模式，v2）：
     from finhack.trader.vendor_common.native_host import run_native
     res = run_native(args_namespace_like)   # 同 CLI 参数语义
 
-提取路径（全部现成结构，无重复撮合）：
-    orders    → context['trade_center'].orders（order_id → Order dataclass 全历史）
-    equity    → context['logs']['daily_history']（engine L1532 逐日记录）
-    positions → context['trade_center'].positions
-    summary   → compute_summary(equity_df, trades_df)（与外部 vendor 同一算子 → 口径唯一）
+原理：
+    编程式裸调 BacktestTrader(args).run() 缺 Core 预热链
+    （refresh_runtime 生成 runtime/constant.py + global_var、append_args 合并
+    配置、generate_global、init_logger），实测会卡死——死路勿回退。
+    故改走与 verify.sh 完全相同的 CLI 子进程链路：
+      1. run_native 以 `python -m finhack.core.command.finhack trader run
+         --vendor=backtest ...` 拉起子进程，注入 FINHACK_VENDOR_DUMP=<prefix>；
+      2. BacktestTrader.run() 末尾的 dump_hook（见 backtest_trader）在
+         context（trade_center / daily_history）尚存活时提取 VendorResult 落盘；
+      3. 父进程 VendorResult.load(prefix) 回收。
+    提取路径（全部现成结构，无重复撮合）：
+        orders    → context['trade_center'].orders（order_id → Order dataclass 全历史）
+        equity    → context['logs']['daily_history']（engine L1532 逐日记录）
+        positions → context['trade_center'].positions
+        summary   → compute_summary(equity_df, trades_df)（与外部 vendor 同一算子）
 """
 from __future__ import annotations
 
-import traceback
+import os
+import subprocess
+import sys
+import tempfile
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -23,6 +36,8 @@ import pandas as pd
 from finhack.trader.vendor_common.base import (
     VendorResult, compute_summary, capability_matrix,
 )
+
+DUMP_ENV = 'FINHACK_VENDOR_DUMP'   # 子进程落盘前缀：<dir>/<name>
 
 
 def _norm_side(v: Any) -> str:
@@ -64,9 +79,21 @@ def _order_log(tc) -> List[Dict[str, Any]]:
     return out
 
 
-def _equity_df(daily_history: List[Dict[str, Any]]) -> pd.DataFrame:
+def _equity_df(daily_history: List[Dict[str, Any]],
+               initial_cash: Optional[float] = None,
+               init_date: Optional[str] = None) -> pd.DataFrame:
+    """前置初始资金行（与引擎官方绩效口径一致：nav_values=[initial_capital]+daily，
+    engine L2226/BUG5 修复——否则首行已是首日交易后净值，total_return 会偏小）。
+    与 nautilus host build_result 的 INIT 行对称，跨 vendor 可比。
+    init_date 必须可被 pd.Timestamp 解析（compute_summary 年化要用，勿用 'INIT' 裸字符串）。"""
     rows = []
     prev = None
+    if initial_cash:
+        rows.append({'date': str(init_date or '1970-01-01'),
+                     'cash': float(initial_cash),
+                     'market_value': 0.0, 'total': float(initial_cash),
+                     'returns': 0.0})
+        prev = float(initial_cash)
     for d in daily_history or []:
         total = float(d.get('total_assets') or 0)
         rows.append({
@@ -95,24 +122,17 @@ def _positions_df(tc) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def run_native(args, ctx_meta: Optional[Dict[str, Any]] = None) -> VendorResult:
-    """驱动 native BacktestTrader 并回收 VendorResult。
-
-    args：与 `finhack trader run --vendor=backtest` 同参数的 Namespace-like 对象。
-    """
-    from finhack.trader.backtest.backtest_trader import BacktestTrader
+def assemble_result(bt, ctx_meta: Optional[Dict[str, Any]] = None) -> VendorResult:
+    """从刚跑完的 BacktestTrader（context 存活）提取 VendorResult。"""
     from finhack.trader.vendor_common.base import VendorContext
 
-    ctx = VendorContext.from_args(args, vendor='native')
-    bt = BacktestTrader(args)
-    bt.run()
-
-    # run 后提取（BacktestTrader.context 存活）
+    ctx = VendorContext.from_args(bt.args, vendor='native')
     context = bt.context or {}
     tc = context.get('trade_center')
     res = VendorResult()
     res.orders_df = _orders_df(tc)
-    res.equity_df = _equity_df((context.get('logs') or {}).get('daily_history'))
+    res.equity_df = _equity_df((context.get('logs') or {}).get('daily_history'),
+                               initial_cash=ctx.cash, init_date=ctx.start_time)
     res.positions_df = _positions_df(tc)
     trades = res.orders_df
     # trades 表：成交订单投影（native 以订单为粒度；filled_volume>0 即有成交）
@@ -132,4 +152,96 @@ def run_native(args, ctx_meta: Optional[Dict[str, Any]] = None) -> VendorResult:
         'capability': capability_matrix('native'),
         'order_log': _order_log(tc),
     }
+    return res
+
+
+def dump_hook(bt) -> Optional[str]:
+    """BacktestTrader.run() 末尾调用：FINHACK_VENDOR_DUMP 设定时提取并落盘。
+
+    返回落盘前缀；未设环境变量返回 None（零开销）。异常由调用方兜底
+    （对账期落盘失败不应影响回测本身）。
+    """
+    prefix = os.environ.get(DUMP_ENV)
+    if not prefix:
+        return None
+    res = assemble_result(bt)
+    out_dir, name = os.path.split(prefix)
+    res.save(out_dir or '.', name or 'native')
+    return prefix
+
+
+# ============================================================
+# CLI 子进程驱动（对账基线的唯一入口）
+# ============================================================
+
+def _build_argv(args: Any, extra_kv: Optional[Dict[str, str]] = None) -> List[str]:
+    """从 args Namespace 构造与 verify.sh 同构的 CLI 命令行。"""
+    vendor = getattr(args, 'vendor', None) or 'backtest'
+    g = lambda k, d=None: getattr(args, k, d)
+    argv = [sys.executable, '-m', 'finhack.core.command.finhack',
+            'trader', 'run', f'--vendor={vendor}']
+    proj = g('project_path')
+    if proj:
+        argv.append(f'--project_path={proj}')
+    kv = {}
+    for k in ('market', 'freq', 'start_time', 'end_time', 'strategy',
+              'cash', 'account_type', 'benchmark', 'universe'):
+        v = g(k)
+        if v is not None and str(v) != '':
+            kv[k] = v
+    kv.update(extra_kv or {})
+    for k, v in kv.items():
+        argv.append(f'{k}={v}')
+    return argv
+
+
+def run_native(args, ctx_meta: Optional[Dict[str, Any]] = None,
+               timeout: int = 3600, keep_dir: Optional[str] = None) -> VendorResult:
+    """CLI 子进程驱动 native 回测并回收 VendorResult。
+
+    args：与 `finhack trader run --vendor=backtest` 同参数的 Namespace-like 对象。
+    timeout：子进程超时秒数（超时杀进程并抛错，杜绝编程式裸调的挂死形态）。
+    keep_dir：指定则产物留在该目录（调试用）；默认临时目录自动回收。
+    """
+    from finhack.trader.vendor_common.base import VendorContext
+
+    ctx = VendorContext.from_args(args, vendor='native')
+    proj = ctx.project_path or os.getcwd()
+    work_dir = keep_dir or tempfile.mkdtemp(prefix='native_vendor_')
+    os.makedirs(work_dir, exist_ok=True)
+    prefix = os.path.join(work_dir, 'run')
+
+    argv = _build_argv(args)
+    env = dict(os.environ)
+    env[DUMP_ENV] = prefix
+
+    log_path = f'{prefix}.cli.log'
+    with open(log_path, 'w', encoding='utf-8') as lf:
+        proc = subprocess.run(argv, cwd=proj, env=env, stdout=lf,
+                              stderr=subprocess.STDOUT, timeout=timeout)
+
+    if not os.path.exists(f'{prefix}__result.json'):
+        tail = ''
+        try:
+            with open(log_path, encoding='utf-8') as f:
+                tail = f.read()[-4000:]
+        except OSError:
+            pass
+        raise RuntimeError(
+            f'native CLI 子进程未产出 VendorResult（exit={proc.returncode}）。'
+            f'日志尾部：\n{tail}')
+
+    res = VendorResult.load(prefix)
+    res.meta['cli'] = {
+        'argv': argv, 'exit_code': proc.returncode, 'log': log_path,
+        'dump_prefix': prefix, 'keep_dir': keep_dir,
+    }
+    if ctx_meta:
+        res.meta['ctx_override'] = dict(ctx_meta)
+    if not keep_dir:
+        # 临时目录：json/parquet 已回捞进内存，清掉避免堆积（日志一并删）
+        import shutil
+        shutil.rmtree(work_dir, ignore_errors=True)
+        res.meta['cli']['log'] = None
+        res.meta['cli']['dump_prefix'] = None
     return res

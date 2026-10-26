@@ -84,6 +84,110 @@ def test_compare_orders_flow_match_and_mismatch():
     assert any('笔数' in d for d in rep2.order_diffs)
 
 
+def test_compare_rejected_orders_whitelist():
+    """v2 白名单：提交数差异全部由未成交单解释且成交流一致 → KNOWN_DIFF（非 MISMATCH）。
+    场景即 nautilus 首日 4 笔 MARKET_PRICE_UNAVAILABLE vs native 18↔18。"""
+    def mk(order_log, orders_rows, final=990000.0):
+        return VendorResult(
+            orders_df=pd.DataFrame(orders_rows),
+            meta={'ctx': {'market': 'cn_stock', 'freq': '1d', 'start_time': 's',
+                          'end_time': 'e', 'strategy': 'x', 'cash': 1000000},
+                  'order_log': order_log},
+            summary={'final_equity': final})
+
+    native = mk(
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100}],
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.0, 'status': 'FILLED'},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.2, 'status': 'FILLED'}])
+    nautilus = mk(
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100},
+         {'symbol': '000001.SZ', 'side': 'BUY', 'volume': 100}],   # 首日拒单 1 笔
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.05, 'status': 'FILLED'},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.18, 'status': 'FILLED'},
+         {'symbol': '000001.SZ', 'side': 'BUY', 'volume': 100, 'filled_volume': 0,
+          'avg_fill_price': 0.0, 'status': 'REJECTED'}],
+        final=991000.0)   # 10bp 内 → 权益一致
+    rep = compare_results(native, nautilus, 'native', 'nautilus')
+    assert not rep.same_orders            # 提交流不一致（18 vs 22 类）
+    assert rep.same_filled                # 成交流一致
+    assert any('拒单语义白名单' in n for n in rep.notes)
+    assert rep.verdict == 'KNOWN_DIFF'    # 而非 MISMATCH
+
+    # 同价差超过容差（1%）：10.0 vs 10.5 → 价格超差 → MISMATCH
+    nautilus_bad = mk(
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100}],
+        [{'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.5, 'status': 'FILLED'},
+         {'symbol': '600519.SH', 'side': 'SELL', 'volume': 100, 'filled_volume': 100,
+          'avg_fill_price': 10.2, 'status': 'FILLED'}],
+        final=990500.0)
+    rep2 = compare_results(native, nautilus_bad, 'native', 'nautilus')
+    assert rep2.price_diffs and rep2.verdict == 'MISMATCH'
+
+
+def test_compare_cascade_attribution():
+    """v2.1 首分歧点归因：一侧冷启动窗口内拒单引发的永久级联 → KNOWN_DIFF（非 MISMATCH）。
+    结构镜像真实 ma_cross 数据：首日两侧提交相同 5 单（提交流前缀一致），native 全成、
+    nautilus 拒 4 成 1；首个流分歧出现在后续调仓（数量因基数不同而异）。"""
+    ctx = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+           'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000}
+
+    def day1(sym, vol, filled, status, px=10.5):
+        return {'symbol': sym, 'side': 'BUY', 'volume': vol,
+                'filled_volume': vol if filled else 0,
+                'avg_fill_price': px if filled else 0.0, 'status': status,
+                'submit_ts': '2024-03-01T15:00:00'}
+
+    day1_subs = [('000001.SZ', 18800), ('000858.SZ', 1400), ('600036.SH', 6200),
+                 ('600519.SH', 100), ('601318.SH', 4600)]
+    native = VendorResult(
+        orders_df=pd.DataFrame(
+            [day1(s, v, True, 'FILLED') for s, v in day1_subs] +
+            [{'symbol': '000001.SZ', 'side': 'SELL', 'volume': 18800, 'filled_volume': 18800,
+              'avg_fill_price': 10.27, 'status': 'FILLED', 'submit_ts': '2024-03-20T15:00:00'}]),
+        meta={'ctx': ctx, 'order_log': (
+            [{'symbol': s, 'side': 'BUY', 'volume': v} for s, v in day1_subs] +
+            [{'symbol': '000001.SZ', 'side': 'SELL', 'volume': 18800}])},
+        summary={'final_equity': 990000.0})
+    nautilus = VendorResult(
+        orders_df=pd.DataFrame(
+            [day1('000001.SZ', 18800, False, 'DENIED'),
+             day1('000858.SZ', 1400, False, 'DENIED'),
+             day1('600036.SH', 6200, False, 'DENIED'),
+             day1('600519.SH', 100, True, 'FILLED', px=1685.0),
+             day1('601318.SH', 4600, False, 'DENIED'),
+             {'symbol': '000001.SZ', 'side': 'SELL', 'volume': 15800, 'filled_volume': 15800,
+              'avg_fill_price': 10.26, 'status': 'FILLED', 'submit_ts': '2024-03-20T15:00:00'}]),
+        meta={'ctx': ctx, 'order_log': (
+            [{'symbol': s, 'side': 'BUY', 'volume': v} for s, v in day1_subs] +
+            [{'symbol': '000001.SZ', 'side': 'SELL', 'volume': 15800}])},
+        summary={'final_equity': 992000.0})
+    rep = compare_results(native, nautilus, 'native', 'nautilus')
+    assert not rep.same_orders and not rep.same_filled
+    assert rep.cascade_root and 'DENIED' in rep.cascade_root
+    assert rep.verdict == 'KNOWN_DIFF'
+
+    # 首分歧点不在冷启动窗口（中段才拒单）→ 不归因，保持 MISMATCH
+    late = VendorResult(
+        orders_df=pd.DataFrame([
+            day1('000001.SZ', 18800, True, 'FILLED'),
+            {'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 0,
+             'avg_fill_price': 0.0, 'status': 'DENIED', 'submit_ts': '2024-05-10T15:00:00'}]),
+        meta={'ctx': ctx, 'order_log': [
+            {'symbol': '000001.SZ', 'side': 'BUY', 'volume': 18800},
+            {'symbol': '600519.SH', 'side': 'BUY', 'volume': 100}]},
+        summary={'final_equity': 990500.0})
+    rep2 = compare_results(native, late, 'native', 'nautilus')
+    assert rep2.cascade_root is None and rep2.verdict == 'MISMATCH'
+
+
 def test_capability_matrix():
     assert capability_matrix('nautilus')['modify'] is True
     assert capability_matrix('native')['entry_price'] if 'entry_price' in capability_matrix('native') else True
@@ -99,3 +203,34 @@ def test_vendor_context_from_args():
     assert ctx.market == 'hk_stock' and ctx.cash == 500000.0
     snap = ctx.snapshot()
     assert snap['vendor'] == 'nautilus' and snap['cash'] == 500000.0
+
+
+# ---------- native_host：CLI 子进程模式（不实际拉子进程，只测纯函数） ----------
+
+def test_native_host_build_argv():
+    import argparse
+    from finhack.trader.vendor_common.native_host import _build_argv
+    args = argparse.Namespace(
+        market='cn_stock', freq='1d', start_time='2024-03-01',
+        end_time='2024-06-30', strategy='ma_cross', cash=1000000,
+        account_type='stock', project_path='/tmp/proj', vendor='backtest',
+        benchmark='000300.SH')
+    argv = _build_argv(args)
+    assert argv[1] == '-m' and argv[2] == 'finhack.core.command.finhack'
+    assert argv[3:6] == ['trader', 'run', '--vendor=backtest']
+    assert '--project_path=/tmp/proj' in argv
+    for kv in ('market=cn_stock', 'freq=1d', 'start_time=2024-03-01',
+               'end_time=2024-06-30', 'strategy=ma_cross', 'cash=1000000',
+               'account_type=stock', 'benchmark=000300.SH'):
+        assert kv in argv, kv
+    # 缺省字段：vendor 默认 backtest，空 universe 不传
+    args2 = argparse.Namespace(market='hk_stock', project_path='/p')
+    argv2 = _build_argv(args2)
+    assert '--vendor=backtest' in argv2
+    assert not any(a.startswith('universe=') for a in argv2)
+
+
+def test_native_host_dump_hook_noop(monkeypatch):
+    from finhack.trader.vendor_common import native_host
+    monkeypatch.delenv(native_host.DUMP_ENV, raising=False)
+    assert native_host.dump_hook(object()) is None   # 未设环境变量零开销

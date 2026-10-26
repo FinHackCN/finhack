@@ -447,7 +447,16 @@ class NautilusHost:
             r.orders_df = orders.reset_index() if orders.index.name else orders
         if fills is not None and not fills.empty:
             r.trades_df = fills.reset_index() if fills.index.name else fills
-        r.equity_df = pd.DataFrame(self._equity_rows)
+        # 前置初始资金行（与 native_host._equity_df 对称：total_return 以初始资金为基，
+        # 对齐引擎官方绩效口径）——copy 后插入，不污染逐日记录。
+        # 日期用回测 start_time（compute_summary 年化需 pd.Timestamp 可解析）。
+        eq_rows = list(self._equity_rows)
+        if self.ctx and eq_rows:
+            eq_rows.insert(0, {'date': str(self.ctx.start_time or '1970-01-01'),
+                               'cash': self.ctx.cash,
+                               'market_value': 0.0, 'total': self.ctx.cash,
+                               'returns': 0.0})
+        r.equity_df = pd.DataFrame(eq_rows)
         try:
             pos = self._engine.generate_positions_report()
             if pos is not None and not pos.empty:
