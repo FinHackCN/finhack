@@ -304,6 +304,24 @@ def compare_results(base: VendorResult, other: VendorResult,
                         f"#{i} {a[0]} {a[1]} {a[2]}: {base_name}={pa:.4f} vs "
                         f"{other_name}={pb:.4f}（{gap:.2%} > {opts.price_tol:.0%}）")
 
+        # 价基准语义差异白名单：native 1d 市价单以下单时可见价（=T-1 收盘）
+        # 固定成交，多数外部 vendor 用当根收盘（capability next_bar_open 已注记差异）。
+        # 当双方入场价基准能力不同且全部价差 ≤ 日涨跌停量级（2.5%）时，
+        # 价差是基准日差一天的机械结果，不作引擎 bug 证据（us_stock 实测：
+        # native 113.96=T-1 收盘+滑点 vs bt 115.17=当日收盘，gap 1.06%）。
+        cap_b_ep = capability_matrix(base_name).get('next_bar_open')
+        cap_o_ep = capability_matrix(other_name).get('next_bar_open')
+        if rep.price_diffs and cap_b_ep != cap_o_ep:
+            def _gap_of(s: str) -> float:
+                return float(s.split('（')[1].split('%')[0]) / 100
+            if all(_gap_of(s) <= 0.025 for s in rep.price_diffs):
+                rep.notes.append(
+                    f"价基准语义差异白名单: {base_name} next_bar_open={cap_b_ep} vs "
+                    f"{other_name} next_bar_open={cap_o_ep}，全部价差≤2.5%（日涨跌停量级）→ "
+                    f"{len(rep.price_diffs)} 笔价差归语义差异")
+                rep.price_diffs = []
+                rep.price_basis_whitelisted = True
+
     # ---- 3. 期末权益 ----
     def _final(r: VendorResult) -> Optional[float]:
         if r.summary:
@@ -334,7 +352,8 @@ def compare_results(base: VendorResult, other: VendorResult,
 
     # ---- verdict ----
     if rep.same_orders and rep.same_filled and rep.same_final_equity \
-            and not rep.order_diffs and not rep.price_diffs:
+            and not rep.order_diffs and not rep.price_diffs \
+            and not getattr(rep, 'price_basis_whitelisted', False):
         rep.verdict = 'MATCH'
     elif ((rep.same_orders and rep.same_filled) or (rep.same_filled and fillb)) \
             and not rep.price_diffs and (rep.same_final_equity or equity_unknown):

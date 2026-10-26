@@ -281,12 +281,13 @@ class BacktraderHost:
     # 下单域：市价单 + cheat_on_close（当根收盘成交）
     # ================================================================
 
-    def _bt_submit(self, symbol: str, side: str, volume: int, price=None):
+    def _bt_submit(self, symbol: str, side: str, volume, price=None):
         import backtrader as bt
         data = self._data_map.get(symbol)
         if data is None:
             raise KeyError(f"[bt-host] 标的未注册 data feed: {symbol}")
-        vol = abs(int(volume))
+        # 整数市场去尾差；小数市场（crypto 0.01 BTC）保留——int() 会折成 0 静默丢单
+        vol = abs(self._norm_vol(volume))
         if vol <= 0:
             return None
         br = self._bridge
@@ -312,10 +313,19 @@ class BacktraderHost:
         return self._bt_submit(symbol, getattr(side, 'value', side), int(volume), price)
 
     def order_buy(self, context, symbol, volume, price=None, **kw):
-        return self._bt_submit(symbol, 'BUY', int(volume), price)
+        return self._bt_submit(symbol, 'BUY', self._norm_vol(volume), price)
 
     def order_sell(self, context, symbol, volume, price=None, **kw):
-        return self._bt_submit(symbol, 'SELL', int(volume), price)
+        return self._bt_submit(symbol, 'SELL', self._norm_vol(volume), price)
+
+    @staticmethod
+    def _norm_vol(volume) -> float:
+        """整数市场去浮点尾差；小数市场（crypto 0.01 BTC）保留小数。
+
+        历史 bug：int(volume) 把 0.01 折成 0 → crypto 下单静默丢失。
+        """
+        v = float(volume)
+        return int(v) if v >= 1 else v
 
     def order_short(self, context, symbol, volume, price=None, **kw):
         raise NotImplementedError("[bt-host] v1 不做空")
@@ -360,7 +370,7 @@ class BacktraderHost:
     def get_orders(self, **kw):
         return list(self._order_log)
 
-    def get_trades(self, **kw):
+    def get_trades(self, context=None, **kw):
         return [_Fill(f) for f in self._fills]
 
     # ================================================================
