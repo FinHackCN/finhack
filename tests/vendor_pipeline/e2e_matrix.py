@@ -35,7 +35,11 @@ BASELINE = dict(
     project_path='/mnt/ssd2/finhack-dev/demo_project', benchmark='000300.SH')
 PROBE = dict(BASELINE, strategy='v1_lookahead', start_time='2024-06-03',
              end_time='2024-06-14', cash=100_000)
-VENDORS = ['nautilus', 'rqalpha', 'veighna', 'backtrader', 'zipline']
+VENDORS = ['nautilus', 'rqalpha', 'veighna', 'backtrader', 'zipline',
+           'freqtrade', 'lean']
+# 各 vendor 运行环境：dev=conda finhack-dev（nautilus/lean 需 dotnet+SDK10），
+# vendor=conda finhack（rqalpha/bt/vn/zp/freqtrade）
+DEV_ENV_VENDORS = {'nautilus', 'lean'}
 
 
 def _dump_json(res, path: str) -> None:
@@ -93,6 +97,8 @@ def stage_vendor(name: str, out_dir: str, window: dict) -> int:
         'veighna': 'finhack.trader.veighna.veighna_trader.VeighnaTrader',
         'backtrader': 'finhack.trader.backtrader.backtrader_trader.BacktraderTrader',
         'zipline': 'finhack.trader.zipline.zipline_trader.ZiplineTrader',
+        'freqtrade': 'finhack.trader.freqtrade.freqtrade_trader.FreqtradeTrader',
+        'lean': 'finhack.trader.lean.lean_trader.LeanTrader',
     }[name]
     pkg, cls = mod.rsplit('.', 1)
     trader = getattr(__import__(pkg, fromlist=[cls]), cls)(args=_ns(name, window))
@@ -153,8 +159,8 @@ def orchestrate(window: dict, vendors, tag: str) -> int:
         fails.append('native')
     run_list = []
     for v in vendors:
-        if v == 'nautilus':
-            py, stage = dev_py, 'nautilus'
+        if v in DEV_ENV_VENDORS:
+            py, stage = dev_py, (v if v == 'nautilus' else f'vendor:{v}')
         else:
             py, stage = ven_py, f'vendor:{v}'
         if run(py, stage):
