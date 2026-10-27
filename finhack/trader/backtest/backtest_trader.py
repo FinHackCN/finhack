@@ -108,6 +108,29 @@ def _collect_trades(trader, context, engine):
     return []
 
 
+def pick_strategy_class(strategy_module):
+    """从策略模块解析策略类（纯函数，可单测）。
+
+    优先级与各 vendor 桥（backtrader/rqalpha/...）对齐：
+      1) 模块显式导出 __strategy__（如 `__strategy__ = MomentumTopN`）
+      2) 回退：类名以 Strategy 结尾的类扫描（保持旧行为）
+    返回 (cls, source)；找不到返回 (None, None)。
+    历史缺陷：类名不带 Strategy 后缀但导出 __strategy__ 的策略
+    （momentum_topn/donchian_breakout 等）曾回退到模块对象 →
+    initialize 永不调用 → 0 笔成交（实测 native 0 vs bt 17）。
+    """
+    exported_cls = getattr(strategy_module, '__strategy__', None)
+    if isinstance(exported_cls, type) and not getattr(exported_cls, '__not_strategy__', False):
+        return exported_cls, '__strategy__'
+    for name in dir(strategy_module):
+        obj = getattr(strategy_module, name)
+        if (isinstance(obj, type) and name.endswith('Strategy')
+                and name != 'StrategyBase'
+                and not getattr(obj, '__not_strategy__', False)):
+            return obj, 'name_scan'
+    return None, None
+
+
 class BacktestTrader:
     """回测交易器主入口类"""
 
@@ -533,6 +556,7 @@ class PriceRelatedSlippage:
     def __init__(self, value):
         self.value = value
 
+
 # ================================================================
 
 '''
@@ -548,35 +572,27 @@ class PriceRelatedSlippage:
         exec(modified_code, strategy_module.__dict__)
         
         # 实例化策略类 - 查找策略模块中的策略类并实例化
+        # 类解析规则见 pick_strategy_class（__strategy__ 导出优先，类名扫描回退）。
         strategy_instance = None
         Log.logger.debug(f"开始查找策略类，模块中的对象: {[n for n in dir(strategy_module) if not n.startswith('_')]}")
         print(f"[Trader] 模块中的类: {[n for n in dir(strategy_module) if not n.startswith('_')]}", flush=True)
-        
-        for name in dir(strategy_module):
-            obj = getattr(strategy_module, name)
-            # 查找继承自StrategyBase的类
-            is_type = isinstance(obj, type)
-            ends_with_strategy = name.endswith('Strategy')
-            is_not_base = name != 'StrategyBase'
-            
-            print(f"[Trader] 检查 {name}: is_type={is_type}, ends_with_strategy={ends_with_strategy}, is_not_base={is_not_base}", flush=True)
-            
-            if is_type and ends_with_strategy and is_not_base and not getattr(obj, '__not_strategy__', False):
-                try:
-                    # 尝试实例化策略类，传入配置
-                    config = self.context.get('params', {})
-                    Log.logger.debug(f"尝试实例化策略类: {name}, config={config}")
-                    print(f"[Trader] 尝试实例化 {name}", flush=True)
-                    strategy_instance = obj(config)
-                    Log.logger.debug(f"成功实例化策略类: {name}")
-                    print(f"[Trader] 成功实例化 {name}", flush=True)
-                    break
-                except Exception as e:
-                    Log.logger.warning(f"实例化策略类 {name} 失败: {e}")
-                    print(f"[Trader] 实例化 {name} 失败: {e}", flush=True)
-                    import traceback
-                    traceback.print_exc()
-        
+
+        picked_cls, source = pick_strategy_class(strategy_module)
+        if picked_cls is not None:
+            try:
+                # 尝试实例化策略类，传入配置
+                config = self.context.get('params', {})
+                Log.logger.debug(f"实例化策略类（{source}）: {picked_cls.__name__}, config={config}")
+                print(f"[Trader] 实例化 {picked_cls.__name__}（{source}）", flush=True)
+                strategy_instance = picked_cls(config)
+                Log.logger.debug(f"成功实例化策略类: {picked_cls.__name__}")
+                print(f"[Trader] 成功实例化 {picked_cls.__name__}", flush=True)
+            except Exception as e:
+                Log.logger.warning(f"实例化策略类 {picked_cls.__name__} 失败: {e}")
+                print(f"[Trader] 实例化 {picked_cls.__name__} 失败: {e}", flush=True)
+                import traceback
+                traceback.print_exc()
+
         if strategy_instance is None:
             # 如果没有找到策略类，回退到使用模块对象
             Log.logger.warning("未找到策略类，使用模块对象")
