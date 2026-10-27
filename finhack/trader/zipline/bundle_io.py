@@ -42,21 +42,27 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
         else:
             codes = sorted(set(str(c) for c in klines_df['code']))
 
-        # 资产元数据
+        # 资产元数据（us_stock 裸 ticker → XNAS；A股代码→XSHG/XSHE）
         eq_rows = []
         exch_rows = []
         sessions = calendar.sessions_in_range(start_session, end_session)
+        tz_by_market = {'us_stock': 'America/New_York', 'hk_stock': 'Asia/Hong_Kong'}
+        default_tz = 'Asia/Shanghai'
         for sid, code in enumerate(codes):
-            sym, suf = code.rsplit('.', 1) if '.' in code else (code, 'SH')
-            exch = 'XSHG' if suf.upper() in ('SH', 'XSHG') else 'XSHE'
+            sym, suf = code.rsplit('.', 1) if '.' in code else (code, '')
+            if market == 'us_stock' or not suf:
+                exch = 'XNAS'
+            else:
+                exch = 'XSHG' if suf.upper() in ('SH', 'XSHG') else 'XSHE'
             eq_rows.append({
                 'sid': sid, 'symbol': sym, 'asset_name': sym, 'asset_type': 'equity',
                 'exchange': exch, 'start_date': sessions[0], 'end_date': sessions[-1],
                 'auto_close_date': sessions[-1] + pd.Timedelta(days=1),
                 'tick_size': 0.01, 'multiplier': 1,
             })
-            if exch not in [r['exchange'] for r in exch_rows]:
-                exch_rows.append({'exchange': exch, 'timezone': 'Asia/Shanghai'})
+            tz = tz_by_market.get(market, default_tz)
+            if (exch, tz) not in [(r['exchange'], r['timezone']) for r in exch_rows]:
+                exch_rows.append({'exchange': exch, 'timezone': tz})
         asset_db_writer.write(
             equities=pd.DataFrame(eq_rows).set_index('sid'),
             exchanges=pd.DataFrame(exch_rows).set_index('exchange'),
@@ -110,7 +116,9 @@ def ensure_bundle(klines_df: pd.DataFrame, market: str, freq: str,
     except Exception:
         cached = False
     # register 只在当前进程生效（bundles.load 需进程内注册表）——必须每次注册
-    register(name, make_ingest(klines_df, market), calendar_name='XSHG')
+    # 日历按市场：美股 XNYS（含节假日），其余默认 XSHG
+    cal = 'XNYS' if market == 'us_stock' else 'XSHG'
+    register(name, make_ingest(klines_df, market), calendar_name=cal)
     if cached:
         return name   # 已 ingest 过（复用缓存；窗口变更时 clean 后重 ingest）
     ingest(name, environ=os.environ)
