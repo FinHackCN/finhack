@@ -166,6 +166,11 @@ class DataCenter:
         self._daily_cache_date = None  # 当前缓存对应的日期
         self._daily_cache_lock = threading.RLock()
 
+        # 【标的覆盖校验配套】负缓存：{cache_key: set(codes)}——data_interface
+        # 加载后确认该月确无数据的标的（退市/停牌/未上市）。_get_from_cache 的
+        # 覆盖校验排除负缓存成员，避免"永远缺标的→永远 miss→每次走磁盘"退化。
+        self._cache_missing_codes = {}
+
         # 【性能优化】每代码首根分钟K线索引 - 解决crypto 00:00(UTC+8)查询时首根K线在08:01的时差问题
         self._daily_price_first_minute = {}  # {code: minute_key_str}
 
@@ -2088,6 +2093,24 @@ class DataCenter:
                     return None
 
                 cached_df = self.kline_cache[cache_key]
+
+                # 【标的覆盖校验】撮合层为持仓股窄 codes 建立的月缓存（
+                # _write_back_to_cache 新建分支无窄标的保护）曾使策略全池
+                # 查询只见到持仓股（momentum_topn 实测：下单 5 只后 day40
+                # 窗口 15 只非持仓股只剩 3 根 → 20 日动量全 skip → 调仓目标
+                # 永远锁定初始持仓）。命中后校验：请求 codes 未被缓存覆盖
+                # 且不在负缓存（已确认该月无数据的标的）→ 视为 miss 重载。
+                try:
+                    _cached_codes = set(cached_df.index.get_level_values('code').unique())
+                    _neg = self._cache_missing_codes.get(cache_key, set())
+                    _missing = set(codes) - _cached_codes - _neg
+                    if _missing:
+                        logger.info(f"[缓存] {cache_key} 标的覆盖不全"
+                                    f"（缺{len(_missing)}只，如{sorted(_missing)[:3]}），视为 miss 重载")
+                        return None
+                except Exception:
+                    pass
+
                 logger.debug(f"[缓存] 命中: {cache_key}, {len(cached_df)}行, codes查询: {codes[:3]}")
 
                 cached_df = self.kline_cache[cache_key]
@@ -2196,7 +2219,8 @@ class DataCenter:
 
         return result
 
-    def _write_back_to_cache(self, data: pd.DataFrame, market: str, freq: str):
+    def _write_back_to_cache(self, data: pd.DataFrame, market: str, freq: str,
+                             requested_codes=None):
         """【O1优化】将按需加载的数据写回月度缓存，避免后续重复从磁盘加载
 
         场景：crypto 1m 预加载跳过（>100标的），导致每次 get_klines 缓存未命中，
@@ -2206,6 +2230,8 @@ class DataCenter:
             data: 从 data_interface 加载的完整数据（未过滤未来数据），MultiIndex(time, code)
             market: 市场名称
             freq: 数据频率
+            requested_codes: 本次加载请求的 codes（用于负缓存记录：确认该月
+                确无数据的标的，避免 _get_from_cache 覆盖校验永远 miss）
         """
         if data.empty:
             return
@@ -2222,8 +2248,27 @@ class DataCenter:
                 month_key = f"{period.year}-{period.month:02d}"
                 cache_key = f"{market}_{freq}_{month_key}"
 
-                # 筛选该月数据
                 month_mask = (periods == period)
+
+                # 【负缓存记录】requested_codes 中本月无行的 = data_interface
+                # 确认该月无数据的标的（退市/停牌/未上市），记入负缓存——
+                # _get_from_cache 覆盖校验据此放行，避免永远 miss 退化。
+                # 已入正缓存的标的从负缓存移除（宽回写合并后应兑现）。
+                if requested_codes:
+                    try:
+                        _month_codes = set(
+                            data.index[month_mask].get_level_values('code').unique())
+                        _cached = self.kline_cache.get(cache_key)
+                        _cached_codes = (set(_cached.index.get_level_values('code').unique())
+                                         if _cached is not None and len(_cached) else set())
+                        with self._kline_cache_lock:
+                            _neg = self._cache_missing_codes.setdefault(cache_key, set())
+                            _neg.update(set(requested_codes) - _month_codes)
+                            _neg -= _month_codes | _cached_codes
+                    except Exception:
+                        pass
+
+                # 筛选该月数据
                 month_data = data[month_mask].copy()
 
                 if month_data.empty:
@@ -2445,7 +2490,7 @@ class DataCenter:
         # 【O1优化】将加载的数据写回月度缓存，避免后续重复从磁盘加载
         # 注意：使用未过滤的result，因为缓存应包含完整月份数据
         if not result.empty:
-            self._write_back_to_cache(result, market, freq)
+            self._write_back_to_cache(result, market, freq, requested_codes=query_codes)
 
         # 双重保险：过滤可能超过回测时间的数据
         filtered = self._filter_future_data(result, backtest_time, freq=freq)
@@ -2463,7 +2508,8 @@ class DataCenter:
                     )
                     # 【O1优化】盘前回退数据也写回缓存
                     if not retry_result.empty:
-                        self._write_back_to_cache(retry_result, market, freq)
+                        self._write_back_to_cache(retry_result, market, freq,
+                                                  requested_codes=query_codes)
                     retry_filtered = self._filter_future_data(retry_result, backtest_time, freq=freq)
                     if not retry_filtered.empty:
                         logger.info(f"[get_klines] 盘前回退成功: 获取到{len(retry_filtered)}行历史K线")
