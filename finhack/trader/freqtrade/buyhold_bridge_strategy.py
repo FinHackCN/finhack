@@ -1,4 +1,3 @@
-
 from freqtrade.strategy import IStrategy
 import pandas as pd
 from datetime import datetime, timedelta, timezone

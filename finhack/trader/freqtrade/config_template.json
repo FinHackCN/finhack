@@ -15,10 +15,12 @@
   "skip_opening_update": true
  },
  "entry_pricing": {
-  "use_order_book": false
+  "use_order_book": false,
+  "price_side": "other"
  },
  "exit_pricing": {
-  "use_order_book": false
+  "use_order_book": false,
+  "price_side": "other"
  },
  "timerange": "20240501-20240531",
  "starting_balance": 100000,
@@ -34,5 +36,12 @@
    "method": "StaticPairList"
   }
  ],
- "dataformat_ohlcv": "json"
+ "dataformat_ohlcv": "json",
+ "order_types": {
+  "entry": "market",
+  "exit": "market",
+  "stoploss": "market",
+  "stoploss_on_exchange": false
+ },
+ "dry_run_wallet": 100000
 }
