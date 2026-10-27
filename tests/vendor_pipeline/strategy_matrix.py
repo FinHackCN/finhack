@@ -22,8 +22,7 @@ STRATEGIES = {
                           cash=1_000_000, acct='stock'),
     'cn_stock_1d_realistic': dict(market='cn_stock', start='2024-03-01',
                                   end='2024-06-30', cash=1_000_000, acct='stock'),
-    'cn_stock_1d_base': dict(market='cn_stock', start='2024-03-01', end='2024-06-30',
-                             cash=1_000_000, acct='stock'),
+    # cn_stock_1d_base 是纯抽象基类（全方法 NotImplementedError）——不入默认矩阵
     'comprehensive_test_strategy': dict(market='cn_stock', start='2024-03-01',
                                         end='2024-06-30', cash=1_000_000, acct='stock'),
     'cn_fund_test': dict(market='cn_fund', start='2024-03-01', end='2024-06-30',

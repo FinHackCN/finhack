@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import traceback
 
 
@@ -42,6 +43,10 @@ class BacktraderTrader:
             strategy_path = os.path.join(base_dir, 'strategies', ctx.market, f"{ctx.strategy_name}.py")
             if not os.path.exists(strategy_path):
                 raise FileNotFoundError(f"策略文件不存在: {strategy_path}")
+            # 策略文件内的包内绝对导入（from strategies.universe_utils import ...）
+            # 需 project_path 在 sys.path——单文件 spec 加载无包上下文（cn_fund_test 实测）
+            if base_dir not in sys.path:
+                sys.path.insert(0, base_dir)
             spec = importlib.util.spec_from_file_location('strategy', strategy_path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
