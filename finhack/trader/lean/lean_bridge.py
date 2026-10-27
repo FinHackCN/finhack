@@ -55,13 +55,14 @@ namespace FinhackBridge
             SetEndDate(2024, 5, 30);
             SetCash(100000);
             _sym = AddEquity("BTCUSDT", Resolution.Daily).Symbol;
+            SetBenchmark(_sym);
         }
 
         public override void OnData(Slice data)
         {
             _day++;
-            if (_day == 2) Buy(_sym, 0.01m);
-            if (_day == 4) Sell(_sym, 0.01m);
+            if (_day == 2) Buy(_sym, 1m);
+            if (_day == 4) Sell(_sym, 1m);
         }
     }
 }
@@ -83,6 +84,9 @@ def write_project():
         '    </Reference>\n'
         f'    <Reference Include="QuantConnect.Common">\n'
         f'      <HintPath>{BIN}/QuantConnect.Common.dll</HintPath>\n'
+        '    </Reference>\n'
+        f'    <Reference Include="Python.Runtime">\n'
+        f'      <HintPath>{BIN}/Python.Runtime.dll</HintPath>\n'
         '    </Reference>\n'
         '  </ItemGroup>\n'
         '</Project>\n')
