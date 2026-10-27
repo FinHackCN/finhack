@@ -183,7 +183,13 @@ class UnitraderHost:
         if start_time:
             df = df[df.index.get_level_values('time') >= pd.Timestamp(start_time)]
         if end_time:
-            df = df[df.index.get_level_values('time') <= pd.Timestamp(end_time)]
+            # 【end 语义对齐】纯日期 end_time 补到当日末（bar 时间戳 09:30/15:00
+            # 晚于当日 00:00 会把"当日"bar 排除，T-1 信号变 T-2）。与 native
+            # DataCenter 及各 vendor host 的 end 语义修复一致。
+            _end = pd.Timestamp(end_time)
+            if _end == _end.normalize():
+                _end = _end + pd.Timedelta(hours=23, minutes=59, seconds=59)
+            df = df[df.index.get_level_values('time') <= _end]
         if codes:
             cl = [codes] if isinstance(codes, str) else list(codes)
             df = df[df.index.get_level_values('code').isin(cl)]

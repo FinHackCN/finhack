@@ -278,7 +278,14 @@ class RqalphaHost:
         if start_time is not None:
             keep &= tidx >= pd.Timestamp(start_time)
         if end_time is not None:
-            keep &= tidx <= pd.Timestamp(end_time)
+            # 【end 语义对齐】纯日期 end_time 补到当日末（bar 时间戳 09:30/15:00
+            # 晚于当日 00:00 会把"当日"bar 排除，T-1 信号变 T-2）。与 native
+            # DataCenter 及 backtrader host 的 end 语义修复一致；防未来由
+            # current_dt 截断保证。
+            _end = pd.Timestamp(end_time)
+            if _end == _end.normalize():
+                _end = _end + pd.Timedelta(hours=23, minutes=59, seconds=59)
+            keep &= tidx <= _end
         if self._current_dt is not None:
             keep &= tidx <= pd.Timestamp(self._current_dt)
         return df[keep.values].sort_index()
