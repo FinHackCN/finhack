@@ -23,12 +23,20 @@ from finhack.trader.vendor_common.base import (
 
 class _Pos:
     def __init__(self, symbol: str, volume: int, avg_price: float,
-                 last_price: float = None):
+                 last_price: float = None, is_short: bool = False):
         self.symbol = symbol
         self.volume = volume
         self.avg_price = avg_price
         # native Position 同名字段：当前最新市场价格（策略算盈亏/止损用）
         self.last_price = avg_price if last_price is None else last_price
+        # native Position 同名属性：空头持仓标志（cn_future_1d_realistic 等
+        # 双向策略靠它区分多空仓：pos.is_short → close_short / else → order_sell）
+        self.position_side = 'SHORT' if is_short else 'LONG'
+        self._is_short = is_short
+
+    @property
+    def is_short(self) -> bool:
+        return self._is_short
 
     @property
     def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
@@ -353,10 +361,17 @@ class BacktraderHost:
         return int(v) if v >= 1 else v
 
     def order_short(self, context, symbol, volume, price=None, **kw):
-        raise NotImplementedError("[bt-host] v1 不做空")
+        # 期货做空：bt broker 允许负持仓（shortcash 默认计入现金），无持仓时
+        # 卖出自动建负仓；已有空仓时加仓同理。
+        return self._bt_submit(symbol, 'SELL', self._norm_vol(volume), price)
 
     def close_short(self, context, symbol, volume=None, price=None, **kw):
-        raise NotImplementedError("[bt-host] v1 不做空")
+        vol = volume
+        if vol is None:
+            for p in self.get_positions(context):
+                if p.symbol == symbol and p.is_short:
+                    vol = p.volume
+        return self._bt_submit(symbol, 'BUY', self._norm_vol(vol or 0), price) if vol else None
 
     def close_long(self, context, symbol, volume=None, price=None, **kw):
         vol = volume
@@ -385,7 +400,11 @@ class BacktraderHost:
             # 用它算盈亏/止损，如 cn_stock_1d_realistic L382/481）。当前
             # bar 已完成（next 语境）→ data feed 的 close 即最新价。
             last = float(d.close[0]) if len(d) else avg
-            out.append(_Pos(code, vol, avg, last_price=last))
+            # 负持仓 = bt 空头仓（order_short 卖出建立），volume 取正量、
+            # is_short=True（native 语义：多空仓都是正 volume + 方向标志）
+            is_short = vol < 0
+            out.append(_Pos(code, abs(vol), avg, last_price=last,
+                            is_short=is_short))
         return out
 
     def get_account(self, context=None, **kw):
