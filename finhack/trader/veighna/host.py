@@ -41,7 +41,14 @@ def from_vt_symbol(vt: str) -> str:
     if '.' not in str(vt):
         return str(vt)
     sym, suf = str(vt).rsplit('.', 1)
-    return f"{sym}.{'SH' if suf.upper() in ('SH', 'SSE') else 'SZ'}"
+    u = suf.upper()
+    if u in ('SH', 'SSE'):
+        return f"{sym}.SH"
+    if u in ('SZ', 'SZSE', 'XSHE'):
+        return f"{sym}.SZ"
+    # 期货/其他交易所后缀（DCE/SHFE/CZCE/CFFEX/INE/GFEX/HK...）原样保留——
+    # 全折 SZ 会把 A.DCE 变 A.SZ（cn_future 对账 symbol 字段错位实测）
+    return f"{sym}.{suf}"
 
 
 class _Pos:
