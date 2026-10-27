@@ -119,7 +119,7 @@ def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
         side_col = _pick(df, ('side', 'order_side', 'action'))
         vol_col = _pick(df, ('volume', 'quantity', 'order_quantity'))
         fv_col = _pick(df, ('filled_volume', 'filled_qty'))
-        px_col = _pick(df, ('avg_fill_price', 'avg_px', 'fill_price'))
+        px_col = _pick(df, ('avg_fill_price', 'avg_px', 'fill_price', 'price'))
         if not (sym_col and side_col and vol_col):
             return out
         for _, r in df.iterrows():
@@ -131,7 +131,9 @@ def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
                     filled = True
                 if not filled:
                     continue
-                vol = int(r[fv_col] if fv_col and float(r[fv_col] or 0) > 0 else r[vol_col])
+                vol = round(float(r[fv_col] if fv_col and float(r[fv_col] or 0) > 0 else r[vol_col]))
+                # 注：round 而非 int——引擎内部浮点尾差（0.99999999）被
+                # int() 截成 0 会造成伪流差异（cryptoswap 实测）
                 px = float(r[px_col]) if px_col else 0.0
                 out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]), vol, px))
             except Exception:
