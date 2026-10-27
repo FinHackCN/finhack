@@ -22,10 +22,13 @@ from finhack.trader.vendor_common.base import (
 
 
 class _Pos:
-    def __init__(self, symbol: str, volume: int, avg_price: float):
+    def __init__(self, symbol: str, volume: int, avg_price: float,
+                 last_price: float = None):
         self.symbol = symbol
         self.volume = volume
         self.avg_price = avg_price
+        # native Position 同名字段：当前最新市场价格（策略算盈亏/止损用）
+        self.last_price = avg_price if last_price is None else last_price
 
     @property
     def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
@@ -197,7 +200,14 @@ class BacktraderHost:
 
     def _fh_context(self) -> Dict[str, Any]:
         return {'current_dt': self._current_dt, 'g': self._g,
-                'scheduled_tasks': self._daily_tasks}
+                'scheduled_tasks': self._daily_tasks,
+                # settings.start_date/end_date：策略 initialize 常读它定位
+                # 回测窗口（cn_future_1d_realistic 按它筛当期合约，缺省会
+                # fallback 2025 筛出已退市合约 → 0 信号 0 成交）
+                'settings': {'start_date': self.ctx.start_time,
+                             'end_date': self.ctx.end_time,
+                             'market': self.ctx.market,
+                             'freq': self.ctx.freq}}
 
     # ================================================================
     # 调度域
@@ -268,8 +278,16 @@ class BacktraderHost:
         try:
             return self._dc.get_stock_list(market=market or self.ctx.market, use_cache=use_cache)
         except Exception:
-            names = getattr(self._klines.index, 'names', None) or []
-            if 'code' in names:
+            # DataCenter 不可用（vendor env 无 runtime）→ 从 parquet 全量数据提取
+            # code 列表（期货具体合约号 IF2506.CFX 等由此而来——cn_future_1d_
+            # realistic 的 _pick_contracts 依赖它筛合约，空列表会退化成品种名
+            # 兜底 → parquet 无此代码 → 0 信号 0 成交）
+            try:
+                self._ensure_klines(None)
+            except Exception:
+                pass
+            names = getattr(self._klines.index, 'names', None) if self._klines is not None else None
+            if names and 'code' in names:
                 return self._klines.index.get_level_values('code').unique().tolist()
             return []
 
@@ -362,7 +380,12 @@ class BacktraderHost:
             vol = int(pos.size or 0)
             if not vol:
                 continue
-            out.append(_Pos(code, vol, float(pos.price or 0)))
+            avg = float(pos.price or 0)
+            # last_price：持仓标的最新市价（native Position 同名字段，策略
+            # 用它算盈亏/止损，如 cn_stock_1d_realistic L382/481）。当前
+            # bar 已完成（next 语境）→ data feed 的 close 即最新价。
+            last = float(d.close[0]) if len(d) else avg
+            out.append(_Pos(code, vol, avg, last_price=last))
         return out
 
     def get_account(self, context=None, **kw):

@@ -62,6 +62,23 @@ class BacktraderTrader:
             probe = strat_cls(config={})
             universe = getattr(probe, 'universe', None)
             if not universe:
+                # 【dry-run universe 探测】很多策略在 initialize() 里才设置股票池
+                # （__init__ 时为空），如 cn_stock_1d_realistic——只看 __init__ 会
+                # 回退数据前 10 只，与策略实际池错位 → 下单"标的未注册 data feed"。
+                # 用临时策略实例跑一次 initialize 提取池（副作用：宿主 API 绑定与
+                # run_daily 注册——探测后还原 _daily_tasks，正式跑用全新实例）。
+                try:
+                    from finhack.trader.vendor_common.base import bind_strategy_apis
+                    probe2 = strat_cls(config={})
+                    bind_strategy_apis(host, probe2, strict=False)
+                    _saved_tasks = list(getattr(host, '_daily_tasks', []))
+                    probe2.initialize(host._fh_context())
+                    universe = getattr(probe2, 'universe', None) or universe
+                    host._daily_tasks = _saved_tasks   # 还原（丢弃探测期的任务注册）
+                    print(f"[bt-trader] dry-run initialize 探测 universe({len(universe) if universe else 0})", flush=True)
+                except Exception as e:
+                    print(f"[bt-trader] universe 探测失败（回退默认）: {type(e).__name__}: {e}", flush=True)
+            if not universe:
                 host._ensure_klines(None)
                 universe = host._stock_universe(limit=10)
             print(f"[bt-trader] universe({len(universe)}): {universe[:10]}", flush=True)
