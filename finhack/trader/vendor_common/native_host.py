@@ -174,11 +174,16 @@ def dump_hook(bt) -> Optional[str]:
 # CLI 子进程驱动（对账基线的唯一入口）
 # ============================================================
 
-def _build_argv(args: Any, extra_kv: Optional[Dict[str, str]] = None) -> List[str]:
-    """从 args Namespace 构造与 verify.sh 同构的 CLI 命令行。"""
+def _build_argv(args: Any, extra_kv: Optional[Dict[str, str]] = None,
+               python_exe: Optional[str] = None) -> List[str]:
+    """从 args Namespace 构造与 verify.sh 同构的 CLI 命令行。
+
+    python_exe：native CLI 解释器；缺省 sys.executable。跨环境编排时
+    （如 strategy_matrix 在 vendor env 跑 bt 对账），显式传 dev env python。
+    """
     vendor = getattr(args, 'vendor', None) or 'backtest'
     g = lambda k, d=None: getattr(args, k, d)
-    argv = [sys.executable, '-m', 'finhack.core.command.finhack',
+    argv = [python_exe or sys.executable, '-m', 'finhack.core.command.finhack',
             'trader', 'run', f'--vendor={vendor}']
     proj = g('project_path')
     if proj:
@@ -196,12 +201,14 @@ def _build_argv(args: Any, extra_kv: Optional[Dict[str, str]] = None) -> List[st
 
 
 def run_native(args, ctx_meta: Optional[Dict[str, Any]] = None,
-               timeout: int = 3600, keep_dir: Optional[str] = None) -> VendorResult:
+               timeout: int = 3600, keep_dir: Optional[str] = None,
+               python_exe: Optional[str] = None) -> VendorResult:
     """CLI 子进程驱动 native 回测并回收 VendorResult。
 
     args：与 `finhack trader run --vendor=backtest` 同参数的 Namespace-like 对象。
     timeout：子进程超时秒数（超时杀进程并抛错，杜绝编程式裸调的挂死形态）。
     keep_dir：指定则产物留在该目录（调试用）；默认临时目录自动回收。
+    python_exe：native CLI 解释器（跨 env 编排用，缺省 sys.executable）。
     """
     from finhack.trader.vendor_common.base import VendorContext
 
@@ -211,7 +218,7 @@ def run_native(args, ctx_meta: Optional[Dict[str, Any]] = None,
     os.makedirs(work_dir, exist_ok=True)
     prefix = os.path.join(work_dir, 'run')
 
-    argv = _build_argv(args)
+    argv = _build_argv(args, python_exe=python_exe)
     env = dict(os.environ)
     env[DUMP_ENV] = prefix
 

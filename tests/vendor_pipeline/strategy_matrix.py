@@ -46,8 +46,11 @@ def run_one(name: str, cfg: dict, out_dir: str) -> dict:
         benchmark=None, universe=None)
     keep = os.path.join(out_dir, name)
     os.makedirs(keep, exist_ok=True)
+    # 跨环境编排：在 vendor env 跑本矩阵时，native CLI 仍用 dev env python
+    # （FINHACK_DEV_PY，与 e2e_matrix 同约定）；dev env 下跑则缺省同解释器。
+    dev_py = os.environ.get('FINHACK_DEV_PY')
     try:
-        res = run_native(args, timeout=900, keep_dir=keep)
+        res = run_native(args, timeout=900, keep_dir=keep, python_exe=dev_py)
     except Exception as e:
         return {'strategy': name, 'market': cfg['market'], 'pass': False,
                 'error': str(e)[:600], 'traceback': traceback.format_exc()[-1500:]}

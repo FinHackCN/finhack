@@ -115,6 +115,13 @@ class VendorResult:
             df: pd.DataFrame = getattr(self, attr)
             if not df.empty:
                 df.to_parquet(f"{base}__{attr}.parquet")
+                # 双写 JSON：跨 env 回收时 pyarrow 版本错配（Repetition level
+                # histogram mismatch）的降级读源（成本可忽略，表均为小表）
+                try:
+                    df.to_json(f"{base}__{attr}.json", orient='records',
+                               force_ascii=False, date_format='iso')
+                except Exception:
+                    pass
         with open(f"{base}__result.json", 'w', encoding='utf-8') as f:
             json.dump({'summary': self.summary, 'meta': self.meta},
                       f, ensure_ascii=False, indent=2, default=str)
@@ -126,7 +133,20 @@ class VendorResult:
         for attr in ('orders_df', 'trades_df', 'equity_df', 'positions_df'):
             p = f"{path_prefix}__{attr}.parquet"
             if os.path.exists(p):
-                setattr(r, attr, pd.read_parquet(p))
+                try:
+                    setattr(r, attr, pd.read_parquet(p))
+                except Exception:
+                    # 跨 env pyarrow 版本错配降级：读同目录 JSON 双写副本
+                    pj = f"{path_prefix}__{attr}.json"
+                    if os.path.exists(pj):
+                        df = pd.read_json(pj)
+                        # JSON roundtrip 恢复常用时间列 dtype（iso 串→datetime64）
+                        for col in ('date', 'time', 'datetime', 'trade_time'):
+                            if col in df.columns:
+                                df[col] = pd.to_datetime(df[col], errors='coerce')
+                        setattr(r, attr, df)
+                    else:
+                        raise
         p = f"{path_prefix}__result.json"
         if os.path.exists(p):
             with open(p, encoding='utf-8') as f:

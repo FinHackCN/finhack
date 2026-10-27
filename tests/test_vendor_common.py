@@ -61,6 +61,26 @@ def test_vendor_result_roundtrip(tmp_path):
     p = r.save(str(tmp_path), name='t')
     r2 = VendorResult.load(p)
     assert len(r2.equity_df) == 1 and r2.meta['ctx']['market'] == 'cn_stock'
+    # 双写：JSON 副本与 parquet 同落盘
+    import os
+    assert os.path.exists(p + '__equity_df.json')
+
+
+def test_vendor_result_json_fallback_when_parquet_broken(tmp_path, monkeypatch):
+    """跨 env pyarrow 错配降级：parquet 读抛错时回退 JSON 双写副本。"""
+    r = VendorResult()
+    r.equity_df = pd.DataFrame({'date': ['2024-03-01', '2024-03-04'],
+                                'total': [100.0, 101.0], 'returns': [0.0, 0.01]})
+    p = r.save(str(tmp_path), name='t')
+
+    def boom(path, *a, **kw):
+        raise RuntimeError('Repetition level histogram size mismatch')
+    monkeypatch.setattr(pd, 'read_parquet', boom)
+    r2 = VendorResult.load(p)
+    assert len(r2.equity_df) == 2
+    # date 列 dtype 恢复（iso 串 → datetime64）
+    assert str(r2.equity_df['date'].dtype).startswith('datetime64')
+    assert float(r2.equity_df['total'].iloc[-1]) == 101.0
 
 
 def test_compare_orders_flow_match_and_mismatch():
