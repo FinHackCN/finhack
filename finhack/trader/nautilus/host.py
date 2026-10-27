@@ -34,6 +34,9 @@ class _Pos:
         self.symbol = symbol
         self.volume = volume
         self.avg_price = avg_price
+        # 与 bt/rq/vn host 对齐：v1 探针打印 {p.cost_price:.4f}，
+        # 缺属性 AttributeError 会中断策略回调（day2 卖单被吞实测根因）
+        self.cost_price = avg_price
 
 
 class _Account:

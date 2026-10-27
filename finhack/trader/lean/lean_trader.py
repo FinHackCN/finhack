@@ -41,15 +41,15 @@ namespace FinhackBridge
             SetStartDate(STARTY, STARTM, STARTD);
             SetEndDate(ENDY, ENDM, ENDD);
             SetCash(CASHAMT);
-            _sym = AddEquity("BTCUSDT", Resolution.Daily).Symbol;
+            _sym = AddEquity("TICKER", Resolution.Daily).Symbol;
             SetBenchmark(_sym);
         }
 
         public override void OnData(Slice data)
         {
             _day++;
-            if (_day == 1) Buy(_sym, 1m);
-            if (_day == 3) Sell(_sym, 1m);
+            if (_day == 1) Buy(_sym, QTYm);
+            if (_day == 3) Sell(_sym, QTYm);
         }
     }
 }
@@ -93,6 +93,13 @@ class LeanTrader:
 
     def _export_data(self, ctx, run: Path):
         import pandas as pd
+        # 各市场 buyhold 探针对齐的 sym → LEAN ticker（去后缀）
+        sym_by_market = {
+            'global_cryptospot': 'BTCUSDT', 'global_cryptoswap': 'BTCUSDT',
+            'cn_stock': '600036.SH', 'hk_stock': '00005.HK', 'us_stock': 'AAPL',
+        }
+        finhack_sym = sym_by_market.get(ctx.market, 'BTCUSDT')
+        self._ticker = finhack_sym.split('.')[0]
         base = os.path.join(ctx.project_path, 'data', 'market', 'kline',
                             'codebased', ctx.market, ctx.freq)
         y0, y1 = int(ctx.start_time[:4]), int(ctx.end_time[:4])
@@ -104,7 +111,7 @@ class LeanTrader:
         if not frames:
             raise RuntimeError(f'[lean-trader] 无数据: {ctx.market}')
         df = pd.concat(frames, ignore_index=True)
-        df = df[df['code'] == 'BTCUSDT'].copy()
+        df = df[df['code'] == finhack_sym].copy()
         df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
         df = df[(df['time'] >= ctx.start_time) & (df['time'] <= ctx.end_time)]
         df = df.sort_values('time')
@@ -114,11 +121,11 @@ class LeanTrader:
                  f"{r['open']*10000:.0f},{r['high']*10000:.0f},"
                  f"{r['low']*10000:.0f},{r['close']*10000:.0f},{r['volume']:.0f}"
                  for t, r in df.set_index('time').iterrows()]
-        csv = out / 'btcusdt.csv'
+        csv = out / f'{self._ticker.lower()}.csv'
         csv.write_text('\n'.join(lines))
         import zipfile
-        with zipfile.ZipFile(out / 'btcusdt.zip', 'w') as z:
-            z.write(csv, 'btcusdt.csv')
+        with zipfile.ZipFile(out / f'{self._ticker.lower()}.zip', 'w') as z:
+            z.write(csv, f'{self._ticker.lower()}.csv')
         # LEAN 支撑文件（symbol-properties/market-hours，从 lean-cli init 数据目录）
         src = Path.home() / 'lean_ws' / 'data'
         for name in ('symbol-properties', 'market-hours'):
@@ -135,6 +142,10 @@ class LeanTrader:
               .replace('STARTY, STARTM, STARTD', f'{y0}, {m0}, {d0}')
               .replace('ENDY, ENDM, ENDD', f'{y1}, {m1}, {d1}')
               .replace('CASHAMT', str(int(float(ctx.cash)))))
+        cs = cs.replace('"TICKER"', f'"{self._ticker}"')
+        qty_by_market = {'cn_stock': 100, 'hk_stock': 100, 'us_stock': 1,
+                         'global_cryptospot': 1, 'global_cryptoswap': 1}
+        cs = cs.replace('QTYm', f"{int(qty_by_market.get(ctx.market, 1))}m")
         (proj / 'BuyholdBridgeAlgorithm.cs').write_text(cs)
         refs = ['QuantConnect.Algorithm', 'QuantConnect.Common', 'Python.Runtime']
         ref_xml = ''.join(
