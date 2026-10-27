@@ -92,6 +92,12 @@ def stage_nautilus(out_dir: str, window: dict) -> int:
 
 
 def stage_vendor(name: str, out_dir: str, window: dict) -> int:
+    # 探针专用桥（buyhold 语义）对其他策略无意义——优雅退出码 3（编排归 skip）
+    PROBE_ONLY = {'freqtrade': ('buyhold',), 'lean': ('buyhold',)}
+    if name in PROBE_ONLY and window.get('strategy') not in PROBE_ONLY[name]:
+        print(f"[stage {name}] 探针专用桥不支持 strategy={window.get('strategy')}，跳过"
+              f"（支持: {PROBE_ONLY[name]}）")
+        return 3
     mod = {
         'rqalpha': 'finhack.trader.rqalpha.rqalpha_trader.RqalphaTrader',
         'veighna': 'finhack.trader.veighna.veighna_trader.VeighnaTrader',
@@ -150,7 +156,7 @@ def orchestrate(window: dict, vendors, tag: str) -> int:
         cmd = [py, me, '--stage', stage, '--out', out_dir, '--window', tag]
         print(f'>>> {stage} ({os.path.basename(os.path.dirname(py))})', flush=True)
         r = subprocess.run(cmd, env=env)
-        if r.returncode != 0:
+        if r.returncode not in (0, 3):  # 3=探针能力外 skip
             print(f'!!! {stage} 失败 exit={r.returncode}', file=sys.stderr)
         return r.returncode
 
@@ -158,15 +164,20 @@ def orchestrate(window: dict, vendors, tag: str) -> int:
     if run(dev_py, 'native'):
         fails.append('native')
     run_list = []
+    skipped = []
     for v in vendors:
         if v in DEV_ENV_VENDORS:
             py, stage = dev_py, (v if v == 'nautilus' else f'vendor:{v}')
         else:
             py, stage = ven_py, f'vendor:{v}'
-        if run(py, stage):
-            fails.append(v)
-        else:
+        rc = run(py, stage)
+        if rc == 0:
             run_list.append(v)
+        elif rc == 3:
+            print(f'>>> {stage} 探针能力外，skip')
+            skipped.append(v)
+        else:
+            fails.append(v)
     rc = stage_matrix(out_dir, run_list)
     print(f'\n[out] {out_dir} | fails={fails or "无"} | matrix_exit={rc}')
     return 2 if fails else rc
