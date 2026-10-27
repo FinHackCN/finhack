@@ -61,10 +61,35 @@ def run_one(name: str, cfg: dict, out_dir: str) -> dict:
             'final_value': s.get('final_equity')}
 
 
+def run_one_vendor(name: str, cfg: dict, out_dir: str) -> dict:
+    """backtrader（通用 23-API 桥）跑同一策略窗口 → 与 native 对账。"""
+    import argparse as ap
+    from finhack.trader.backtrader.backtrader_trader import BacktraderTrader
+
+    args = ap.Namespace(
+        vendor='backtrader', module='trader', action='run',
+        market=cfg['market'], start_time=cfg['start'], end_time=cfg['end'],
+        freq='1d', strategy=name, cash=cfg['cash'], account_type=cfg['acct'],
+        project_path='/mnt/ssd2/finhack-dev/demo_project',
+        benchmark=None, universe=None)
+    try:
+        trader = BacktraderTrader(args=args)
+        res = trader.run()
+    except Exception as e:
+        return {'strategy': name, 'vendor': 'backtrader', 'pass': False,
+                'error': str(e)[:500]}
+    s = res.summary or {}
+    return {'strategy': name, 'vendor': 'backtrader', 'pass': True,
+            'trades': s.get('trades_count'),
+            'return_pct': s.get('total_return')}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--strategies', default=','.join(STRATEGIES))
     ap.add_argument('--out', default='/tmp/strategy_matrix')
+    ap.add_argument('--with-vendor', action='store_true',
+                    help='同步跑 backtrader 对每策略对账（多策略×多引擎常态化）')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -83,6 +108,19 @@ def main() -> int:
         else:
             fails.append(name)
             print(f"[FAIL] {name}: {r.get('error', '')[:150]}")
+        if a.with_vendor:
+            rv = run_one_vendor(name, cfg, a.out)
+            rv['native'] = {'trades': r.get('trades'),
+                            'return_pct': r.get('return_pct')}
+            results.append(rv)
+            if rv['pass']:
+                gap = None
+                if rv.get('return_pct') is not None and r.get('return_pct') is not None:
+                    gap = round((rv['return_pct'] - r['return_pct']) * 100, 2)
+                print(f"[bt ] {name}: trades={rv.get('trades')} "
+                      f"ret={rv.get('return_pct')}% gap={gap}bp")
+            else:
+                print(f"[bt-FAIL] {name}: {rv.get('error', '')[:120]}")
 
     with open(os.path.join(a.out, 'strategy_matrix.json'), 'w', encoding='utf-8') as f:
         json.dump({'results': results, 'fails': fails}, f,
