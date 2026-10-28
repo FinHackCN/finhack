@@ -23,8 +23,8 @@ FB FG FU GN HC I IC IF IH IM J JD JM JR L LC LG LH LR LU M MA ME NI NR OI OP P P
 PD PF PG PK PM PP PR PS PT PX RB RI RM RO RR RS RU SA SC SF SH SI SM SN SP SR SS T
 TA TC TF TS UR V WH WR WS WT Y ZC ZN""".split()
 
-# 乘数待考，故意不录（表外报错拦截，权威源到位后补）
-PENDING_PRODUCTS = {'GN', 'WT'}
+# 乘数待考，故意不录（表外报错拦截，权威源到位后补）；WT 已三源定案录入（D2-B 续）
+PENDING_PRODUCTS = {'GN'}
 
 
 def test_dataset_products_all_in_table():
@@ -35,10 +35,11 @@ def test_dataset_products_all_in_table():
 
 
 def test_pending_products_blocked():
-    """GN/WT 乘数待考：必须保持表外（报错拦截），禁止静默默认值。"""
-    for p in ('GN2509.CZCE', 'WT209.CZCE'):
-        with pytest.raises(ValueError, match='未配置合约乘数'):
-            R.get_contract_size(p)
+    """GN 绿豆乘数待考（多源搜索无果）：必须保持表外（报错拦截），禁止静默默认值。"""
+    with pytest.raises(ValueError, match='未配置合约乘数'):
+        R.get_contract_size('GN2509.CZCE')
+    # WT 硬麦已三源定案录入：10吨/手（→PM 普麦接替时单位重设 50）
+    assert R.get_contract_size('WT209.CZCE') == 10
 
 
 def test_known_multipliers():
@@ -77,7 +78,7 @@ def test_d2b_table_recheck_anchors():
     assert R.TICK_SIZE_RULES['PB']['tick_value'] == 25
     assert R.TICK_SIZE_RULES['L']['tick_value'] == 25
     assert R.TICK_SIZE_RULES['TA']['tick_value'] == 10
-    # FU 维持 10（搜索 10:50 平分，2018 重上市合约常识支撑；官网一手复核留待办）
+    # FU 定案 10（D2-B 续：4 源一致含 2023 修订版合约文本；50吨=交割单位混淆源）
     assert R.get_contract_size('FU2509.SHF') == 10
 
 
