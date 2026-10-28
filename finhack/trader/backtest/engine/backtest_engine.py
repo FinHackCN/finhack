@@ -1249,6 +1249,40 @@ class BacktestEngine:
         except Exception as e:
             Log.logger.error(f"执行定时任务失败: {e}")
 
+    def _filter_market_data_today(self, market_data: Dict[str, Dict], current_time) -> Dict[str, Dict]:
+        """1d 撮合快照过滤：仅保留「当日有 bar」的标的（停牌日 stale 价不得成交）。
+
+        动机（v14 探针，2026-10-28）：1d 撮合快照来自 get_quotes，它返回
+        「≤当前时刻的最后可见报价」——真停牌日即停牌前收盘价，以它撮合等于
+        停牌日以 stale 价成交（现实中不可能）。（注：v14 首个样本 600584
+        经数据复核实为连续交易（断档为扫描脚本误报），本过滤为防御性加固
+        而非实锤 bug 修复；真停牌样本验证后可升级定性。）
+        语义：按「当日 bar 存在」过滤快照——停牌日标的被剔除 → 订单走
+        「不在市场数据」路径挂起，复牌日正常成交（符合现实）。
+
+        降级语义：查询异常（非数据缺失）时原样放行，不拦截正常撮合；
+        正常交易日零漂移（当日有 bar → 全保留）。期货后缀兼容：
+        两侧代码 base 化匹配（A.DCE↔A）。
+        """
+        try:
+            if not market_data or not current_time or not getattr(self, 'data_center', None):
+                return market_data
+            d_str = current_time.strftime('%Y-%m-%d')
+            kl = self.data_center.get_klines(
+                codes=list(market_data.keys()), freq='1d',
+                start_time=d_str, end_time=d_str, fields=['close'])
+            if kl is None:            # 查询异常（非数据缺失）→ 保守放行
+                return market_data
+            if kl.empty:
+                return {}             # 当日无任何 bar（休市日/数据缺口日）→ 全挂起
+            codes_today = {str(c).split('.')[0]
+                           for c in kl.index.get_level_values('code')}
+            return {s: v for s, v in market_data.items()
+                    if str(s).split('.')[0] in codes_today}
+        except Exception as e:
+            Log.logger.warning(f"_filter_market_data_today 降级放行: {e}")
+            return market_data
+
     def _try_match_after_scheduled_task_sync(self):
         """定时任务执行后尝试撮合订单 - 同步版本
 
@@ -1309,10 +1343,14 @@ class BacktestEngine:
 
                 # 执行撮合
                 if market_data:
-                    # 【优化】使用缓存的时间格式化器
-                    time_str = TimeFormatter.format(current_time)
-                    Log.logger.debug(f"[{time_str}] [定时任务后撮合] 活跃订单={len(self.trade_center.active_orders)}, 标的={list(symbols)}")
-                    self.trade_center.try_match_orders_sync(market_data)
+                    # 停牌过滤（仅 1d）：当日无 bar 的标的不得以 stale 价成交
+                    if freq == '1d':
+                        market_data = self._filter_market_data_today(market_data, current_time)
+                    if market_data:
+                        # 【优化】使用缓存的时间格式化器
+                        time_str = TimeFormatter.format(current_time)
+                        Log.logger.debug(f"[{time_str}] [定时任务后撮合] 活跃订单={len(self.trade_center.active_orders)}, 标的={list(symbols)}")
+                        self.trade_center.try_match_orders_sync(market_data)
 
             except Exception as e:
                 Log.logger.error(f"定时任务后撮合失败: {e}")
@@ -1405,6 +1443,11 @@ class BacktestEngine:
 
             # 执行撮合
             Log.logger.debug(f"[{time_str}] [TRY_MATCH] 获取到市场数据: {len(market_data)}个标的, 数据内容: {list(market_data.items())[:3]}...")
+            # 停牌过滤（仅 1d）：当日无 bar 的标的不得以 stale 价成交
+            # （v14 探针实锤：停牌日以停牌前收盘价×滑点成交——与
+            # _try_match_after_scheduled_task_sync 同一过滤语义）
+            if market_data and freq == '1d':
+                market_data = self._filter_market_data_today(market_data, current_time)
             self.trade_center.try_match_orders_sync(market_data)
 
             # 期货/永续合约：撮合后立即检查保证金

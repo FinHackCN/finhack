@@ -44,6 +44,11 @@ else
   grep -q "\[VERIFY-v11d-cancel-pending\] OK ret=True" "$LOGDIR/all.out" || { echo "v11d 撤单接口失效（B1）"; FAIL=1; }
   grep -q "\[VERIFY-v12-cleared-final\] OK" "$LOGDIR/all.out" || { echo "v12 期货双向清零失效（B1）"; FAIL=1; }
   grep -q "\[VERIFY-v12-trades-final\].*n=4" "$LOGDIR/all.out" || { echo "v12 双向成交链失效"; FAIL=1; }
+  # 覆盖审计 P0 补齐（2026-10-28）：1m 可见性 + 分红端到端 + 1d 当日可见性
+  grep -q "\[VERIFY-v13a-visibility\] OK" "$LOGDIR/all.out" || { echo "v13a 1m 可见性语义失效"; FAIL=1; }
+  grep -q "\[VERIFY-v13b-dividend-cash\] OK delta=17.748" "$LOGDIR/all.out" || { echo "v13b 分红现金入账失效"; FAIL=1; }
+  grep -q "\[VERIFY-v13b-cost-adjust\] OK" "$LOGDIR/all.out" || { echo "v13b 分红成本调减失效"; FAIL=1; }
+  grep -q "\[VERIFY-v14-suspended-kline\] n=14 last=2024-01-19" "$LOGDIR/all.out" || { echo "v14 1d 当日可见性(T-1)失效"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"
