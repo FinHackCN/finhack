@@ -15,8 +15,17 @@ import pandas as pd
 BUNDLE_PREFIX = 'finhack'
 
 
-def bundle_name(market: str, freq: str) -> str:
-    return f"{BUNDLE_PREFIX}_{market}_{freq}"
+def bundle_name(market: str, freq: str, start=None, end=None) -> str:
+    """bundle 名带窗口后缀（YYYYmmdd-YYYYmmdd）——不同窗口天然隔离，
+    杜绝缓存跨窗口复用陷阱（e2e 多窗口编排时旧缓存 bundle 的数据范围
+    ≠当前窗口，run_algorithm 日历校验 DateOutOfBounds 越界炸，2026-10-29
+    e2e_matrix 实证）。无窗口参数时退田田名（兼容旧调用）。"""
+    base = f"{BUNDLE_PREFIX}_{market}_{freq}"
+    if start is None or end is None:
+        return base
+    s = pd.Timestamp(start).strftime('%Y%m%d')
+    e = pd.Timestamp(end).strftime('%Y%m%d')
+    return f"{base}_{s}-{e}"
 
 
 def make_ingest(klines_df: pd.DataFrame, market: str):
@@ -104,9 +113,9 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
 def ensure_bundle(klines_df: pd.DataFrame, market: str, freq: str,
                   zipline_root: Optional[str] = None,
                   start=None, end=None) -> str:
-    """注册 + ingest（若未缓存）→ 返回 bundle 名。"""
+    """注册 + ingest（若未缓存）→ 返回 bundle 名（带窗口后缀，窗口隔离）。"""
     from zipline.data.bundles import register, ingest, ingestions_for_bundle
-    name = bundle_name(market, freq)
+    name = bundle_name(market, freq, start, end)
     if zipline_root:
         os.environ['ZIPLINE_ROOT'] = zipline_root
     else:
