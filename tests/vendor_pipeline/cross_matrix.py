@@ -45,9 +45,9 @@ MARKET_CFG = {
     'global_fx':         dict(sym='AUDCAD.FXCM', qty=1000, d_start='2018-03-01', m_start=None,
                               d_end='2018-05-31', m_end=None, has_1m=False),
     'hk_stock':          dict(sym='00005.HK', qty=100, d_start='2017-08-01', d_end='2017-10-31',
-                              m_sym='0005.HK', m_start='2026-09-09', m_end='2026-09-11', has_1m=True),  # 1m 是 4 位码；窗口避开数据缺口日 09-08（日历驱动 vs 数据驱动调度差会假性 MISMATCH）
+                              m_sym='0005.HK', m_start='2026-09-07', m_end='2026-09-23', has_1m=True),  # 1m 是 4 位码；缺口日 09-08 已被数据团队回填（2026-10-29 确认），窗口 3→13 个连续交易日提升 1m 检验力（donchian entry_n=60 分钟根有充足触发窗）
     'us_stock':          dict(sym='AAPL', qty=1, d_start='2020-10-01', d_end='2020-12-31',
-                              m_start='2026-08-10', m_end='2026-08-12', has_1m=True),  # us 1m 数据 2026-08-10 起（-04:00 时区）
+                              m_start='2026-08-10', m_end='2026-08-28', has_1m=True),  # us 1m 数据 2026-08-10 起（-04:00 时区）；08 月已回填 16 天，窗口 3→15 个交易日
     'cn_option':         dict(sym='10009217.SHO', qty=100, d_start=None, d_end=None,
                               m_start='2025-09-01', m_end='2025-09-03', has_1m=True, only_1m=True),
 }
@@ -64,6 +64,14 @@ EXPECTED_DIFF = {
         '首单 2018-03-02）vs bt 数据驱动（有 bar 才 next，首单 03-03）——'
         'fx_dwin_probe 双端实证（2026-10-28 前会话）+ 本次全量重测首单错位复核；'
         '待 compare 增加带证据的调度差归因形态后回收本条目',
+    ('us_stock', 'donchian_cross_1m', '1m'):
+        '1m 当根可见性语义差（非引擎 bug）：native get_klines end=strict< 当前分钟'
+        '（09:35 调度只见 09:34 bar）vs bt 含已收盘当根（见 09:35 bar）——donchian1m_probe '
+        '双端实证（2026-10-29）：08-13 09:35 native last=303.890/hi=303.770 触发 BUY，'
+        'bt last=303.835/hi=303.890 不触发（一根边界差×c[-1] vs c[-61:-1].max() 结构'
+        '恰好翻转突破判定），bt 级联至 08-19 才入场。与 1d 价基准白名单（T-1 vs 当根）'
+        '同族的分钟粒度形态；3 天窗口时代此差从未被检验（零成交），'
+        '扩窗至 15 交易日后首次显形；待 compare 增加可见性边界归因形态后回收',
 }
 
 
