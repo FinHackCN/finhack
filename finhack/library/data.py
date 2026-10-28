@@ -1942,9 +1942,12 @@ class DataInterface:
                 try:
                     vector_df = pd.read_pickle(vector_path)
                     
-                    # 确保time列为字符串格式
+                    # 确保time列为字符串格式（并归一去横线：兼容 Timestamp / 'YYYY-MM-DD'
+                    # / 'YYYYMMDD' 三种历史落盘——区间比较统一按无横线字典序，否则
+                    # '2024-01-02' >= '20240101' 恒 False 会把整表滤空，实测 save→get
+                    # roundtrip 全空即此因，2026-10-29 tests/test_data_reference_apis.py）
                     if 'time' in vector_df.columns:
-                        vector_df['time'] = vector_df['time'].astype(str)
+                        vector_df['time'] = vector_df['time'].astype(str).str.replace('-', '')
                         
                     # 根据日期范围过滤
                     if start_date and end_date and 'time' in vector_df.columns:
