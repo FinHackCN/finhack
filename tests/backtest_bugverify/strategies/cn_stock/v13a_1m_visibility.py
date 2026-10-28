@@ -32,7 +32,7 @@ class V13aVisibilityStrategy:
                 last_hm = ts.strftime('%H:%M')
             except Exception as e:
                 last_hm = f'err:{e}'
-        print(f"[VERIFY-v13a-{tag}] n={n} last={last_hm}")
+        print(f"[VERIFY-v13a-{tag}] n={n} last={last_hm}", flush=True)
         return n, last_hm
 
     def trade(self, context):
@@ -41,11 +41,11 @@ class V13aVisibilityStrategy:
         d = dt.strftime('%Y-%m-%d')
         hm = dt.strftime('%H:%M')
         self.calls.append((d, hm))
-        print(f"[VERIFY-v13a] call#{self.day} {d} {hm}")
+        print(f"[VERIFY-v13a] call#{self.day} {d} {hm}", flush=True)
 
         if self.day == 1:
             oid = self.order_buy(context, self.sym, 100)
-            print(f"[VERIFY-v13a] day1 buy -> {oid}")
+            print(f"[VERIFY-v13a] day1 buy -> {oid}", flush=True)
         elif self.day == 2:
             # 四形态对照（当前时刻 09:35 → 严格语义应只见 09:30~09:34 共 5 根）
             a = self._probe(context, 'A-future-end', start_time=d,
@@ -63,13 +63,13 @@ class V13aVisibilityStrategy:
             all_ok = all(x[1] != 'NA' and x[1] <= VIS for x in (a, b, c, e))
             bd_ok = b[0] == 5 and e[0] == 5
             print(f"[VERIFY-v13a-visibility] {'OK' if (all_ok and bd_ok) else 'FAIL'} "
-                  f"全部形态截止≤{VIS}（B/D 各 5 根当日）")
+                  f"全部形态截止≤{VIS}（B/D 各 5 根当日）", flush=True)
         elif self.day == 3:
             oid = self.order_sell(context, self.sym, 100)
-            print(f"[VERIFY-v13a] day3 sell -> {oid}")
+            print(f"[VERIFY-v13a] day3 sell -> {oid}", flush=True)
             sched_ok = (len(self.calls) == 3
                         and all(t == '09:35' for _, t in self.calls)
                         and len({x for x, _ in self.calls}) == 3)
-            print(f"[VERIFY-v13a-schedule] {'OK' if sched_ok else 'FAIL'} calls={self.calls}")
+            print(f"[VERIFY-v13a-schedule] {'OK' if sched_ok else 'FAIL'} calls={self.calls}", flush=True)
 
 __strategy__ = V13aVisibilityStrategy
