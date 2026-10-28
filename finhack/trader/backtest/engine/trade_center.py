@@ -817,16 +817,28 @@ class TradeCenter:
             if not current_time:
                 return 0.0
 
-            # 尝试从data_center获取最新行情
+            # 尝试从data_center获取最新行情。
+            # 频率选择：优先当前回测频率——1m 回测里策略下单的代码可能只存在于
+            # 1m 数据域（hk 即双代码格式市场：1d=00005.HK 五位 / 1m=0005.HK
+            # 四位；硬编码 '1d' 会把合法标的误判"无行情数据"拒单）；
+            # 查不到再回退 '1d'（单代码格式市场两者等价，零漂移）。
             if hasattr(self, 'data_center') and self.data_center:
-                quote_df = self.data_center.get_quotes([symbol], '1d', current_time)
-                if not quote_df.empty:
+                ctx_freq = self.context.get('settings', {}).get('freq') or '1d'
+                freqs = [ctx_freq] if ctx_freq == '1d' else [ctx_freq, '1d']
+                for _fq in freqs:
+                    try:
+                        quote_df = self.data_center.get_quotes([symbol], _fq, current_time)
+                    except Exception:
+                        continue
+                    if quote_df is None or quote_df.empty:
+                        continue
                     matched = _match_quote_symbols(quote_df, [symbol])
                     if symbol in matched:
                         val = matched[symbol]['close']
                         if isinstance(val, pd.Series):
                             val = float(val.iloc[-1])
-                        return float(val)
+                        if val is not None and float(val) > 0:
+                            return float(val)
 
             # 尝试从持仓获取最后价格
             if symbol in self.positions:

@@ -324,8 +324,10 @@ def compare_results(base: VendorResult, other: VendorResult,
             except Exception:
                 pass
             # 阈值按市场：cn 现货系涨跌停量级 2.5%；无硬涨跌停市场（crypto/
-            # fx/us——AAPL 高波动期 T-1/T-0 价差实测 3~6%/future）放宽 10%。
-            _hard_limit = any(k in str(_mkt) for k in ('cn_stock', 'cn_fund', 'cn_cb', 'cn_index', 'cn_option'))
+            # fx/us——AAPL 高波动期 T-1/T-0 价差实测 3~6%/future/期权——ETF 期权
+            # 无涨跌停且日内跳空 3~5% 常态，10009217.SHO T-1/当根价差实测 4.7%）
+            # 放宽 10%。
+            _hard_limit = any(k in str(_mkt) for k in ('cn_stock', 'cn_fund', 'cn_cb', 'cn_index'))
             _max_gap = 0.025 if _hard_limit else 0.10
             def _gap_of(s: str) -> float:
                 return float(s.split('（')[1].split('%')[0]) / 100

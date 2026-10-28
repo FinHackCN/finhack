@@ -40,9 +40,9 @@ MARKET_CFG = {
     'global_fx':         dict(sym='AUDCAD.FXCM', qty=1000, d_start='2018-03-01', m_start=None,
                               d_end='2018-05-31', m_end=None, has_1m=False),
     'hk_stock':          dict(sym='00005.HK', qty=100, d_start='2017-08-01', d_end='2017-10-31',
-                              m_sym='0005.HK', m_start='2026-09-07', m_end='2026-09-09', has_1m=True),  # 1m 是 4 位码
+                              m_sym='0005.HK', m_start='2026-09-09', m_end='2026-09-11', has_1m=True),  # 1m 是 4 位码；窗口避开数据缺口日 09-08（日历驱动 vs 数据驱动调度差会假性 MISMATCH）
     'us_stock':          dict(sym='AAPL', qty=1, d_start='2020-10-01', d_end='2020-12-31',
-                              m_start='2020-11-02', m_end='2020-11-04', has_1m=True),
+                              m_start='2026-08-10', m_end='2026-08-12', has_1m=True),  # us 1m 数据 2026-08-10 起（-04:00 时区）
     'cn_option':         dict(sym='10009217.SHO', qty=100, d_start=None, d_end=None,
                               m_start='2025-09-01', m_end='2025-09-03', has_1m=True, only_1m=True),
 }
@@ -120,11 +120,14 @@ def main() -> int:
                     continue
                 if freq == '1m':
                     start, end = cfg['m_start'], cfg['m_end']
+                    # 1m 专用探针优先（buyhold_1m/donchian_cross_1m：
+                    # m_sym 代码别名/合约月份/短回看参数都在探针内）
                     strat = s + '_1m' if os.path.exists(
                         f'/mnt/ssd2/finhack-dev/demo_project/strategies/{m}/{s}_1m.py') else s
                 else:
                     start, end = cfg['d_start'], cfg['d_end']
-                cases.append((m, s, freq, start, end))
+                    strat = s
+                cases.append((m, strat, freq, start, end))
 
     for i, (m, s, freq, start, end) in enumerate(cases, 1):
         tag = f'{m}/{s}/{freq}'

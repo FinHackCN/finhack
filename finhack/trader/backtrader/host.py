@@ -72,6 +72,7 @@ class BacktraderHost:
         self._dc = None
         self._current_dt: Optional[datetime] = None
         self._daily_tasks: List[Dict[str, Any]] = []
+        self._daily_task_last: Dict[Any, Any] = {}   # (func_id, time) -> last date（分钟频率 run_daily 去重）
         self._g: Dict[str, Any] = {}
         self._equity_rows: List[Dict[str, Any]] = []
         self._order_log: List[Dict[str, Any]] = []
@@ -120,22 +121,40 @@ class BacktraderHost:
         self._klines = df.sort_index()
         self._klines_loaded = True
 
+    _CSV_COLS = ['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']
+
     def _load_klines_parquet(self, codes=None, start_override=None):
         base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
                             'codebased', self.ctx.market, self.ctx.freq)
         start = start_override or self.ctx.start_time
         y0 = int(start[:4]); y1 = int(self.ctx.end_time[:4])
         frames = []
+        cl = [codes] if isinstance(codes, str) else (list(codes) if codes else [])
         for y in range(y0, y1 + 1):
             p = os.path.join(base, f"{y}.parquet")
             if os.path.exists(p):
-                frames.append(pd.read_parquet(p))
+                f_df = pd.read_parquet(p)
+                # 逐 frame 归一 time（剥 tz 保钟面）：warmup 跨年时年度 parquet(naive)
+                # 与次年 CSV(+08:00) 混合会在 concat 后统一 to_datetime 抛
+                # Mixed timezones（cn_future 2026 实锤）
+                f_df['time'] = pd.to_datetime(f_df['time']).dt.tz_localize(None)
+                frames.append(f_df)
+                continue
+            # 年度 parquet 缺失 → 回退 per-code CSV（cn_option 全量 / cn_future 2026 /
+            # crypto、us 部分年份只有 per-code 目录）。CSV 无表头，列序与 parquet 同：
+            # time,code,open,high,low,close,volume,amount。
+            ydir = os.path.join(base, str(y))
+            if os.path.isdir(ydir):
+                for code in cl:
+                    cp = os.path.join(ydir, f"{code}.csv")
+                    if os.path.exists(cp):
+                        c_df = pd.read_csv(cp, names=self._CSV_COLS)
+                        c_df['time'] = pd.to_datetime(c_df['time']).dt.tz_localize(None)
+                        frames.append(c_df)
         if not frames:
             return None
         df = pd.concat(frames, ignore_index=True)
-        df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
-        if codes:
-            cl = [codes] if isinstance(codes, str) else list(codes)
+        if cl:
             df = df[df['code'].isin(cl)]
         df = df[(df['time'] >= pd.Timestamp(start)) &
                 (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
@@ -160,7 +179,24 @@ class BacktraderHost:
     def on_bt_next(self, dt: datetime) -> None:
         self._current_dt = dt
         ctx = self._fh_context()
+        # 分钟频率下 run_daily 语义修复：每天在"越过 task.time 的第一根 bar"执行一次。
+        # 修复前每根 bar 无条件执行（task['time'] 被忽略）——1m 下每天数百根 bar，
+        # "每天一次"退化为"每分钟一次"（donchian_cross_1m 实测：5 天窗口 bt 翻转
+        # 10 笔 vs native 0 笔；buyhold day3 卖实为第 3 分钟卖，笔数对齐纯属巧合）。
+        # 1d 频率每天恰一根 bar，退化行为恰好等价"每天一次"，保持每 bar 执行（零漂移）。
+        _intraday = bool(self.ctx and str(getattr(self.ctx, 'freq', '1d')) != '1d')
         for task in sorted(self._daily_tasks, key=lambda t: t['time']):
+            if _intraday:
+                t_key = (id(task['func']), str(task['time']))
+                if self._daily_task_last.get(t_key) == dt.date():
+                    continue
+                try:
+                    hh, mm = (int(x) for x in str(task['time']).split(':')[:2])
+                except Exception:
+                    hh, mm = 0, 0
+                if (dt.hour, dt.minute) < (hh, mm):
+                    continue
+                self._daily_task_last[t_key] = dt.date()
             try:
                 task['func'](ctx)
             except Exception as e:
