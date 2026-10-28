@@ -308,18 +308,32 @@ def compare_results(base: VendorResult, other: VendorResult,
 
         # 价基准语义差异白名单：native 1d 市价单以下单时可见价（=T-1 收盘）
         # 固定成交，多数外部 vendor 用当根收盘（capability next_bar_open 已注记差异）。
-        # 当双方入场价基准能力不同且全部价差 ≤ 日涨跌停量级（2.5%）时，
-        # 价差是基准日差一天的机械结果，不作引擎 bug 证据（us_stock 实测：
-        # native 113.96=T-1 收盘+滑点 vs bt 115.17=当日收盘，gap 1.06%）。
+        # 当双方入场价基准能力不同且全部价差 ≤ 日波动量级时，价差是基准日
+        # 差一天的机械结果，不作引擎 bug 证据（us_stock 实测：native 113.96=
+        # T-1 收盘+滑点 vs bt 115.17=当日收盘，gap 1.06%）。
+        # 阈值按市场自适应：cn 系涨跌停量级 2.5%；crypto 无涨跌停日波动
+        # 5-10%（BTC T-1/T-0 收盘价差实测超 2.5%，cryptospot 交叉矩阵
+        # 曾被误判 MISMATCH）→ 10%。
         cap_b_ep = capability_matrix(base_name).get('next_bar_open')
         cap_o_ep = capability_matrix(other_name).get('next_bar_open')
         if rep.price_diffs and cap_b_ep != cap_o_ep:
+            _mkt = ''
+            try:
+                _mkt = (base.meta.get('ctx', {}).get('market')
+                        or base.meta.get('market') or '')
+            except Exception:
+                pass
+            # 阈值按市场：cn 现货系涨跌停量级 2.5%；无硬涨跌停市场（crypto/
+            # fx/us——AAPL 高波动期 T-1/T-0 价差实测 3~6%/future）放宽 10%。
+            _hard_limit = any(k in str(_mkt) for k in ('cn_stock', 'cn_fund', 'cn_cb', 'cn_index', 'cn_option'))
+            _max_gap = 0.025 if _hard_limit else 0.10
             def _gap_of(s: str) -> float:
                 return float(s.split('（')[1].split('%')[0]) / 100
-            if all(_gap_of(s) <= 0.025 for s in rep.price_diffs):
+            if all(_gap_of(s) <= _max_gap for s in rep.price_diffs):
                 rep.notes.append(
                     f"价基准语义差异白名单: {base_name} next_bar_open={cap_b_ep} vs "
-                    f"{other_name} next_bar_open={cap_o_ep}，全部价差≤2.5%（日涨跌停量级）→ "
+                    f"{other_name} next_bar_open={cap_o_ep}，全部价差≤{_max_gap:.1%}"
+                    f"（{str(_mkt) or '默认'}市场日波动量级）→ "
                     f"{len(rep.price_diffs)} 笔价差归语义差异")
                 rep.price_diffs = []
                 rep.price_basis_whitelisted = True

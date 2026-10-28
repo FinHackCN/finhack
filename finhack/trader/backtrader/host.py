@@ -188,7 +188,13 @@ class BacktraderHost:
         for code, d in self._data_map.items():
             if d is data:
                 return code
-        return getattr(data, '_name', '?')
+        # data feed 注册名可能已剥交易所后缀（A.DCE 注册为 A）——成交回报
+        # 找不到映射时按 _name 兜底并尝试从 ctx.universe 恢复完整代码
+        name = getattr(data, '_name', '?')
+        for u in (getattr(self.ctx, 'universe', None) or []):
+            if str(u).split('.')[0] == name:
+                return u
+        return name
 
     def _record_equity(self):
         try:
