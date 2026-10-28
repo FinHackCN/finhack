@@ -241,6 +241,19 @@ class TradeCenter:
         if order.order_type == OrderType.LIMIT and (not order.price or order.price <= 0):
             return False
 
+        # 标的合法性：完全无行情数据的标的（代码打错/未上市，如 999999.SZ）
+        # 曾被受理后在撮合层「不在市场数据中」静默消亡——策略拿到 order_id
+        # 却永无成交/拒单结果（v11b 探针实锤）。下单层直接拒并给理由。
+        # 豁免：已有持仓的标的（清仓单不应因数据缺失被拦）；
+        #       无 data_center 的场景（单测 fixture/降级模式）不校验。
+        if order.symbol not in self.positions and getattr(self, 'data_center', None):
+            last_px = self._get_last_price(order.symbol)
+            if not last_px or last_px <= 0:
+                Log.logger.warning(
+                    f"订单被拒绝: {order.symbol} 无行情数据（代码不存在或未上市）")
+                order.rejected_reason = "标的无行情数据"
+                return False
+
         # 做空准入：非衍生品市场（现货股票/ETF等）不允许开空/平空。
         # 此前该约束靠"Side 枚举被折叠成 SELL + T+1 拦截"两个 bug 相互抵消意外达成，
         # 属于巧合而非设计；显式拒绝避免折叠修复后做空落入错误的账务分支。

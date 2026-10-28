@@ -29,6 +29,11 @@ case "${1:-all}" in
   v7) run v7 market=cn_future start_time=2026-02-02 end_time=2026-02-10 freq=1d strategy=v7_mtm cash=200000 ;;
   v8) run v8 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v8_order_value cash=100000 ;;
   v9) run v9 market=cn_stock start_time=2024-04-08 end_time=2024-04-26 freq=1d strategy=v9_delist cash=100000 ;;
+  v11a) run v11a market=cn_stock start_time=2024-06-11 end_time=2024-06-12 freq=1d strategy=v11a_query cash=100000 ;;
+  v11b) run v11b market=cn_stock start_time=2024-06-11 end_time=2024-06-13 freq=1d strategy=v11b_buy cash=100000 ;;
+  v11c) run v11c market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11c_sell cash=100000 ;;
+  v11d) run v11d market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11d_order cash=100000 ;;
+  v12) run v12 market=cn_future start_time=2026-02-02 end_time=2026-02-09 freq=1d strategy=v12_future_api cash=200000 account_type=futures ;;
   all)
     run v1 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v1_lookahead cash=100000
     run v2 market=cn_stock start_time=2024-02-01 end_time=2024-02-07 freq=1d strategy=v2_limitdown cash=100000
@@ -40,6 +45,11 @@ case "${1:-all}" in
     run v7 market=cn_future start_time=2026-02-02 end_time=2026-02-10 freq=1d strategy=v7_mtm cash=200000
     run v8 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v8_order_value cash=100000
     run v9 market=cn_stock start_time=2024-04-08 end_time=2024-04-26 freq=1d strategy=v9_delist cash=100000
+    run v11a market=cn_stock start_time=2024-06-11 end_time=2024-06-12 freq=1d strategy=v11a_query cash=100000
+    run v11b market=cn_stock start_time=2024-06-11 end_time=2024-06-13 freq=1d strategy=v11b_buy cash=100000
+    run v11c market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11c_sell cash=100000
+    run v11d market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11d_order cash=100000
+    run v12 market=cn_future start_time=2026-02-02 end_time=2026-02-09 freq=1d strategy=v12_future_api cash=200000 account_type=futures
     ;;
   *) echo "unknown $1"; exit 1;;
 esac

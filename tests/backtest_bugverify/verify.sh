@@ -35,6 +35,15 @@ else
   grep -q "order_short 返回=None" "$LOGDIR/all.out" || { echo "v4 做空准入失效"; FAIL=1; }
   grep -q "day14 cash=99990.91.*positions=\[\]" "$LOGDIR/all.out" || { echo "v9 退市清仓失效"; FAIL=1; }
   grep -q "A)order_value short_open -> None" "$LOGDIR/all.out" || { echo "v8 order_value 做空准入失效"; FAIL=1; }
+  # 接口矩阵探针断言（v11a-d/v12）
+  grep -q "\[VERIFY-v11a-account-init\] OK" "$LOGDIR/all.out" || { echo "v11a 空账户查询失效"; FAIL=1; }
+  grep -q "\[VERIFY-v11b-buy-unknown-code\] OK ret=None" "$LOGDIR/all.out" || { echo "v11b 未知代码拒单失效（B3）"; FAIL=1; }
+  grep -q "\[VERIFY-v11b-buy-odd-150\] OK ret=None" "$LOGDIR/all.out" || { echo "v11b 非整手拒单失效"; FAIL=1; }
+  grep -q "\[VERIFY-v11c-t1-settled\] OK" "$LOGDIR/all.out" || { echo "v11c T+1 撮合复核失效"; FAIL=1; }
+  grep -q "\[VERIFY-v11c-account-consistency\] OK" "$LOGDIR/all.out" || { echo "v11c 账户守恒失效"; FAIL=1; }
+  grep -q "\[VERIFY-v11d-cancel-pending\] OK ret=True" "$LOGDIR/all.out" || { echo "v11d 撤单接口失效（B1）"; FAIL=1; }
+  grep -q "\[VERIFY-v12-cleared-final\] OK" "$LOGDIR/all.out" || { echo "v12 期货双向清零失效（B1）"; FAIL=1; }
+  grep -q "\[VERIFY-v12-trades-final\].*n=4" "$LOGDIR/all.out" || { echo "v12 双向成交链失效"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"

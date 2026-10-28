@@ -770,8 +770,16 @@ class PriceRelatedSlippage:
             Log.logger.error(f"下单失败: {e}")
             return None
 
-    def cancel_order_sync(self, adapter_id, order_id, **kwargs):
-        """同步撤单方法"""
+    def cancel_order_sync(self, adapter_id='backtest', order_id=None, **kwargs):
+        """同步撤单方法。
+
+        策略侧签名：cancel_order(order_id)。adapter_id 默认 'backtest'，并兼容
+        cancel_order(order_id) 单参调用（历史缺陷：adapter_id 必填使策略调用必
+        TypeError，接口矩阵探针 v11d 实锤）。
+        """
+        # 兼容策略单参调用：order_id 落在 adapter_id 位时换回
+        if order_id is None and adapter_id and str(adapter_id).startswith('order_'):
+            adapter_id, order_id = 'backtest', adapter_id
         try:
             if hasattr(self.engine, 'trade_center') and order_id in self.engine.trade_center.orders:
                 order = self.engine.trade_center.orders[order_id]
@@ -984,40 +992,56 @@ class PriceRelatedSlippage:
         # 开空仓本质是卖出，标记为SHORT类型
         return self.place_order_sync('backtest', symbol, Side.SHORT_OPEN, order_type, volume, price)
 
-    def close_short_sync(self, context, symbol, volume, price=None):
+    def close_short_sync(self, context, symbol, volume=None, price=None):
         """平空仓方法（平做空仓位）
 
-        用于期货、加密货币等支持做空的市场
+        用于期货、加密货币等支持做空的市场。volume 缺省 = 全部平仓
+        （策略契约；v12 探针实锤 volume 必填会炸回调）。
 
         Args:
             context: 回测上下文（兼容策略调用方式）
             symbol: 标的代码
-            volume: 数量
+            volume: 数量（None=全部空仓）
             price: 价格（可选）
 
         Returns:
             order_id: 订单ID
         """
         from finhack.trader.backtest.models.enums import Side, OrderType
+        if volume is None:
+            for p in self.get_positions_sync(symbol=symbol):
+                if p.symbol == symbol and getattr(p, 'is_short', False):
+                    volume = p.volume
+                    break
+        if not volume:
+            return None
         order_type = OrderType.LIMIT if price else OrderType.MARKET
         # 平空仓本质是买入，标记为SHORT_CLOSE类型
         return self.place_order_sync('backtest', symbol, Side.SHORT_CLOSE, order_type, volume, price)
 
-    def close_long_sync(self, context, symbol, volume, price=None):
+    def close_long_sync(self, context, symbol, volume=None, price=None):
         """平多仓方法（平做多仓位）
 
-        用于期货、加密货币等支持做空的市场
+        用于期货、加密货币等支持做空的市场。volume 缺省 = 全部平仓
+        （策略契约；v12 探针实锤 volume 必填会炸回调）。
 
         Args:
             context: 回测上下文（兼容策略调用方式）
             symbol: 标的代码
-            volume: 数量
+            volume: 数量（None=全部多仓）
             price: 价格（可选）
 
         Returns:
             order_id: 订单ID
         """
         from finhack.trader.backtest.models.enums import Side, OrderType
+        if volume is None:
+            for p in self.get_positions_sync(symbol=symbol):
+                if p.symbol == symbol and not getattr(p, 'is_short', False):
+                    volume = p.volume
+                    break
+        if not volume:
+            return None
         order_type = OrderType.LIMIT if price else OrderType.MARKET
         # 平多仓本质是卖出
         return self.place_order_sync('backtest', symbol, Side.SELL, order_type, volume, price)
