@@ -669,7 +669,7 @@ class BacktestEngine:
             
             # 生成当日事件列表
             daily_events = self.event_center.generate_daily_events(trade_date.date())
-            
+
             # 调试：打印前3个事件
             Log.logger.debug(f"生成了 {len(daily_events)} 个事件")
             for idx in range(min(3, len(daily_events))):
@@ -1249,6 +1249,148 @@ class BacktestEngine:
         except Exception as e:
             Log.logger.error(f"执行定时任务失败: {e}")
 
+    # ============ 停牌状态推断（数据驱动生产者，防误报相对判定） ============
+
+    SUSPEND_INFER_REASON = ('no_bar_inferred: 最后可见bar滞后于市场（非权威停牌公告，'
+                            '数据缺口可能误报；识别依据仅为「已收盘事实」——'
+                            '其他标的最后bar已更新而本标的未更新）')
+
+    @staticmethod
+    def _infer_suspension_changes(watch: set, last_bar_dates: dict,
+                                  prev_trading_date: str,
+                                  trading_day: bool, prev_status: dict,
+                                  d_str: str = '') -> dict:
+        """纯函数：由「各标的最后可见 bar 日期」推断停牌/复牌（可单测）。
+
+        判定基于**已收盘事实**（滞后判定，无未来函数风险）：
+          标的最后 bar 日期 < 上一交易日（即至少一根已收盘 bar 缺失）且
+          watch 内存在最后 bar == 上一交易日的标的（相对判定锚）→ suspended。
+
+        防误报规则（用户点名：无 bar 可能是数据不全而非真停牌）：
+          - 非交易日：不做任何判定；
+          - 无相对锚（watch 内没有任何标的最后 bar 达到上一交易日——
+            疑似数据缺口日/市场级缺文件，如 hk 2026-09-08）：
+            返回 __DATA_GAP__ 整体跳过，绝不批量判停牌；
+          - delisted 为终态，不被覆盖；
+          - 已 suspended 且最后 bar 更新 → 复牌 active；
+          - reason 固定携带 no_bar_inferred 标注（推断属性可追溯）。
+
+        Args:
+          last_bar_dates: {base_code: 'YYYY-MM-DD'}（截止当前可见的最后 bar）
+          prev_trading_date: 上一交易日 'YYYY-MM-DD'（已收盘基准）
+        """
+        changes = {}
+        if not trading_day or not watch:
+            return changes
+        anchored = {s for s in watch
+                    if (last_bar_dates.get(s) or '') >= prev_trading_date}
+        if not anchored:
+            # 无相对锚：市场级数据缺口嫌疑，防误报优先（宁可漏判不可误判）
+            return {'__DATA_GAP__': (
+                'skip', f'{d_str} watch 内无任何标的最后 bar 达到上一交易日'
+                f' {prev_trading_date}——疑似数据缺口，不判定停牌')}
+        for s in watch:
+            st = (prev_status.get(s) or {}).get('status', 'active')
+            if st == 'delisted':
+                continue                    # 退市终态优先
+            last = last_bar_dates.get(s)
+            if last is None or last < prev_trading_date:
+                if st == 'active':
+                    changes[s] = ('suspended', BacktestEngine.SUSPEND_INFER_REASON)
+                # 已 suspended 保持（幂等，不重复置位）
+            else:
+                if st == 'suspended':
+                    changes[s] = ('active',
+                                  f'复牌：{d_str} 最后 bar 已更新至 {last}'
+                                  f'（此前为 no_bar_inferred 推断停牌）')
+        return changes
+
+    def _update_suspension_status(self, trade_date):
+        """每日开盘前更新停牌状态（suspended 状态的唯一生产者）。
+
+        背景（2026-10-28 用户拍板 A）：update_trading_status('suspended') 此前
+        全库零写点，消费端（trade_center is_tradable 拒单链）为死分支。本方法
+        补建生产者。识别依据 = **已收盘事实的数据推断**（非权威停牌公告）：
+          - 各标的「截止当前的最后可见 bar 日期」落后于上一交易日 → 停牌
+            （滞后判定：第一版曾用「当日无 bar」，开盘前当日 bar 本就不可见
+            → 活跃股被大面积误判 suspended、ma_cross 基线漂移 -3.57%——
+            已证伪勿回退）；
+          - 相对锚缺失（整市场无新鲜 bar）= 数据缺口嫌疑 → 跳过；
+          - 关注集 = 持仓 ∪ 活跃订单标的（停牌的实际影响面）；
+          - 误报兜底：reason 携带 no_bar_inferred 标注，拒单文案经
+            trade_center 状态检查自动透传。
+        失败降级：任何异常只 warning 不抛（停牌推断不得阻断回测主链）。
+        """
+        try:
+            dc = getattr(self, 'data_center', None)
+            if dc is None or not hasattr(dc, 'update_trading_status'):
+                return
+            watch = set(self.trade_center.positions.keys()) | {
+                o.symbol for o in self.trade_center.active_orders.values()}
+            # 空头仓后缀（IF2401.CFFEX_SHORT）剥离回 base code
+            watch = {s[:-len(SHORT_POSITION_SUFFIX)] if s.endswith(SHORT_POSITION_SUFFIX) else s
+                     for s in watch}
+            if not watch:
+                return
+            d_str = trade_date.strftime('%Y-%m-%d')
+            # 上一交易日：交易日历回溯（已收盘基准；日历不可用时降级跳过——
+            # 宁可漏判不可误判）
+            prev_trading_date = None
+            try:
+                cal = dc.get_trading_calendar(end_time=d_str)
+                if cal is not None and len(cal) >= 2:
+                    prev_trading_date = str(cal[-2])[:10]
+            except Exception:
+                prev_trading_date = None
+            if not prev_trading_date:
+                return
+            # 截止当前的最后可见 bar（不指定当日窗口——可见性由引擎统一把关，
+            # v13a 四形态实证无未来泄露）
+            freq = self.context.get('settings', {}).get('freq') or '1d'
+            freqs = [freq] if freq == '1d' else [freq, '1d']
+            last_bar_dates = {}
+            for fq in freqs:
+                try:
+                    start = (trade_date - __import__('datetime').timedelta(days=30)).strftime('%Y-%m-%d')
+                    # 时序纪律：本查询在**日终**执行（当日已收盘，当日 bar
+                    # 合法可见）；曾挂开盘前——任意 get_klines（含纯历史窗口）
+                    # 均触发跨月缓存加载干扰自愈去抖时序，ma_cross -3.48%
+                    # 三连漂移实锤（A/B 注释法定位），勿回退到盘前。
+                    kl = dc.get_klines(codes=list(watch), freq=fq,
+                                       start_time=start, end_time=d_str)
+                except Exception:
+                    continue
+                if kl is not None and not kl.empty:
+                    try:
+                        df = kl.reset_index() if kl.index.nlevels > 1 else kl
+                        tcol = next((c for c in ('time', 'datetime', 'date')
+                                     if c in df.columns), None)
+                        ccol = next((c for c in ('code', 'symbol')
+                                     if c in df.columns), None)
+                        if tcol and ccol:
+                            g = df.groupby(df[ccol].astype(str).str.split('.').str[0])[tcol].max()
+                            last_bar_dates = {k: str(v)[:10] for k, v in g.items()}
+                    except Exception:
+                        last_bar_dates = {}
+                    if last_bar_dates:
+                        break
+            # base ↔ 原 code 映射：判定用 base，状态读写用原 code
+            base_map = {s.split('.')[0]: s for s in watch}
+            watch_base = set(base_map.keys())
+            prev = {}
+            if hasattr(dc, 'get_trading_status'):
+                prev = {b: dc.get_trading_status(orig) for b, orig in base_map.items()}
+            changes = self._infer_suspension_changes(
+                watch_base, last_bar_dates, prev_trading_date, True, prev, d_str)
+            for b, (st, reason) in changes.items():
+                if st == 'skip':
+                    Log.logger.warning(f"[停牌推断] {reason}（watch={sorted(watch_base)[:5]}）")
+                    continue
+                dc.update_trading_status(base_map[b], st, reason)
+                Log.logger.info(f"[停牌推断] {d_str} {base_map[b]}: {st}")
+        except Exception as e:
+            Log.logger.warning(f"[停牌推断] 失败（降级跳过，不影响回测）: {e}")
+
     def _filter_market_data_today(self, market_data: Dict[str, Dict], current_time) -> Dict[str, Dict]:
         """1d 撮合快照过滤：仅保留「当日有 bar」的标的（停牌日 stale 价不得成交）。
 
@@ -1492,6 +1634,13 @@ class BacktestEngine:
         try:
             current_time = self.context['current_dt']
             Log.logger.debug(f"处理日终事件: {current_time}")
+
+            # 停牌状态推断（数据驱动生产者，2026-10-28 补建）：收盘后用
+            # 当日已收盘事实判定，T+1 生效（真实世界停牌公告亦为盘后可知）。
+            try:
+                self._update_suspension_status(current_time)
+            except Exception as se:
+                Log.logger.warning(f"[停牌推断] 日终更新失败（降级跳过）: {se}")
 
             freq = self.context['settings']['freq']
 
