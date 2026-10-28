@@ -37,6 +37,11 @@ MARKET_CFG = {
                               m_start='2024-04-01', m_end='2024-04-03', has_1m=True),
     'global_cryptoswap': dict(sym='BTCUSDT', qty=1, d_start='2024-04-01', d_end='2024-06-30',
                               m_start='2024-04-01', m_end='2024-04-03', has_1m=True),
+    # G8 alt 币覆盖（2026-10-29）：ETHUSDT 独立市场键（dict 同名键会顶掉 BTC
+    # 用例——首版踩过）；跑法 --markets global_cryptospot_eth
+    'global_cryptospot_eth': dict(sym='ETHUSDT', qty=10, d_start='2024-04-01', d_end='2024-06-30',
+                                  m_start='2024-04-01', m_end='2024-04-03', has_1m=True,
+                                  real_market='global_cryptospot'),
     'global_fx':         dict(sym='AUDCAD.FXCM', qty=1000, d_start='2018-03-01', m_start=None,
                               d_end='2018-05-31', m_end=None, has_1m=False),
     'hk_stock':          dict(sym='00005.HK', qty=100, d_start='2017-08-01', d_end='2017-10-31',
@@ -69,6 +74,7 @@ def market_1m_ok(m):
 def run_native(market, strategy, freq, start, end, cash, keep):
     from finhack.trader.vendor_common.native_host import run_native
     import argparse as ap
+    market = MARKET_CFG.get(market, {}).get('real_market', market)   # 用例键→引擎市场
     args = ap.Namespace(
         vendor='backtest', module='trader', action='run', market=market,
         start_time=start, end_time=end, freq=freq, strategy=strategy,
@@ -82,6 +88,7 @@ def run_native(market, strategy, freq, start, end, cash, keep):
 def run_bt(market, strategy, freq, start, end, cash):
     import argparse as ap
     from finhack.trader.backtrader.backtrader_trader import BacktraderTrader
+    market = MARKET_CFG.get(market, {}).get('real_market', market)   # 同上
     args = ap.Namespace(
         vendor='backtrader', module='trader', action='run', market=market,
         start_time=start, end_time=end, freq=freq, strategy=strategy,
