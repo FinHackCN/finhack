@@ -110,6 +110,10 @@ class BacktraderHost:
             print(f"[bt-host] DataCenter 不可用（{type(e).__name__}: {e}），回退 parquet 直读", flush=True)
         if df is None or (hasattr(df, 'empty') and df.empty):
             df = self._load_klines_parquet(codes, start_override=warmup_start)
+        if (df is None or (hasattr(df, 'empty') and df.empty)) and codes:
+            # 第三级回退：timebased 日文件——codebased parquet 存在但 code 不覆盖时
+            # （cn_index 实证：tushare 源有 000905.SH 而 codebuilt parquet 189 codes 无）
+            df = self._load_klines_timebased(codes, start_override=warmup_start)
         if df is None or df.empty:
             raise RuntimeError(f"[bt-host] 无数据: {ctx.market} {ctx.start_time}~{ctx.end_time}")
         names = getattr(df.index, 'names', None) or []
@@ -159,6 +163,40 @@ class BacktraderHost:
         df = df[(df['time'] >= pd.Timestamp(start)) &
                 (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
         return df.set_index(['time', 'code']).sort_index()
+
+    def _load_klines_timebased(self, codes=None, start_override=None):
+        """第三级回退：timebased 日文件（{market}_kline_merged.csv）。
+
+        场景：codebased parquet 存在但所需 code 不在其覆盖内（cn_index 实证：
+        timebased tushare 源有 000905.SH，codebased 189 codes 无——双源 code
+        覆盖不一致）。日历日遍历读日文件，仅当目录存在才读。
+        """
+        base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
+                            'timebased', self.ctx.market, self.ctx.freq)
+        if not os.path.isdir(base):
+            return None
+        start = start_override or self.ctx.start_time
+        d = pd.Timestamp(start).normalize()
+        end = pd.Timestamp(self.ctx.end_time).normalize() + pd.Timedelta(days=1)
+        cl = [codes] if isinstance(codes, str) else (list(codes) if codes else [])
+        frames = []
+        while d <= end:
+            dp = os.path.join(base, f"{d.year}", f"{d.month:02d}", f"{d.day:02d}")
+            mp = os.path.join(dp, f"{self.ctx.market}_kline_merged.csv")
+            if os.path.exists(mp):
+                m_df = pd.read_csv(mp, names=self._CSV_COLS)
+                if cl:
+                    m_df = m_df[m_df['code'].isin(cl)]
+                if not m_df.empty:
+                    m_df['time'] = pd.to_datetime(m_df['time']).dt.tz_localize(None)
+                    frames.append(m_df)
+            d += pd.Timedelta(days=1)
+        if not frames:
+            return None
+        df = pd.concat(frames, ignore_index=True)
+        df = df[(df['time'] >= pd.Timestamp(start)) &
+                (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
+        return df.set_index(['time', 'code']).sort_index() if not df.empty else None
 
     def _stock_universe(self, limit: int = 10) -> List[str]:
         names = getattr(self._klines.index, 'names', None) or []
