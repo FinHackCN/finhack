@@ -1639,6 +1639,7 @@ class DataCenter:
                 import pandas as _pd
                 result_df = _pd.DataFrame.from_dict(results, orient='index')
                 result_df.index.name = 'code'
+                result_df = self._normalize_return_index(result_df, codes)
                 # 【性能诊断】
                 _dt = _time.perf_counter() - _t0
                 _key = 'get_quotes(price_dict)'
@@ -1677,7 +1678,7 @@ class DataCenter:
                             self._perf_api_timings[_key] = [0.0, 0]
                         self._perf_api_timings[_key][0] += _dt
                         self._perf_api_timings[_key][1] += 1
-                        return result
+                        return self._normalize_return_index(result, codes)
                 except Exception as e:
                     logger.debug(f"[get_quotes] 日级缓存提取失败，回退到原有逻辑: {e}")
 
@@ -1726,7 +1727,7 @@ class DataCenter:
             self._perf_api_timings[_key] = [0.0, 0]
         self._perf_api_timings[_key][0] += _dt
         self._perf_api_timings[_key][1] += 1
-        return result
+        return self._normalize_return_index(result, codes)
 
     def _get_or_load_daily_klines(self, codes, market, freq, time_point, fields):
         """日级别K线缓存 - 对同一代码同一天的1m查询复用已加载数据
@@ -2429,7 +2430,7 @@ class DataCenter:
                 self._perf_api_timings[_key] = [0.0, 0]
             self._perf_api_timings[_key][0] += _dt
             self._perf_api_timings[_key][1] += 1
-            return filtered
+            return self._normalize_return_codes(filtered, codes)
 
         logger.debug(f"[缓存] get_klines缓存未命中: {market} {freq} codes={codes[:3] if isinstance(codes, list) else codes} start={start_time} end={end_time}")
 
@@ -2468,7 +2469,7 @@ class DataCenter:
                             self._perf_api_timings[_key] = [0.0, 0]
                         self._perf_api_timings[_key][0] += _dt
                         self._perf_api_timings[_key][1] += 1
-                        return filtered
+                        return self._normalize_return_codes(filtered, codes)
                 except Exception as e:
                     logger.debug(f"[get_klines] 日级缓存截取失败，回退到data_interface: {e}")
 
@@ -2535,7 +2536,7 @@ class DataCenter:
                     if not retry_filtered.empty:
                         logger.info(f"[get_klines] 盘前回退成功: 获取到{len(retry_filtered)}行历史K线")
                         _record_klines_perf()
-                        return retry_filtered
+                        return self._normalize_return_codes(retry_filtered, codes)
                 except Exception as e:
                     logger.debug(f"[get_klines] 盘前回退查询失败: {e}")
 
@@ -2549,11 +2550,11 @@ class DataCenter:
                 logger.info(f"[get_klines] 盘前参考: 返回当日首根K线作为参考 "
                            f"(backtest_time={backtest_time}, 首根时间={result.index[0] if len(result) > 0 else 'N/A'})")
                 _record_klines_perf()
-                return first_bar
+                return self._normalize_return_codes(first_bar, codes)
 
             logger.warning(f"[get_klines] 过滤后数据为空！原始shape={result.shape}, backtest_time={backtest_time}")
         _record_klines_perf()
-        return filtered
+        return self._normalize_return_codes(filtered, codes)
     
     def _aggregate_klines(self, codes: Union[str, List[str]], source_freq: str, target_freq: str,
                          start_time: Union[str, datetime] = None, end_time: Union[str, datetime] = None,
@@ -2814,6 +2815,68 @@ class DataCenter:
             logger.debug(f"[时间约束] 获取日线收盘时刻失败: {e}")
         self._daily_close_time_cache = close_t or ''
         return close_t
+
+    def _normalize_return_index(self, df, codes):
+        """【D3】quotes 出口 index 归一为请求形态（单 index 版）。"""
+        try:
+            if df is None or df.empty:
+                return df
+            req = list(dict.fromkeys(str(c) for c in codes)) if not isinstance(codes, str) else [codes]
+            req_bases = {c.split('.')[0]: c for c in req if '.' in str(c)}
+            if not req_bases:
+                return df
+            new_idx = [req_bases.get(str(c).split('.')[0], c) for c in df.index]
+            if list(new_idx) != list(df.index):
+                df = df.copy()
+                df.index = pd.Index(new_idx, name=df.index.name or 'code')
+            return df
+        except Exception:
+            return df
+
+    @staticmethod
+    def _normalize_return_codes(df: pd.DataFrame, codes) -> pd.DataFrame:
+        """【D3 API 出口归一 2026-10-29】返回数据的 code 归一为请求形态。
+
+        背景：数据源 code 形态与请求可能不同（期货 ZN2611.SHFE 全称 vs
+        策略 ZN2611.SHF 缩写；hk 双格式）——策略按请求 code 查行 miss
+        （v7/px_diag 实锤）。契约：请求什么形态返回什么形态。base 匹配
+        同撮合层 _match_quote_symbols 语义；请求 code 无后缀或数据侧无
+        可映射项时原样保留（零风险回退）。
+        """
+        try:
+            if df is None or df.empty or not isinstance(df.index, pd.MultiIndex):
+                return df
+            if 'code' not in df.index.names:
+                return df
+            req = list(dict.fromkeys(str(c) for c in codes)) if not isinstance(codes, str) else [codes]
+            req_bases = {c.split('.')[0]: c for c in req if '.' in str(c)}
+            if not req_bases:
+                return df
+            code_level = df.index.get_level_values('code').astype(str)
+            data_bases = code_level.str.split('.').str[0]
+            # 数据侧 code 与请求形态不一致且 base 可映射 → 重写
+            need = (~code_level.isin(req)) & data_bases.isin(req_bases.keys())
+            if not need.any():
+                return df
+            new_codes = [req_bases.get(b, c) for b, c in zip(data_bases[need], code_level[need])]
+            mapper = dict(zip(code_level[need].unique(),
+                              [req_bases[data_bases[need][list(code_level[need].unique()).index(c)]]
+                               for c in code_level[need].unique()]))
+            df = df.copy()
+            idx = df.index
+            codes_new = [mapper.get(c, c) for c in idx.get_level_values('code').astype(str)]
+            other = [i for i, n in enumerate(idx.names) if n != 'code']
+            if len(other) == 1:
+                df.index = pd.MultiIndex.from_arrays(
+                    [idx.get_level_values(other[0]), codes_new],
+                    names=[idx.names[other[0]], 'code'])
+            else:
+                arrays = [idx.get_level_values(n) if n != 'code' else codes_new
+                          for n in idx.names]
+                df.index = pd.MultiIndex.from_arrays(arrays, names=idx.names)
+            return df
+        except Exception:
+            return df
 
     def _filter_future_data(self, df: pd.DataFrame, backtest_time: Optional[datetime],
                             freq: str = None) -> pd.DataFrame:
