@@ -264,7 +264,7 @@ class NautilusHost:
         self._order_log.append({
             'order_ref': order.client_order_id.value,
             'symbol': symbol, 'side': str(side), 'type': 'LIMIT' if price else 'MARKET',
-            'price': price, 'volume': int(volume),
+            'price': price, 'volume': round(float(volume)),
             'ts': self._current_dt.isoformat() if self._current_dt else None,
         })
         return order.client_order_id.value

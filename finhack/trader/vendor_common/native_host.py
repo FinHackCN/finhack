@@ -73,7 +73,10 @@ def _order_log(tc) -> List[Dict[str, Any]]:
         out.append({
             'order_ref': oid, 'symbol': o.symbol, 'side': _norm_side(o.side),
             'type': str(getattr(o.order_type, 'value', o.order_type)),
-            'price': o.price, 'volume': int(o.volume),
+            'price': o.price,
+            # round：crypto 卖单 0.999953（费率扣量）被 int() 截 0
+            # → 提交流伪差异（B1 补漏，2026-10-28 方法学复盘）
+            'volume': round(float(o.volume)),
             'ts': str(o.created_time),
         })
     return out

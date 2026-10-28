@@ -49,6 +49,18 @@ MARKET_CFG = {
 
 ACCT = {'cn_future': 'futures'}
 
+# 预声明的预期分歧用例（方法学复盘 A 级机制：预声明 > 事后合理化）。
+# 仅当分歧已有独立实证归因、但 compare 尚无带证据的自动归因形态时使用；
+# 每条必须引用实证证据；汇总单列展示、不计入 hard fail，但绝不出现在
+# MATCH/KNOWN_DIFF 战绩里。
+EXPECTED_DIFF = {
+    ('global_fx', 'donchian_cross', '1d'):
+        'fx 调度语义差（非引擎 bug）：native 日历驱动（无 bar 的周五仍调度回调，'
+        '首单 2018-03-02）vs bt 数据驱动（有 bar 才 next，首单 03-03）——'
+        'fx_dwin_probe 双端实证（2026-10-28 前会话）+ 本次全量重测首单错位复核；'
+        '待 compare 增加带证据的调度差归因形态后回收本条目',
+}
+
 
 def market_1m_ok(m):
     return MARKET_CFG[m].get('has_1m')
@@ -86,6 +98,7 @@ def compare(nat, vnd):
         rep = compare_results(nat, vnd, opts=CompareOptions())
         d = rep.to_dict() if hasattr(rep, 'to_dict') else dict(rep)
         return {'verdict': d.get('verdict'),
+                'branch': d.get('branch'),
                 'gap_bp': d.get('equity_gap_bp'),
                 'reason': ';'.join(d.get('notes', []))[:200]}
     except Exception as e:
@@ -162,16 +175,42 @@ def main() -> int:
                 print(f"  bt: trades={sv.get('trades_count')} ret={sv.get('total_return')}% "
                       f"gap={gap}bp verdict={cmp.get('verdict')}")
                 if cmp.get('verdict') == 'MISMATCH':
-                    fails.append(tag + '/mismatch')
+                    exp = EXPECTED_DIFF.get((m, s, freq))
+                    if exp:
+                        row['expected_diff'] = exp
+                        print(f"  [MISMATCH→预期分歧] {exp[:120]}")
+                    else:
+                        fails.append(tag + '/mismatch')
             except Exception as e:
+                # S6（方法学复盘）：bt 崩溃曾只打日志不进 fails——对账侧失败的
+                # 用例从汇总里静默消失（漏报通道），必须计为 fail
                 row['bt'] = {'error': str(e)[:300]}
-                print(f"  [bt-error] {str(e)[:150]}")
+                row['compare'] = {'verdict': 'ERROR',
+                                  'reason': f'bt exception: {str(e)[:200]}'}
+                fails.append(tag + '/bt-error')
+                print(f"  [bt-error→FAIL] {str(e)[:150]}")
         results.append(row)
 
     with open(os.path.join(a.out, 'cross_matrix.json'), 'w', encoding='utf-8') as f:
         json.dump(results, f, ensure_ascii=False, indent=2, default=str)
     n_ok = sum(1 for r in results if 'error' not in r.get('native', {}))
-    print(f'\n===== 交叉矩阵: {n_ok}/{len(results)} native pass | fails={fails or "无"} =====')
+    # 方法学复盘（2026-10-28）：verdict 分列报告——NO_TRADES（双零成交）是
+    # 零检验力用例，不得与成交对账用例混计入"全通"；MATCH 才是真严格对齐。
+    from collections import Counter
+    vc = Counter((r.get('compare') or {}).get('verdict', 'NO_COMPARE')
+                 for r in results)
+    n_real = vc.get('MATCH', 0) + vc.get('KNOWN_DIFF', 0)
+    n_exp = sum(1 for r in results if r.get('expected_diff'))
+    print(f'\n===== 交叉矩阵: {n_ok}/{len(results)} native pass | '
+          f'verdict 分布: MATCH={vc.get("MATCH", 0)} '
+          f'KNOWN_DIFF={vc.get("KNOWN_DIFF", 0)} '
+          f'NO_TRADES={vc.get("NO_TRADES", 0)}(零检验力) '
+          f'MISMATCH={vc.get("MISMATCH", 0)}'
+          f'(含预声明预期分歧 {n_exp}) '
+          f'ERROR={vc.get("ERROR", 0)} '
+          f'未对账={vc.get("NO_COMPARE", 0)} '
+          f'| 成交对账用例 {n_real}/{n_real + vc.get("MISMATCH", 0) - n_exp} 无分歧 '
+          f'| fails={fails or "无"} =====')
     print(f'[out] {a.out}')
     return 1 if fails else 0
 

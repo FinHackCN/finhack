@@ -50,7 +50,11 @@ class CompareReport:
     order_diffs: List[str] = field(default_factory=list)
     price_diffs: List[str] = field(default_factory=list)
     equity_gap_bp: Optional[float] = None
-    verdict: str = ""                    # MATCH / KNOWN_DIFF / MISMATCH
+    verdict: str = ""                    # MATCH / KNOWN_DIFF / MISMATCH / NO_TRADES
+    branch: str = ""                     # verdict 判定支标签（审计：哪条规则放行）
+    price_basis_whitelisted: bool = False   # 价基准白名单是否吸收了价差
+    whitelisted_price_diffs: List[str] = field(default_factory=list)
+                                          # 被吸收的价差明细（审计留档，不清空不可见）
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -61,8 +65,10 @@ class CompareReport:
             'cascade_root': self.cascade_root,
             'equity_gap_bp': self.equity_gap_bp,
             'verdict': self.verdict,
+            'branch': self.branch,
             'order_diffs': self.order_diffs[:50],
             'price_diffs': self.price_diffs[:50],
+            'whitelisted_price_diffs': self.whitelisted_price_diffs[:50],
             'notes': self.notes,
         }
 
@@ -88,7 +94,11 @@ def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
     rows: List[Tuple[str, str, int]] = []
     if res.meta and res.meta.get('order_log'):
         for o in res.meta['order_log']:
-            rows.append((str(o['symbol']), _norm_side(o['side']), int(o['volume'])))
+            # round 统一（B1 补漏）：cryptoswap 卖单 volume=0.999953（费率扣量）
+            # 被 int() 截 0 → 提交流伪差异（'SELL 0' vs 'SELL 1'），曾伪装成
+            # 拒单语义白名单（S4 审计留档炸出的真因）
+            rows.append((str(o['symbol']), _norm_side(o['side']),
+                         round(float(o['volume']))))
         return rows
     df = res.orders_df
     if df is None or df.empty:
@@ -100,7 +110,8 @@ def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
         return rows
     for _, r in df.iterrows():
         try:
-            rows.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]), int(r[vol_col])))
+            rows.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]),
+                         round(float(r[vol_col]))))
         except Exception:
             continue
     return rows
@@ -151,8 +162,10 @@ def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
         return out
     for _, r in tdf.iterrows():
         try:
+            # round 与 orders_df 路径一致（引擎浮点尾差 0.99999999 被 int()
+            # 截 0 的伪流差异，两路径须同规则）
             out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]),
-                        int(r[vol_col]), float(r[px_col]) if px_col else 0.0))
+                        round(float(r[vol_col])), float(r[px_col]) if px_col else 0.0))
         except Exception:
             continue
     return out
@@ -190,6 +203,62 @@ def _row_near_start(row: Optional[pd.Series], start: str, warmup_days: int) -> b
     return False
 
 
+def _row_fill_px(row: Optional[pd.Series]) -> Optional[float]:
+    """行成交价（>0 才算；未成交/缺失返回 None）。"""
+    if row is None:
+        return None
+    for c in ('avg_fill_price', 'avg_px', 'fill_price', 'price'):
+        if c in row.index:
+            try:
+                v = float(row[c] or 0)
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                return v
+    return None
+
+
+def _unfilled_summary(res: VendorResult, limit: int = 5) -> str:
+    """未成交单 (symbol/status) 摘要——拒单语义白名单的审计留档（S4）。"""
+    df = res.orders_df
+    if df is None or df.empty:
+        return '0'
+    items = []
+    for _, r in df.iterrows():
+        if _row_unfilled(r):
+            items.append(f"{r.get('symbol', '?')}/{r.get('status', '?')}")
+    if not items:
+        return '0'
+    more = f"(+{len(items) - limit})" if len(items) > limit else ''
+    return f"{len(items)} 笔[{','.join(items[:limit])}{more}]"
+
+
+def _find_order_row(res: VendorResult, idx: int, flow_key) -> Optional[pd.Series]:
+    """按提交流三元组 (symbol, side, volume) 定位 orders_df 行。
+
+    位置索引 iloc[idx] 仅作回退——两侧提交流序（order_log 按 created_time
+    排序）与 orders_df 表序（native 为 dict 序）不保证一致，级联归因的
+    成交价/时间窗口校验必须取对行（对错行会把归因做成摆设）。
+    """
+    df = res.orders_df
+    if df is None or df.empty:
+        return None
+    sym, side, vol = flow_key[0], flow_key[1], flow_key[2]
+    sym_col = _pick(df, ('symbol', 'instrument_id', 'order_book_id'))
+    side_col = _pick(df, ('side', 'order_side', 'action'))
+    vol_col = _pick(df, ('volume', 'quantity', 'order_quantity'))
+    if sym_col and side_col and vol_col:
+        for _, r in df.iterrows():
+            try:
+                if (str(r[sym_col]).split('.')[0] == sym
+                        and _norm_side(r[side_col]) == side
+                        and round(float(r[vol_col])) == vol):
+                    return r
+            except Exception:
+                continue
+    return df.iloc[idx] if len(df) > idx else None
+
+
 def _attribute_cascade(base: VendorResult, other: VendorResult,
                        base_name: str, other_name: str,
                        first_i: int, start: str, warmup_days: int,
@@ -215,17 +284,28 @@ def _attribute_cascade(base: VendorResult, other: VendorResult,
     # 形态二：首分歧点同标的同方向、仅数量不同、且都在冷启动窗口内成交
     # → 首日 sizing 价基差（两侧策略可见价/扣费现金微差 → lots 整手取整放大）
     # → 其后数量基数永久级联。典型：native 18800 vs rqalpha 19000（ma_cross 实证）。
+    #
+    # S2 定量方向校验（2026-10-28 方法学复盘）：sizing 价基差的机械含义是
+    # "同样的钱买更贵的价 → 手数更少"——两侧成交价差与数量差必须反向。
+    # 价相同而数量不同（如费率/现金核算错误导致的基数差）不是价基差形态，
+    # 不得白名单化；价缺失无法验证时保守不归因（保持 MISMATCH 待人工）。
+    # 无此校验时本归因是"万能吸尘器"：任何首日数量差都会被吸收。
     if fb and fo and first_i < len(fb) and first_i < len(fo):
         a, b = fb[first_i], fo[first_i]
         if a[0] == b[0] and a[1] == b[1] and a[2] != b[2]:
-            ra = base.orders_df.iloc[first_i] if base.orders_df is not None \
-                and len(base.orders_df) > first_i else None
-            rb = other.orders_df.iloc[first_i] if other.orders_df is not None \
-                and len(other.orders_df) > first_i else None
+            ra = _find_order_row(base, first_i, a)
+            rb = _find_order_row(other, first_i, b)
             if (_row_near_start(ra, start, warmup_days)
                     and _row_near_start(rb, start, warmup_days)):
-                return (f"#{first_i} {a[0]} {a[1]}：{base_name}={a[2]} vs "
-                        f"{other_name}={b[2]}（同标的同方向仅数量差，均在冷启动窗口）"
+                pa, pb = _row_fill_px(ra), _row_fill_px(rb)
+                if pa is None or pb is None:
+                    return None      # 无法定量验证 → 不归因
+                dpx, dvol = pb - pa, b[2] - a[2]
+                if abs(dpx) / max(pa, 1e-12) <= 1e-9 or dpx * dvol >= 0:
+                    return None      # 价相同 or 方向不反（非价基差形态）
+                return (f"#{first_i} {a[0]} {a[1]}：{base_name}={a[2]}@{pa:.4f} vs "
+                        f"{other_name}={b[2]}@{pb:.4f}（同标的同方向仅数量差，"
+                        f"价差与数量差反向，均在冷启动窗口）"
                         f"——首日 sizing 价基差（两侧策略可见价/扣费现金微差经整手"
                         f"取整放大），其后数量基数级联发散")
     return None
@@ -267,6 +347,10 @@ def compare_results(base: VendorResult, other: VendorResult,
             f"成交流一致（{len(fillb)} 笔）：提交数差异全部由未成交单解释"
             f"（{base_name} 多 {extra_b} 笔、{other_name} 多 {extra_o} 笔拒单/未触发）"
             f"→ 拒单语义白名单（如首日无 last 价 MARKET_PRICE_UNAVAILABLE）")
+        # S4 审计留档：未成交单状态明细（中段拒单 vs 冷启动拒单的区分依据，
+        # 供白名单收紧决策；当前本支无位置约束——已知放宽度，靠明细可追溯）
+        rep.notes.append(f"未成交明细留档: {base_name}={_unfilled_summary(base)}；"
+                         f"{other_name}={_unfilled_summary(other)}")
     if rep.same_orders and not rep.same_filled:
         # 镜像形态：提交流一致，一侧部分拒单/未成交（同一白名单的另一面）
         ub = len(fb) - len(fillb)
@@ -332,6 +416,9 @@ def compare_results(base: VendorResult, other: VendorResult,
             def _gap_of(s: str) -> float:
                 return float(s.split('（')[1].split('%')[0]) / 100
             if all(_gap_of(s) <= _max_gap for s in rep.price_diffs):
+                # S5 审计留档：被吸收的价差明细先存档再清空（原实现直接清空，
+                # 白名单化的价差在报告里不可见，无法事后复核）
+                rep.whitelisted_price_diffs = list(rep.price_diffs)
                 rep.notes.append(
                     f"价基准语义差异白名单: {base_name} next_bar_open={cap_b_ep} vs "
                     f"{other_name} next_bar_open={cap_o_ep}，全部价差≤{_max_gap:.1%}"
@@ -369,24 +456,48 @@ def compare_results(base: VendorResult, other: VendorResult,
         rep.notes.append(f"{other_name} 撮合语义: {fills}")
 
     # ---- verdict ----
+    # S1（方法学复盘）：双零成交是"零对账检验力"——只证明两侧数据可加载、
+    # 策略可运行，对撮合/账务正确性无任何证据力。独立状态 NO_TRADES：
+    # 不计 MATCH，矩阵汇总分列报告（曾以 KNOWN_DIFF 计入"全通"战绩，
+    # 夸大实际验证覆盖）。
+    if not fb and not fo and not fillb and not fillo:
+        rep.verdict = 'NO_TRADES'
+        rep.branch = 'zero_trades'
+        rep.notes.append("双零成交：无成交流可对账（检验力为零），"
+                         "不构成撮合/账务正确性证据")
+        return rep
     if rep.same_orders and rep.same_filled and rep.same_final_equity \
             and not rep.order_diffs and not rep.price_diffs \
-            and not getattr(rep, 'price_basis_whitelisted', False):
+            and not rep.price_basis_whitelisted:
         rep.verdict = 'MATCH'
+        rep.branch = 'strict_match'
     elif ((rep.same_orders and rep.same_filled) or (rep.same_filled and fillb)) \
             and not rep.price_diffs and (rep.same_final_equity or equity_unknown):
         # 订单/成交流一致 + 价格无超差 + 权益在容差内（或无权益数据可核验）
         # → 差异归入语义白名单
         rep.verdict = 'KNOWN_DIFF'
+        if rep.price_basis_whitelisted:
+            rep.branch = 'price_basis_whitelist'
+        elif rep.same_filled and fillb and not rep.same_orders:
+            rep.branch = 'rejected_orders_whitelist'
+        else:
+            rep.branch = 'flow_consistent'
     elif rep.same_orders and not rep.same_filled and not rep.price_diffs \
-            and (rep.same_final_equity or equity_unknown):
-        # 镜像拒单白名单：提交流一致，一侧部分未成交，权益无异常 → 已知差异
+            and rep.same_final_equity:
+        # 镜像拒单白名单：提交流一致，一侧部分未成交，权益差异在容差内。
+        # S3（方法学复盘）：权益缺失（equity_unknown）时不再放行——成交与
+        # 未成交的权益后果无从核验，保守 MISMATCH 待人工（原实现
+        # `or equity_unknown` 是假阴性通道）。
         rep.verdict = 'KNOWN_DIFF'
+        rep.branch = 'mirror_rejected'
     elif rep.cascade_root and not rep.price_diffs:
-        # 首分歧点已归因冷启动语义 + 后续全为机械级联 → 已知差异（非引擎 bug）
+        # 首分歧点已归因冷启动语义（含 S2 定量方向校验）+ 后续全为机械级联
+        # → 已知差异（非引擎 bug）
         rep.verdict = 'KNOWN_DIFF'
+        rep.branch = 'cascade_attributed'
     else:
         rep.verdict = 'MISMATCH'
+        rep.branch = 'unexplained'
     return rep
 
 

@@ -67,8 +67,11 @@ class MatrixReport:
 
 
 def _flow_signature(res: VendorResult):
-    """成交流签名（可比对的三元组序列；忽略价格）。"""
-    return [(s, side, int(v)) for s, side, v, *_ in _filled_flow(res)]
+    """成交流签名（可比对的三元组序列；忽略价格）。
+
+    round 与 compare._filled_flow 同规则（引擎浮点尾差 0.99999999 不得
+    在投票层二次取整产生伪分歧）。"""
+    return [(s, side, round(float(v))) for s, side, v, *_ in _filled_flow(res)]
 
 
 def _flows_equal(a, b) -> bool:
@@ -124,6 +127,12 @@ def compare_matrix(base: VendorResult, others: Dict[str, VendorResult],
             row.same_as_majority = row.vendor in majority_names
 
     # ---- C 类判定 ----
+    # S7（方法学复盘）：全零成交时流签名恒等（空==空），"多数派一致"是空真——
+    # 投票无检验力，C 类判定不触发并显式注记
+    if all(not sigs[n] for n in names):
+        rep.notes.append("全零成交：成交流签名恒等（空=空），多数派投票无检验力，"
+                         "C 类判定不触发（native_suspect 恒 False）")
+        return rep
     ext_majority = rep.majority
     if len(others) >= 2 and len(ext_majority) >= 2 and not rep.native_in_majority:
         all_mismatch = all(rep.reports[n].verdict == 'MISMATCH' for n in ext_majority)

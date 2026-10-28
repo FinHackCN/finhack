@@ -350,3 +350,112 @@ def test_matrix_whitelisted_divergence_not_bug():
     # 但拒单白名单使 verdict=KNOWN_DIFF → 判语义差异而非 bug
     assert rep.native_suspect is False
     assert any('语义差异' in n or '白名单' in n for n in rep.notes)
+
+
+def test_matrix_zero_trades_no_vote_power():
+    """S7：全零成交时流签名恒等（空=空），投票无检验力 → C 类不触发并注记。"""
+    from finhack.trader.vendor_common.matrix import compare_matrix
+    empty_log, empty_orders = [], []
+    native = _mk_matrix_result(empty_log, empty_orders)
+    a = _mk_matrix_result(empty_log, empty_orders, final=991000.0)
+    b = _mk_matrix_result(empty_log, empty_orders, final=992000.0)
+    rep = compare_matrix(native, {'rqalpha': a, 'veighna': b})
+    assert rep.native_in_majority is True      # 空=空 空真一致
+    assert rep.native_suspect is False
+    assert any('无检验力' in n for n in rep.notes)
+
+
+# ---------- 方法学复盘（2026-10-28）新增判定语义 ----------
+
+def test_compare_no_trades_verdict():
+    """S1：双零成交 → NO_TRADES 独立状态（零检验力，不得计入 MATCH/全通战绩）。"""
+    ctx = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+           'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000}
+    a = VendorResult(meta={'ctx': ctx, 'order_log': []},
+                     summary={'final_equity': 1000000.0})
+    b = VendorResult(meta={'ctx': ctx, 'order_log': []},
+                     summary={'final_equity': 1000000.0})
+    rep = compare_results(a, b, 'native', 'backtrader')
+    assert rep.verdict == 'NO_TRADES'
+    assert rep.branch == 'zero_trades'
+    assert any('检验力为零' in n for n in rep.notes)
+
+    # 单侧零成交另一侧有成交 ≠ NO_TRADES（真分歧，走正常判定链）
+    b2 = VendorResult(
+        orders_df=pd.DataFrame([
+            {'symbol': '600519.SH', 'side': 'BUY', 'volume': 100, 'filled_volume': 100,
+             'avg_fill_price': 10.0, 'status': 'FILLED',
+             'submit_ts': '2024-03-05T15:00:00'}]),
+        meta={'ctx': ctx, 'order_log': [
+            {'symbol': '600519.SH', 'side': 'BUY', 'volume': 100}]},
+        summary={'final_equity': 1000000.0})
+    rep2 = compare_results(a, b2, 'native', 'backtrader')
+    assert rep2.verdict != 'NO_TRADES'
+
+
+def test_compare_cascade_direction_check():
+    """S2：形态二归因必须通过价差-数量差反向校验。
+
+    - 价相同而数量不同（费率/现金核算错误形态）→ 不归因 → MISMATCH
+    - 价高侧数量少（真 sizing 价基差）→ 归因 → KNOWN_DIFF
+    """
+    ctx = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+           'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000}
+
+    def res(vol, px, status='FILLED'):
+        return VendorResult(
+            orders_df=pd.DataFrame([{
+                'symbol': '600519.SH', 'side': 'BUY', 'volume': vol,
+                'filled_volume': vol if status == 'FILLED' else 0,
+                'avg_fill_price': px if status == 'FILLED' else 0.0,
+                'status': status, 'submit_ts': '2024-03-01T15:00:00'}]),
+            meta={'ctx': ctx, 'order_log': [
+                {'symbol': '600519.SH', 'side': 'BUY', 'volume': vol}]},
+            summary={'final_equity': 990000.0})
+
+    # ① 价相同（10.0 vs 10.0）数量不同（100 vs 200）：非价基差 → MISMATCH
+    rep = compare_results(res(100, 10.0), res(200, 10.0), 'native', 'rqalpha')
+    assert rep.cascade_root is None and rep.verdict == 'MISMATCH'
+
+    # ② 价高侧量少（native 18800@10.10 vs rq 19000@10.00）→ 归因 KNOWN_DIFF
+    rep2 = compare_results(res(18800, 10.10), res(19000, 10.00),
+                           'native', 'rqalpha')
+    assert rep2.cascade_root and 'sizing 价基差' in rep2.cascade_root
+    assert rep2.verdict == 'KNOWN_DIFF' and rep2.branch == 'cascade_attributed'
+
+
+def test_compare_mirror_rejected_requires_equity():
+    """S3：镜像拒单白名单在权益缺失时不再放行（原 or equity_unknown 假阴性通道）。"""
+    ctx = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+           'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000}
+
+    def mk(pairs):
+        rows, logs = [], []
+        for side, vol, filled, px in pairs:
+            rows.append({'symbol': '600519.SH', 'side': side, 'volume': vol,
+                         'filled_volume': vol if filled else 0,
+                         'avg_fill_price': px,
+                         'status': 'FILLED' if filled else 'DENIED',
+                         'submit_ts': '2024-03-05T15:00:00'})
+            logs.append({'symbol': '600519.SH', 'side': side, 'volume': vol})
+        return rows, logs
+
+    rows, logs = mk([('BUY', 100, True, 10.0), ('SELL', 100, True, 10.2)])
+    native = VendorResult(orders_df=pd.DataFrame(rows),
+                          meta={'ctx': ctx, 'order_log': logs},
+                          summary={'final_equity': 990000.0})
+
+    rows_b, logs_b = mk([('BUY', 100, False, 0.0), ('SELL', 100, True, 10.2)])
+    # 权益齐备且在容差内 → 镜像拒单白名单放行
+    with_eq = VendorResult(orders_df=pd.DataFrame(rows_b),
+                           meta={'ctx': ctx, 'order_log': logs_b},
+                           summary={'final_equity': 990500.0})
+    rep = compare_results(native, with_eq, 'native', 'nautilus')
+    assert rep.verdict == 'KNOWN_DIFF' and rep.branch == 'mirror_rejected'
+
+    # 权益缺失（summary 空 → equity_unknown）→ 不再放行，MISMATCH 待人工
+    no_eq = VendorResult(orders_df=pd.DataFrame(rows_b),
+                         meta={'ctx': ctx, 'order_log': logs_b},
+                         summary={})
+    rep2 = compare_results(native, no_eq, 'native', 'nautilus')
+    assert rep2.verdict == 'MISMATCH'
