@@ -599,14 +599,19 @@ class TradeCenter:
         # 记录更新前的总资产（用于异常检测）
         prev_total_assets = getattr(self.account, 'total_assets', 0)
 
-        # 保证金市场：基于当前持仓和最新价格实时重算保证金占用
-        # 确保margin_used始终反映最新的保证金水平，避免日内/日终差异
+        # 保证金市场：基于当前持仓重算保证金占用
+        # 【A1 盯市修复 2026-10-29】保证金占用按**开仓价（cost_price）定格**，
+        # 不随市价重算。原实现用 last_price 重算 margin_used，而现金侧在开仓
+        # 时已按开仓价冻结保证金 → 权益 = cash(-open_margin) + margin_used(px)
+        # + pnl，浮盈被 (1+margin_ratio) 倍重复计入（v7 探针实锤：差额恒等于
+        # margin_ratio×浮盈 - fees，6% 保证金率下逐日精确吻合）。定格后权益
+        # 收敛为 C0 - fees + pnl（正确盯市语义）；现实中保证金随结算价调整
+        # 是占用口径变化、不改变权益，引擎无该划转机制故以定格自洽。
         if self._uses_margin():
             total_margin = 0.0
             for pos in self.positions.values():
                 if pos.volume > 0:
-                    # 优先使用最新市价，若不可用则回退到成本价（如合约停牌/交割日）
-                    price = pos.last_price if pos.last_price > 0 else pos.cost_price
+                    price = pos.cost_price if pos.cost_price > 0 else pos.last_price
                     if price > 0:
                         margin_ratio = self._get_margin_ratio(pos.symbol)
                         contract_size = getattr(pos, 'contract_multiplier', 1)

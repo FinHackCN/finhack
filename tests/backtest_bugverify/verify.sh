@@ -49,6 +49,7 @@ else
   grep -q "\[VERIFY-v13b-dividend-cash\] OK delta=17.748" "$LOGDIR/all.out" || { echo "v13b 分红现金入账失效"; FAIL=1; }
   grep -q "\[VERIFY-v13b-cost-adjust\] OK" "$LOGDIR/all.out" || { echo "v13b 分红成本调减失效"; FAIL=1; }
   grep -q "\[VERIFY-v14-suspended-kline\] n=14 last=2024-01-19" "$LOGDIR/all.out" || { echo "v14 1d 当日可见性(T-1)失效"; FAIL=1; }
+  grep -q "\[VERIFY-V7-mtm\] OK" "$LOGDIR/all.out" || { echo "v7 期货逐日盯市失效（A1）"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"

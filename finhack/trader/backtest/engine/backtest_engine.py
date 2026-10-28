@@ -1337,7 +1337,8 @@ class BacktestEngine:
             # 宁可漏判不可误判）
             prev_trading_date = None
             try:
-                cal = dc.get_trading_calendar(end_time=d_str)
+                # 参数名陷阱（2026-10-29 实锤）：签名是 end_date；传 end_time 会落入 **kwargs 被静默忽略 → 返回完整日历 → cal[-2]=回测末尾（未来日）→ 停牌推断永远走防误报跳过（从未真正激活）
+                cal = dc.get_trading_calendar(end_date=d_str)
                 if cal is not None and len(cal) >= 2:
                     prev_trading_date = str(cal[-2])[:10]
             except Exception:
