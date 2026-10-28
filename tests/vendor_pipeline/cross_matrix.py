@@ -58,12 +58,10 @@ ACCT = {'cn_future': 'futures'}
 # 仅当分歧已有独立实证归因、但 compare 尚无带证据的自动归因形态时使用；
 # 每条必须引用实证证据；汇总单列展示、不计入 hard fail，但绝不出现在
 # MATCH/KNOWN_DIFF 战绩里。
+# 已回收：global_fx/donchian_cross/1d 调度差（fx_dwin_probe 实证）——compare
+# 已实现 _attribute_schedule_divergence 自动归因（2026-10-29，branch=
+# schedule_divergence），真实 fx 数据离线验证通过，不再需要预声明。
 EXPECTED_DIFF = {
-    ('global_fx', 'donchian_cross', '1d'):
-        'fx 调度语义差（非引擎 bug）：native 日历驱动（无 bar 的周五仍调度回调，'
-        '首单 2018-03-02）vs bt 数据驱动（有 bar 才 next，首单 03-03）——'
-        'fx_dwin_probe 双端实证（2026-10-28 前会话）+ 本次全量重测首单错位复核；'
-        '待 compare 增加带证据的调度差归因形态后回收本条目',
     ('us_stock', 'donchian_cross_1m', '1m'):
         '1m 当根可见性语义差（非引擎 bug）：native get_klines end=strict< 当前分钟'
         '（09:35 调度只见 09:34 bar）vs bt 含已收盘当根（见 09:35 bar）——donchian1m_probe '

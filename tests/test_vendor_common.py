@@ -459,3 +459,59 @@ def test_compare_mirror_rejected_requires_equity():
                          summary={})
     rep2 = compare_results(native, no_eq, 'native', 'nautilus')
     assert rep2.verdict == 'MISMATCH'
+
+
+def test_compare_schedule_divergence_attribution():
+    """调度模型差归因（2026-10-29 fx 实证形态）：base 首笔成交日在 other 无
+    equity 点（无调度）之日 → KNOWN_DIFF / branch=schedule_divergence。
+    判据独立于流前缀形态（fx 实测 9 vs 13 笔前缀三元组可全同）。"""
+    def mk(trades_rows, equity_dates, final=1000000.0):
+        orders = pd.DataFrame([{'symbol': r['symbol'], 'side': r['side'],
+                                'volume': r['volume'], 'filled_volume': r['volume'],
+                                'avg_fill_price': r['price'], 'status': 'FILLED'}
+                               for r in trades_rows])
+        trades = pd.DataFrame(trades_rows)
+        eq = pd.DataFrame({'date': list(equity_dates), 'total': [final] * len(equity_dates)})
+        return VendorResult(orders_df=orders, trades_df=trades, equity_df=eq,
+                            meta={'ctx': {'market': 'global_fx', 'freq': '1d',
+                                          'start_time': '2018-03-01',
+                                          'end_time': '2018-05-31',
+                                          'strategy': 'x', 'cash': 1000000}},
+                            summary={'final_equity': final})
+
+    # native：日历驱动，首单成交 03-02（周五）——bt 该日无 equity 点（数据驱动无调度）
+    native = mk([{'symbol': 'AUDCAD.FXCM', 'side': 'BUY', 'volume': 1000,
+                  'price': 1.0008, 'ts': '2018-03-02 00:05:00'},
+                 {'symbol': 'AUDCAD.FXCM', 'side': 'SELL', 'volume': 1000,
+                  'price': 1.0029, 'ts': '2018-03-08 00:05:00'}],
+                ['2018-03-01', '2018-03-02', '2018-03-05', '2018-03-08'])
+    # bt：数据驱动，无 03-02 点；首单顺延至次个数据日 03-03
+    # 笔数不同（fx 真实形态 9 vs 13：调度差导致信号触发次数不同）
+    bt = mk([{'symbol': 'AUDCAD.FXCM', 'side': 'BUY', 'volume': 1000,
+              'price': 1.0002, 'ts': '2018-03-03 09:30:00'},
+             {'symbol': 'AUDCAD.FXCM', 'side': 'SELL', 'volume': 1000,
+              'price': 1.0049, 'ts': '2018-03-08 09:30:00'},
+             {'symbol': 'AUDCAD.FXCM', 'side': 'BUY', 'volume': 1000,
+              'price': 1.0101, 'ts': '2018-03-12 09:30:00'}],
+            ['2018-03-01', '2018-03-03', '2018-03-05', '2018-03-08'])
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert rep.verdict == 'KNOWN_DIFF'
+    assert rep.branch == 'schedule_divergence'
+    assert rep.schedule_divergence is True
+    assert rep.cascade_root and '日历驱动' in rep.cascade_root
+
+    # 防误归因 1：首笔成交日相同（无调度差证据）→ 不走本支（保持原 verdict 语义）
+    bt2 = mk([{'symbol': 'AUDCAD.FXCM', 'side': 'BUY', 'volume': 1000,
+               'price': 1.0008, 'ts': '2018-03-02 09:30:00'},
+              {'symbol': 'AUDCAD.FXCM', 'side': 'SELL', 'volume': 1000,
+               'price': 1.0049, 'ts': '2018-03-08 09:30:00'}],
+             ['2018-03-01', '2018-03-02', '2018-03-05', '2018-03-08'])
+    rep2 = compare_results(native, bt2, 'native', 'backtrader')
+    assert rep2.schedule_divergence is False
+
+    # 防误归因 2：other 首单日早于 base（非顺延方向）→ 不归因
+    bt3 = mk([{'symbol': 'AUDCAD.FXCM', 'side': 'BUY', 'volume': 1000,
+               'price': 1.0008, 'ts': '2018-03-01 09:30:00'}],
+             ['2018-03-01', '2018-03-05'])
+    rep3 = compare_results(native, bt3, 'native', 'backtrader')
+    assert rep3.schedule_divergence is False

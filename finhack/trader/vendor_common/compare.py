@@ -47,6 +47,7 @@ class CompareReport:
     same_filled: bool = False            # 成交流一致
     same_final_equity: bool = False
     cascade_root: Optional[str] = None   # 首分歧点归因（冷启动语义级联时非空）
+    schedule_divergence: bool = False    # 调度模型差归因（日历驱动 vs 数据驱动，fx 实证 2026-10-29）
     order_diffs: List[str] = field(default_factory=list)
     price_diffs: List[str] = field(default_factory=list)
     equity_gap_bp: Optional[float] = None
@@ -63,6 +64,7 @@ class CompareReport:
             'same_filled': self.same_filled,
             'same_final_equity': self.same_final_equity,
             'cascade_root': self.cascade_root,
+            'schedule_divergence': self.schedule_divergence,
             'equity_gap_bp': self.equity_gap_bp,
             'verdict': self.verdict,
             'branch': self.branch,
@@ -259,6 +261,51 @@ def _find_order_row(res: VendorResult, idx: int, flow_key) -> Optional[pd.Series
     return df.iloc[idx] if len(df) > idx else None
 
 
+def _trade_dates(res: 'VendorResult') -> List[str]:
+    """首笔成交日期列表（YYYY-MM-DD 升序）——调度差归因用。"""
+    df = res.trades_df
+    if df is None or getattr(df, 'empty', True):
+        return []
+    col = _pick(df, ('ts', 'trade_at', 'fill_ts', 'created_at'))
+    if col is None:
+        return []
+    return sorted(str(x)[:10] for x in df[col].tolist())
+
+
+def _equity_dates(res: 'VendorResult') -> set:
+    """equity 曲线日期集（YYYY-MM-DD）——调度差归因用（某日无 equity 点=该引擎当日无调度）。"""
+    df = res.equity_df
+    if df is None or getattr(df, 'empty', True):
+        return set()
+    if 'date' in getattr(df, 'columns', []):
+        return set(str(x)[:10] for x in df['date'].tolist())
+    return set(str(i)[:10] for i in df.index)
+
+
+def _attribute_schedule_divergence(base: 'VendorResult', other: 'VendorResult',
+                                   base_name: str, other_name: str) -> Optional[str]:
+    """首笔成交日不同且 base 首笔日在 other 的无调度日 → 调度模型差归因。
+
+    实证形态（fx AUDCAD 2018-03 窗口，2026-10-29）：native 日历驱动——
+    周五无 bar 仍调度回调（equity 有 13 个 bt 没有的周五点）且首单成交于
+    03-02（bt 该日无 equity 点=无调度）；bt 数据驱动有 bar 才 next，首单
+    顺延至次个数据日 03-03（周六）。此后信号窗口错位一天、级联发散。
+    非引擎 bug：两家调度模型对同一数据的合法行为差异。
+    """
+    bd, od = _trade_dates(base), _trade_dates(other)
+    if not bd or not od or bd[0] == od[0]:
+        return None
+    oe = _equity_dates(other)
+    if oe and bd[0] not in oe:
+        # 加强条件：other 首单日须晚于 base 首单日（顺延方向），防误归类
+        if od[0] > bd[0]:
+            return (f"调度模型差：{base_name} 日历驱动（{bd[0]} 为 {other_name} 的"
+                    f"无数据日仍调度回调并成交）vs {other_name} 数据驱动"
+                    f"（有 bar 才调度，首单顺延至次个数据日 {od[0]}）"
+                    f"——两引擎调度语义差异，其后级联为机械结果，非引擎 bug")
+    return None
+
+
 def _attribute_cascade(base: VendorResult, other: VendorResult,
                        base_name: str, other_name: str,
                        first_i: int, start: str, warmup_days: int,
@@ -367,17 +414,26 @@ def compare_results(base: VendorResult, other: VendorResult,
     # 冷启动语义差异的机械级联，不是引擎 bug —— 归因到首分歧点，verdict 降为
     # KNOWN_DIFF；未归因的真分歧仍为 MISMATCH。
     if not rep.same_orders and not rep.same_filled:
-        n = min(len(fb), len(fo))
-        first_i = next((i for i in range(n) if fb[i] != fo[i]), n)
-        if first_i < n:  # 有共同前缀的首分歧点（笔数不同但前缀内也有分歧）
-            start = str(cb.get('start_time') or '')[:10]
-            root = _attribute_cascade(base, other, base_name, other_name,
-                                      first_i, start, opts.warmup_days,
-                                      fb=fb, fo=fo)
-            if root:
-                rep.cascade_root = root
-                rep.notes.append(f"首分歧点 #{first_i} 归因: {root}；"
-                                 f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
+        # 调度差归因（判据独立于流前缀形态：首笔成交日在 other 无调度日即可，
+        # 不要求 first_i<n——fx 实证 9 vs 13 笔时前缀三元组可全同、分歧只在尾部长度）
+        sched = _attribute_schedule_divergence(base, other, base_name, other_name)
+        if sched:
+            rep.cascade_root = sched
+            rep.schedule_divergence = True
+            rep.notes.append(f"首分歧归因: {sched}；"
+                             f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
+        else:
+            n = min(len(fb), len(fo))
+            first_i = next((i for i in range(n) if fb[i] != fo[i]), n)
+            if first_i < n:  # 有共同前缀的首分歧点（笔数不同但前缀内也有分歧）
+                start = str(cb.get('start_time') or '')[:10]
+                root = _attribute_cascade(base, other, base_name, other_name,
+                                          first_i, start, opts.warmup_days,
+                                          fb=fb, fo=fo)
+                if root:
+                    rep.cascade_root = root
+                    rep.notes.append(f"首分歧点 #{first_i} 归因: {root}；"
+                                     f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
 
     # ---- 2. 成交价格（成交流一致时逐笔比）----
     if rep.same_filled and fillb:
@@ -491,10 +547,11 @@ def compare_results(base: VendorResult, other: VendorResult,
         rep.verdict = 'KNOWN_DIFF'
         rep.branch = 'mirror_rejected'
     elif rep.cascade_root and not rep.price_diffs:
-        # 首分歧点已归因冷启动语义（含 S2 定量方向校验）+ 后续全为机械级联
-        # → 已知差异（非引擎 bug）
+        # 首分歧点已归因冷启动语义（含 S2 定量方向校验）或调度模型差
+        # + 后续全为机械级联 → 已知差异（非引擎 bug）
         rep.verdict = 'KNOWN_DIFF'
-        rep.branch = 'cascade_attributed'
+        rep.branch = ('schedule_divergence' if rep.schedule_divergence
+                      else 'cascade_attributed')
     else:
         rep.verdict = 'MISMATCH'
         rep.branch = 'unexplained'
