@@ -369,6 +369,9 @@ PRICE_LIMIT_VERSIONS = [
 ]
 
 # 具体品种涨跌幅配置
+# D2-D 评估（2026-10-29，artifacts/future-rules-tables-assessment.md）：本表为**近似锚点非权威值**
+# ——涨跌停系双态强时变参数（日常档+假期/波动临时档，2025-26 贵金属大幅扩板实证
+# AG 9→19%/AU 7→14%/NI 8→11%）；静态补录已评估关闭，精确建模需 versions 机制。
 SPECIFIC_PRICE_LIMITS = {
     # 股指期货
     'IF': {'limit': 0.10},  # 沪深300
@@ -453,6 +456,8 @@ MARGIN_RATIO_VERSIONS = [
 ]
 
 # 具体品种保证金配置（交易所最低标准，实际可能更高）
+# D2-D 评估（2026-10-29）：保证金月度级时变且与涨跌停联动，静态表仅作近似兑底；
+# 回测应通过 trader.conf/CLI 显式配置（优先级链见 commit 1b67800）。
 SPECIFIC_MARGIN_RATIOS = {
     # 股指期货
     'IF': {'initial': 0.15, 'maintenance': 0.10},
@@ -799,6 +804,8 @@ COMMISSION_VERSIONS = [
 ]
 
 # 具体品种手续费配置
+# D2-D 评估（2026-10-29）：佣金期货公司加收各异+定值/比例双轨，本表仅近似兑底；
+# 回测应显式配置（conf 优先级链）。
 SPECIFIC_COMMISSIONS = {
     # 股指期货
     'IF': {'open': 0.00002, 'close': 0.00002, 'close_today': 0.00003, 'min': 5.0},
