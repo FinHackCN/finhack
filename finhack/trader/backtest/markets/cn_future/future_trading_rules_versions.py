@@ -14,6 +14,7 @@ from typing import Dict, List, Any, Optional
 FUTURE_EXCHANGES = {
     'CFFEX': 'cffex',  # 中国金融期货交易所（中金所）
     'SHFE': 'shfe',    # 上海期货交易所（上期所）
+    'INE': 'ine',      # 上海国际能源交易中心（能源中心）
     'DCE': 'dce',      # 大连商品交易所（大商所）
     'CZCE': 'czce',    # 郑州商品交易所（郑商所）
     'GFEX': 'gfex',    # 广州期货交易所（广期所）
@@ -59,6 +60,16 @@ FUTURE_CODE_PREFIX_MAP = {
     'RU': 'shfe',   # 天然橡胶
     'SP': 'shfe',   # 纸浆
     'AO': 'shfe',   # 氧化铝
+    'BR': 'shfe',   # 丁二烯橡胶（2023-07 上市）
+    'AD': 'shfe',   # 铸造铝合金（2025-06 上市）
+    'OP': 'shfe',   # 胶版印刷纸（2025-09 上市）
+
+    # 上海国际能源交易中心（INE）——2026-10 前缺失，五品种错落 cffex 默认分支
+    'SC': 'ine',    # 原油
+    'NR': 'ine',    # 20号胶
+    'LU': 'ine',    # 低硫燃料油
+    'BC': 'ine',    # 国际铜
+    'EC': 'ine',    # 集运指数（欧线）
 
     # 大商所
     'A': 'dce',     # 黄大豆
@@ -81,6 +92,9 @@ FUTURE_CODE_PREFIX_MAP = {
     'EB': 'dce',    # 苯乙烯
     'EG': 'dce',    # 乙二醇
     'LH': 'dce',    # 生猪
+    'RR': 'dce',    # 粳米
+    'LG': 'dce',    # 原木（2024-11 上市）
+    'BZ': 'dce',    # 纯苯（2026 上市）
 
     # 郑商所
     'SR': 'czce',   # 白糖
@@ -105,10 +119,26 @@ FUTURE_CODE_PREFIX_MAP = {
     'WH': 'czce',   # 强麦
     'WT': 'czce',   # 硬麦
     'PM': 'czce',   # 普麦
+    'CY': 'czce',   # 棉纱
+    'PF': 'czce',   # 短纤
+    'PX': 'czce',   # 对二甲苯（2023-09 上市）
+    'SH': 'czce',   # 烧碱（2023-09 上市）
+    'PR': 'czce',   # 瓶片（2024-08 上市）
+    'PL': 'czce',   # 丙烯（2026-07 上市）
+
+    # 郑商所历史/换码旧码（数据集 1m 历史段仍在）
+    'ER': 'czce',   # 早籼稻旧码（→RI）
+    'RO': 'czce',   # 菜油旧码（→OI）
+    'ME': 'czce',   # 甲醇旧码（→MA）
+    'TC': 'czce',   # 动力煤旧码（→ZC）
+    'WS': 'czce',   # 强麦旧码（→WH）
 
     # 广期所
     'SI': 'gfex',   # 工业硅
     'LC': 'gfex',   # 碳酸锂
+    'PS': 'gfex',   # 多晶硅（2024-12 上市）
+    'PT': 'gfex',   # 铂（2025-11 上市）
+    'PD': 'gfex',   # 钯（2025-11 上市）
 }
 
 # 合约类型映射（基于品种代码）
@@ -133,17 +163,26 @@ FUTURE_TYPE_MAP = {
     'L': 'energy', 'V': 'energy', 'PP': 'energy', 'EB': 'energy', 'EG': 'energy',
     'TA': 'energy', 'MA': 'energy', 'FG': 'energy', 'SA': 'energy',
     'PG': 'energy', 'SI': 'energy', 'LC': 'energy',
+    'BR': 'energy', 'OP': 'energy',                              # SHFE 新品种
+    'SC': 'energy', 'NR': 'energy', 'LU': 'energy', 'EC': 'energy',  # INE
+    'BZ': 'energy', 'LG': 'energy',                               # DCE 新品种（原木归木材→energy 段）
+    'PS': 'energy', 'PX': 'energy', 'SH': 'energy', 'PR': 'energy',
+    'PL': 'energy', 'PF': 'energy', 'CY': 'agricultural',         # CZCE 新品种（棉纱归农产品）
+    'ME': 'energy', 'RO': 'energy', 'TC': 'energy',               # CZCE 历史旧码
+    'BC': 'metal', 'AD': 'metal', 'PD': 'metal', 'PT': 'metal',    # 金属系新品种
 
     # 农产品
     'A': 'agricultural', 'B': 'agricultural', 'M': 'agricultural',
     'Y': 'agricultural', 'P': 'agricultural', 'C': 'agricultural',
     'CS': 'agricultural', 'JD': 'agricultural', 'LH': 'agricultural',
+    'RR': 'agricultural',
     'SR': 'agricultural', 'CF': 'agricultural', 'OI': 'agricultural',
     'RM': 'agricultural', 'ZC': 'agricultural', 'SF': 'agricultural',
     'SM': 'agricultural', 'UR': 'agricultural', 'PK': 'agricultural',
     'AP': 'agricultural', 'CJ': 'agricultural', 'RS': 'agricultural',
     'RI': 'agricultural', 'JR': 'agricultural', 'LR': 'agricultural',
     'WH': 'agricultural', 'WT': 'agricultural', 'PM': 'agricultural',
+    'ER': 'agricultural', 'WS': 'agricultural',
 
     # 其他
     'FB': 'agricultural', 'BB': 'agricultural',
@@ -271,6 +310,15 @@ DEFAULT_TRADING_SCHEDULES = {
         'night_session': True,  # 部分品种有夜盘
         'night_session_start': '21:00',
         'night_session_end': '23:00',
+    },
+    'ine': {  # 上海国际能源交易中心（与上期所同时段结构；SC 原油夜盘至 02:30）
+        'day_session_start': '09:00',
+        'day_session_end': '15:00',
+        'morning_break_start': '10:15',
+        'morning_break_end': '10:30',
+        'night_session': True,  # SC/BC 等有夜盘；EC 无夜盘
+        'night_session_start': '21:00',
+        'night_session_end': '02:30',
     },
 }
 
@@ -563,6 +611,79 @@ CONTRACT_SIZE_RULES = {
     'JD': 10,     # 鸡蛋：10手（500kg/手）
     'AP': 10,     # 苹果：10吨/手
     'LH': 16,     # 生猪：16吨/手
+
+    # ======================================================================
+    # D2-A 补录（2026-10-29）：权威乘数来源见 artifacts/d2-multiplier-data.md
+    # SHFE/INE=官网合约文本；DCE=官网品种频道页；GFEX=官网列表页；
+    # CZCE=官网反爬不可达，多源搜索交叉（≥2 源一致，置信 B 级）
+    # ======================================================================
+
+    # 上期所补录
+    'AD': 10,     # 铸造铝合金：10吨/手
+    'BR': 5,      # 丁二烯橡胶：5吨/手
+    'OP': 40,     # 胶版印刷纸：40吨/手
+    'SP': 10,     # 纸浆：10吨/手
+    'SS': 5,      # 不锈钢：5吨/手
+    'WR': 10,     # 线材：10吨/手
+
+    # 上海国际能源交易中心（INE）
+    'BC': 5,      # 国际铜：5吨/手
+    'EC': 50,     # 集运指数（欧线）：50元/点（指数期货，现金交割）
+    'LU': 10,     # 低硫燃料油：10吨/手
+    'NR': 10,     # 20号胶：10吨/手
+    'SC': 1000,   # 原油：1000桶/手
+
+    # 大商所补录
+    'B': 10,      # 黄大豆2号：10吨/手
+    'BB': 500,    # 胶合板：500张/手（单位为张，默认 10 曾错 50 倍）
+    'BZ': 30,     # 纯苯：30吨/手
+    'CS': 10,     # 玉米淀粉：10吨/手
+    'EB': 5,      # 苯乙烯：5吨/手
+    'EG': 10,     # 乙二醇：10吨/手
+    'FB': 10,     # 纤维板：10立方米/手（单位为立方米）
+    'LG': 90,     # 原木：90立方米/手（单位为立方米）
+    'PG': 20,     # 液化石油气：20吨/手
+    'RR': 10,     # 粳米：10吨/手
+    'V': 5,       # 聚氯乙烯：5吨/手
+
+    # 广期所补录
+    'LC': 1,      # 碳酸锂：1吨/手
+    'PD': 1000,   # 钯：1000克/手（单位为克）
+    'PS': 3,      # 多晶硅：3吨/手
+    'PT': 1000,   # 铂：1000克/手（单位为克）
+    'SI': 5,      # 工业硅：5吨/手
+
+    # 郑商所补录（现役；置信 B 级，一手源待官网可达时复核）
+    'CJ': 5,      # 红枣：5吨/手
+    'CY': 5,      # 棉纱：5吨/手
+    'FG': 20,     # 玻璃：20吨/手
+    'OI': 10,     # 菜籽油：10吨/手
+    'PF': 5,      # 短纤：5吨/手
+    'PL': 20,     # 丙烯：20吨/手（2026-07 上市）
+    'PK': 5,      # 花生：5吨/手
+    'PM': 50,     # 普麦：50吨/手
+    'PR': 15,     # 瓶片：15吨/手（2024-08 上市）
+    'PX': 5,      # 对二甲苯：5吨/手（2023-09 上市）
+    'RM': 10,     # 菜粕：10吨/手
+    'RS': 10,     # 油菜籽：10吨/手
+    'SA': 20,     # 纯碱：20吨/手
+    'SF': 5,      # 硅铁：5吨/手
+    'SH': 30,     # 烧碱：30吨（干吨）/手（2023-09 上市）
+    'SM': 5,      # 锰硅：5吨/手
+    'UR': 20,     # 尿素：20吨/手
+    'WH': 20,     # 强麦：20吨/手
+    'ZC': 200,    # 动力煤：200吨/手（默认 10 曾错 20 倍）
+
+    # 郑商所历史/换码旧码（historical——1m 历史段数据在库；换码链均经数据年份分布实证）
+    'ER': 20,     # 早籼稻旧码（→RI）：20吨/手（稻系同 JR/LR）
+    'JR': 20,     # 粳稻：20吨/手
+    'LR': 20,     # 晚籼稻：20吨/手
+    'ME': 10,     # 甲醇旧码（→MA）：10吨/手
+    'RI': 20,     # 早籼稻（ER 换码）：20吨/手（稻系）
+    'RO': 10,     # 菜油旧码（→OI）：10吨/手
+    'TC': 200,    # 动力煤旧码（→ZC）：200吨/手
+    'WS': 20,     # 强麦旧码（→WH）：20吨/手
+    # GN 绿豆 / WT 硬麦：乘数待考，故意不录（表外报错拦截，需要时补权威源）
 }
 
 # ============================================================================
@@ -686,7 +807,7 @@ def get_future_exchange(symbol: str) -> str:
         symbol: 期货代码，如 'IF2406.CFFEX' 或 'IF2406'
 
     Returns:
-        交易所代码: 'cffex', 'shfe', 'dce', 'czce', 'gfex'
+        交易所代码: 'cffex', 'shfe', 'ine', 'dce', 'czce', 'gfex'
     """
     # 如果有后缀，直接提取
     if '.' in symbol:
@@ -696,10 +817,11 @@ def get_future_exchange(symbol: str) -> str:
     # 提取品种代码
     code = symbol.split('.')[0]
 
-    # 查找品种前缀匹配
-    for prefix, exchange in FUTURE_CODE_PREFIX_MAP.items():
+    # 查找品种前缀匹配——最长前缀优先
+    # （短前缀先命中会把 BC/LU/PL 等错配到 B/L/P：与 get_future_product 同款排序）
+    for prefix in sorted(FUTURE_CODE_PREFIX_MAP.keys(), key=len, reverse=True):
         if code.startswith(prefix):
-            return exchange
+            return FUTURE_CODE_PREFIX_MAP[prefix]
 
     # 默认返回中金所
     return 'cffex'
@@ -822,14 +944,23 @@ def get_contract_size(symbol: str) -> int:
 
     Returns:
         合约单位
+
+    Raises:
+        ValueError: 品种不在 CONTRACT_SIZE_RULES——表外品种拒绝返回默认值
+            （静默默认 10 会造成错账，如 BB 胶合板实际 500张/手错 50 倍）。
+            下单链在 validate_order 第 0 步拦截拒单；需支持新品种时
+            请先录入权威乘数（交易所官网合约文本）。
     """
     product = get_future_product(symbol)
 
     if product in CONTRACT_SIZE_RULES:
         return CONTRACT_SIZE_RULES[product]
 
-    # 默认值
-    return 10
+    raise ValueError(
+        f"品种 {product}（{symbol}）未配置合约乘数，拒绝按默认值计算以免静默错账。"
+        f"请在 future_trading_rules_versions.py 的 CONTRACT_SIZE_RULES 补录"
+        f"该品种权威乘数（交易所官网合约文本）后重试。"
+    )
 
 
 def get_price_limit(symbol: str) -> Optional[float]:

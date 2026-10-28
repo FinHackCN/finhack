@@ -18,6 +18,8 @@ from .future_trading_rules_versions import (
     get_future_product,
     get_contract_size,
     get_margin_ratio,
+    get_tick_size,
+    get_price_limit,
     has_night_session,
     DEFAULT_TRADING_SCHEDULES,
     NIGHT_SESSION_SPECIAL,
@@ -529,6 +531,12 @@ class CnFutureMarketAdapter(BaseMarket):
 
         # 期货特有验证
 
+        # 0. 检查品种乘数表（表外品种拒绝交易——静默默认乘数=错账，显式拒单优于错账）
+        try:
+            get_contract_size(symbol)
+        except ValueError as e:
+            return False, str(e)
+
         # 1. 检查手数（必须为整数手）
         lot_info = FutureLotSizeCalculator.get_lot_size_info(symbol)
         normalized_volume, msg = FutureLotSizeCalculator.normalize_order_volume(symbol, volume)
@@ -724,7 +732,11 @@ class CnFutureMarketAdapter(BaseMarket):
             future_type = get_future_type(symbol)
             product = get_future_product(symbol)
             tick_size = get_tick_size(symbol)
-            contract_size = get_contract_size(symbol)
+            # 查询接口不炸：表外品种（乘数未配置）返回 None 并标注，交易仍会在 validate_order 拒单
+            try:
+                contract_size = get_contract_size(symbol)
+            except ValueError:
+                contract_size = None
             has_night = has_night_session(symbol)
 
             # 获取涨跌幅信息
