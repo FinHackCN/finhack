@@ -508,13 +508,13 @@ TICK_SIZE_RULES = {
 
     # 贵金属
     'AU': {'tick_size': 0.02, 'tick_value': 20},   # 0.02元/克 * 1000克/手
-    'AG': {'tick_size': 1, 'tick_value': 10},      # 1元/千克 * 10千克/手
+    'AG': {'tick_size': 1, 'tick_value': 15},      # 1元/千克 * 15千克/手（D2-B 复核：原 10 错）
 
     # 有色金属
     'CU': {'tick_size': 10, 'tick_value': 50},     # 10元/吨 * 5吨/手
     'AL': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手
     'ZN': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手
-    'PB': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 25吨/手
+    'PB': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（D2-B 复核：乘数 25 错，实际 5）
     'NI': {'tick_size': 10, 'tick_value': 10},     # 10元/吨 * 1吨/手
     'SN': {'tick_size': 10, 'tick_value': 50},     # 10元/吨 * 1吨/手
 
@@ -529,10 +529,10 @@ TICK_SIZE_RULES = {
     'RU': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 10吨/手
     'FU': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
     'BU': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
-    'L': {'tick_size': 5, 'tick_value': 50},       # 5元/吨 * 10吨/手
-    'PP': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 10吨/手
-    'MA': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手
-    'TA': {'tick_size': 2, 'tick_value': 20},      # 2元/吨 * 10吨/手
+    'L': {'tick_size': 5, 'tick_value': 25},       # 5元/吨 * 5吨/手（D2-B 复核：原 10吨 错）
+    'PP': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（D2-B 复核：原 10吨 错）
+    'MA': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（D2-B 复核：原 20吨 错，ME 换码链互证）
+    'TA': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（D2-B 复核：原 10吨 错）
 
     # 农产品
     'M': {'tick_size': 1, 'tick_value': 10},       # 1元/吨 * 10吨/手
@@ -542,7 +542,7 @@ TICK_SIZE_RULES = {
     'A': {'tick_size': 1, 'tick_value': 10},       # 1元/吨 * 10吨/手
     'SR': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
     'CF': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 5吨/手
-    'JD': {'tick_size': 1, 'tick_value': 10},      # 1元/500kg * 10手
+    'JD': {'tick_size': 1, 'tick_value': 10},      # 1元/500千克 * 5吨/手（=10×500kg，D2-B 复核乘数：原 10 错）
     'AP': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
     'LH': {'tick_size': 5, 'tick_value': 16},      # 5元/吨 * 16吨/手
 }
@@ -573,13 +573,13 @@ CONTRACT_SIZE_RULES = {
 
     # 贵金属
     'AU': 1000,   # 黄金：1000克/手
-    'AG': 10,     # 白银：10千克/手
+    'AG': 15,     # 白银：15千克/手（D2-B 复核：原 10 错，双源实锤）
 
     # 有色金属
     'CU': 5,      # 铜：5吨/手
     'AL': 5,      # 铝：5吨/手
     'ZN': 5,      # 锌：5吨/手
-    'PB': 25,     # 铅：25吨/手
+    'PB': 5,      # 铅：5吨/手（D2-B 复核：原 25 错，四源实锤）
     'NI': 1,      # 镍：1吨/手
     'SN': 1,      # 锡：1吨/手
     'AO': 20,     # 氧化铝：20吨/手
@@ -595,10 +595,10 @@ CONTRACT_SIZE_RULES = {
     'RU': 10,     # 橡胶：10吨/手
     'FU': 10,     # 燃料油：10吨/手
     'BU': 10,     # 沥青：10吨/手
-    'L': 10,      # 塑料：10吨/手
-    'PP': 10,     # PP：10吨/手
-    'MA': 20,     # 甲醇：20吨/手
-    'TA': 10,     # PTA：10吨/手
+    'L': 5,       # 塑料：5吨/手（D2-B 复核：原 10 错）
+    'PP': 5,      # PP：5吨/手（D2-B 复核：原 10 错）
+    'MA': 10,     # 甲醇：10吨/手（D2-B 复核：原 20 错，与 ME 旧码换码链互证）
+    'TA': 5,      # PTA：5吨/手（D2-B 复核：原 10 错）
 
     # 农产品
     'M': 10,      # 豆粕：10吨/手
@@ -608,7 +608,7 @@ CONTRACT_SIZE_RULES = {
     'A': 10,      # 大豆：10吨/手
     'SR': 10,     # 白糖：10吨/手
     'CF': 5,      # 棉花：5吨/手
-    'JD': 10,     # 鸡蛋：10手（500kg/手）
+    'JD': 5,      # 鸡蛋：5吨/手（D2-B 复核：原 10 错，六源实锤；报价单位元/500千克）
     'AP': 10,     # 苹果：10吨/手
     'LH': 16,     # 生猪：16吨/手
 

@@ -57,6 +57,30 @@ def test_known_multipliers():
     assert R.get_contract_size('OP601.SHF') == 40     # 胶版印刷纸 40吨/手
 
 
+def test_d2b_table_recheck_anchors():
+    """D2-B 表内复核锚点（2026-10-29 r search 多源交叉，≥2 源一致才改）。
+
+    修正 7 个原表错值：AG 15千克（双源）/ PB 5吨（四源）/ JD 5吨（六源）/
+    L·PP·TA 5吨（各 ≥5 源）/ MA 10吨（五源+ME 旧码换码链互证）。
+    """
+    assert R.get_contract_size('AG2506.SHF') == 15   # 白银 15千克/手（原 10 错）
+    assert R.get_contract_size('PB2506.SHF') == 5    # 铅 5吨/手（原 25 错）
+    assert R.get_contract_size('JD2509.DCE') == 5    # 鸡蛋 5吨/手（原 10 错）
+    assert R.get_contract_size('L2509.DCE') == 5     # 塑料 5吨/手（原 10 错）
+    assert R.get_contract_size('PP2509.DCE') == 5    # PP 5吨/手（原 10 错）
+    assert R.get_contract_size('TA509.CZCE') == 5    # PTA 5吨/手（原 10 错）
+    assert R.get_contract_size('MA509.CZCE') == 10   # 甲醇 10吨/手（原 20 错）
+    # 换码链修复后自洽：ME 旧码 == MA 现码
+    assert R.get_contract_size('ME509.CZCE') == R.get_contract_size('MA509.CZCE') == 10
+    # tick_value 与新乘数自洽（同源错误连带修正）
+    assert R.TICK_SIZE_RULES['AG']['tick_value'] == 15
+    assert R.TICK_SIZE_RULES['PB']['tick_value'] == 25
+    assert R.TICK_SIZE_RULES['L']['tick_value'] == 25
+    assert R.TICK_SIZE_RULES['TA']['tick_value'] == 10
+    # FU 维持 10（搜索 10:50 平分，2018 重上市合约常识支撑；官网一手复核留待办）
+    assert R.get_contract_size('FU2509.SHF') == 10
+
+
 def test_offtable_raises_with_guidance():
     """表外品种显式报错（携带品种代码与补录指引），替代静默默认 10。"""
     with pytest.raises(ValueError, match='ZZ.*未配置合约乘数'):
