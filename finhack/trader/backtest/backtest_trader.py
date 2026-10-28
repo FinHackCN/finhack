@@ -1303,13 +1303,23 @@ class PriceRelatedSlippage:
         try:
             current_time = context.get('current_dt', self.context.get('current_dt'))
             freq = self.context['settings']['freq']
-            
+
             # 获取最新价格
             quote_df = self.data_center.get_quotes([code], freq=freq, time=current_time, fields=['close'])
-            
-            if not quote_df.empty and code in quote_df.index:
-                return quote_df.loc[code, 'close']
-            
+
+            if not quote_df.empty:
+                # 【期货后缀兼容 2026-10-29】数据源 code 可能是交易所全称
+                # （ZN2611.SHFE）而策略用缩写（ZN2611.SHF）——直查 code in
+                # index 会恒 False → get_current_price 对期货全程 None
+                # （v7/px_diag 实锤）。改用撮合同款 _match_quote_symbols
+                # （base code 匹配），与 _get_last_price 行为一致。
+                if code in quote_df.index:
+                    return quote_df.loc[code, 'close']
+                from finhack.trader.backtest.engine.trade_center import _match_quote_symbols
+                matched = _match_quote_symbols(quote_df, [code])
+                if code in matched and matched[code].get('close'):
+                    return float(matched[code]['close'])
+
             return None
         except Exception as e:
             Log.logger.error(f"获取{code}价格失败: {e}")
