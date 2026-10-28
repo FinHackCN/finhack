@@ -32,6 +32,7 @@ case "${1:-all}" in
   v13a) run v13a market=cn_stock start_time=2024-06-03 end_time=2024-06-05 freq=1m strategy=v13a_1m_visibility cash=100000 ;;
   v13b) run v13b market=cn_stock start_time=2024-07-01 end_time=2024-07-20 freq=1d strategy=v13b_dividend cash=100000 ;;
   v14) run v14 market=cn_stock start_time=2024-01-10 end_time=2024-02-05 freq=1d strategy=v14_suspend cash=100000 ;;
+  v16) run v16 market=cn_fund start_time=2025-09-11 end_time=2025-09-11 freq=1m strategy=v16_lunch_break cash=100000 ;;
   v11a) run v11a market=cn_stock start_time=2024-06-11 end_time=2024-06-12 freq=1d strategy=v11a_query cash=100000 ;;
   v11b) run v11b market=cn_stock start_time=2024-06-11 end_time=2024-06-13 freq=1d strategy=v11b_buy cash=100000 ;;
   v11c) run v11c market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11c_sell cash=100000 ;;
@@ -56,6 +57,7 @@ case "${1:-all}" in
     run v13a market=cn_stock start_time=2024-06-03 end_time=2024-06-05 freq=1m strategy=v13a_1m_visibility cash=100000
     run v13b market=cn_stock start_time=2024-07-01 end_time=2024-07-20 freq=1d strategy=v13b_dividend cash=100000
     run v14 market=cn_stock start_time=2024-01-10 end_time=2024-02-05 freq=1d strategy=v14_suspend cash=100000
+    run v16 market=cn_fund start_time=2025-09-11 end_time=2025-09-11 freq=1m strategy=v16_lunch_break cash=100000
     ;;
   *) echo "unknown $1"; exit 1;;
 esac

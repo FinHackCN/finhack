@@ -1548,11 +1548,16 @@ class DataCenter:
     
 
 
-    def get_quotes(self, codes: Union[str, List[str]], freq: str = '1d',
+    def get_quotes(self, codes: Union[str, List[str]], freq: str = None,
                   time: datetime = None, fields: List[str] = None,
                   adj_type: str = 'none') -> pd.DataFrame:
         """获取指定时间点的行情数据
         【性能诊断】包裹计时
+
+        freq 缺省（None）= 当前回测频率【A2 修复 2026-10-29】——原默认 '1d'
+        导致 1m 回测中策略不传 freq 拿到日线 T-1 收盘价（v16 实锤：午休
+        12:00 查 510300 返回 09-10 的 1d close 4.538 而非分钟价）；显式
+        传入不受影响（撮合层/日终更新均显式传 freq，零漂移）。
 
         Args:
             codes: 股票代码或代码列表
@@ -1581,6 +1586,11 @@ class DataCenter:
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume']
 
+        # freq 缺省=回测频率（A2）
+        if freq is None:
+            freq = (self.context.get('settings', {}).get('freq')
+                    if self.context else None) or '1d'
+
         market = self._get_market_from_context()
 
         # 限制查询时间不超过回测当前时间
@@ -1602,9 +1612,15 @@ class DataCenter:
                 if price:
                     results[code] = {f: price[f] for f in fields if f in price}
                 else:
-                    # 精确分钟未命中，回退查找最近的历史分钟（向后10分钟）
+                    # 精确分钟未命中，回退查找最近的历史分钟。
+                    # 【A2 修复 2026-10-29】原窗口 10 分钟够不到午休场景（12:00
+                    # 查询距上午最后 bar 31 分钟）→ 回退失败落入「首根 fallback」
+                    # 返回开盘价（v16 实锤：12:00 返回 09:30 的 4.538 而非
+                    # 11:29 的 4.626）。扩大到 136 分钟覆盖 A 股午休（90min）
+                    # + 缓冲；dict.get O(1) 无性能顾虑。首根 fallback 保留
+                    # （crypto 00:00 无前日数据场景）。
                     found = False
-                    for offset in range(1, 11):
+                    for offset in range(1, 136):
                         prev_key = (time - pd.Timedelta(minutes=offset)).strftime('%Y-%m-%d %H:%M')
                         price = self._daily_price_dict.get((code, prev_key))
                         if price:
@@ -2337,6 +2353,11 @@ class DataCenter:
 
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume']
+
+        # freq 缺省=回测频率（A2）
+        if freq is None:
+            freq = (self.context.get('settings', {}).get('freq')
+                    if self.context else None) or '1d'
 
         market = self._get_market_from_context()
 
