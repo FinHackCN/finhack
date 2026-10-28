@@ -497,13 +497,13 @@ TICK_SIZE_RULES = {
     # 股指期货（0.2点）
     'IF': {'tick_size': 0.2, 'tick_value': 60},  # 0.2点 * 300元/点
     'IH': {'tick_size': 0.2, 'tick_value': 60},  # 0.2点 * 300元/点
-    'IC': {'tick_size': 0.2, 'tick_value': 100},  # 0.2点 * 200元/点
+    'IC': {'tick_size': 0.2, 'tick_value': 40},  # 0.2点 * 200元/点（D2-C 修正：原 100 与乘数 200 不自洽）
     'IM': {'tick_size': 0.2, 'tick_value': 200},  # 0.2点 * 1000元/点
 
     # 国债期货（0.005元）
     'T': {'tick_size': 0.005, 'tick_value': 50},   # 0.005元 * 10000元/点
     'TF': {'tick_size': 0.005, 'tick_value': 50},  # 0.005元 * 10000元/点
-    'TS': {'tick_size': 0.005, 'tick_value': 20},  # 0.005元 * 20000元/点
+    'TS': {'tick_size': 0.002, 'tick_value': 40},  # 0.002元 * 20000元/点（D2-C：现行值，中金所合约优化由 0.005 降至 0.002，六源公告；原表 0.005 为上市旧值）
     'TL': {'tick_size': 0.01, 'tick_value': 100},  # 0.01元 * 10000元/点
 
     # 贵金属
@@ -516,14 +516,14 @@ TICK_SIZE_RULES = {
     'ZN': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手
     'PB': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（D2-B 复核：乘数 25 错，实际 5）
     'NI': {'tick_size': 10, 'tick_value': 10},     # 10元/吨 * 1吨/手
-    'SN': {'tick_size': 10, 'tick_value': 50},     # 10元/吨 * 1吨/手
+    'SN': {'tick_size': 10, 'tick_value': 10},     # 10元/吨 * 1吨/手（D2-C 修正：原 50 与乘数 1 不自洽）
 
     # 黑色系
     'RB': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
     'HC': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
     'I': {'tick_size': 0.5, 'tick_value': 50},     # 0.5元/吨 * 100吨/手
     'J': {'tick_size': 0.5, 'tick_value': 50},     # 0.5元/吨 * 100吨/手
-    'JM': {'tick_size': 0.5, 'tick_value': 60},    # 0.5元/吨 * 60吨/手
+    'JM': {'tick_size': 0.5, 'tick_value': 30},    # 0.5元/吨 * 60吨/手（D2-C 修正：原 60 为旧乘数 120 时代遗留；源文「每波动1个价位对应盈亏30元」互证）
 
     # 能源化工
     'RU': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 10吨/手
@@ -541,13 +541,87 @@ TICK_SIZE_RULES = {
     'C': {'tick_size': 1, 'tick_value': 10},       # 1元/吨 * 10吨/手
     'A': {'tick_size': 1, 'tick_value': 10},       # 1元/吨 * 10吨/手
     'SR': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
-    'CF': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 5吨/手
+    'CF': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（D2-C 修正：原 50 与乘数 5 不自洽，旧乘数 10 遗留）
     'JD': {'tick_size': 1, 'tick_value': 10},      # 1元/500千克 * 5吨/手（=10×500kg，D2-B 复核乘数：原 10 错）
     'AP': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手
-    'LH': {'tick_size': 5, 'tick_value': 16},      # 5元/吨 * 16吨/手
+    'LH': {'tick_size': 5, 'tick_value': 80},      # 5元/吨 * 16吨/手（D2-C 修正：原 16 系误抄乘数；源文「波动一个点是80元」互证）
+
+    # ==== D2-C 补录（56 品种，源：r search 两轮交叉+定向验证，2026-10-29）====
+    # tick_value = tick_size × 合约乘数；JD 为鸡蛋 500千克报价特例
+
+    # SHFE 上期所
+    'AO': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（氧化铝）
+    'AD': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 10吨/手（铸造铝合金 2025-06）
+    'BR': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（丁二烯橡胶）
+    'OP': {'tick_size': 2, 'tick_value': 80},      # 2元/吨 * 40吨/手（胶版印刷纸 2025-09）
+    'SP': {'tick_size': 2, 'tick_value': 20},      # 2元/吨 * 10吨/手（纸浆）
+    'SS': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（不锈钢）
+    'WR': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（线材）
+
+    # INE 能源中心
+    'BC': {'tick_size': 10, 'tick_value': 50},     # 10元/吨 * 5吨/手（国际铜）
+    'EC': {'tick_size': 0.5, 'tick_value': 25},    # 0.5点 * 50元/点（集运指数欧线；INE 2026-01-16 修订、2026-05-11 起由 0.1 调至 0.5，五源公告；「跳动一下25元」互证）
+    'LU': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（低硫燃料油）
+    'NR': {'tick_size': 5, 'tick_value': 50},      # 5元/吨 * 10吨/手（20号胶）
+    'SC': {'tick_size': 0.1, 'tick_value': 100},   # 0.1元/桶 * 1000桶/手（原油）
+
+    # DCE 大商所
+    'B': {'tick_size': 1, 'tick_value': 10},       # 1元/吨 * 10吨/手（黄大豆2号）
+    'BB': {'tick_size': 0.05, 'tick_value': 25},   # 0.05元/张 * 500张/手（胶合板）
+    'BZ': {'tick_size': 1, 'tick_value': 30},      # 1元/吨 * 30吨/手（纯苯 2026）
+    'CS': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（玉米淀粉）
+    'EB': {'tick_size': 1, 'tick_value': 5},       # 1元/吨 * 5吨/手（苯乙烯）
+    'EG': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（乙二醇）
+    'FB': {'tick_size': 0.5, 'tick_value': 5},     # 0.5元/立方米 * 10立方米/手（纤维板；「跳一下5元」互证）
+    'LG': {'tick_size': 0.5, 'tick_value': 45},    # 0.5元/立方米 * 90立方米/手（原木 2024-11）
+    'PG': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（液化石油气）
+    'RR': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（粳米）
+    'V': {'tick_size': 1, 'tick_value': 5},        # 1元/吨 * 5吨/手（PVC；2019-03 调整前为 5元/吨，取现行）
+
+    # GFEX 广期所
+    'LC': {'tick_size': 20, 'tick_value': 20},     # 20元/吨 * 1吨/手（碳酸锂；广期所公告由 50 调至 20，「调整为20元/吨」三源）
+    'PD': {'tick_size': 0.05, 'tick_value': 50},   # 0.05元/克 * 1000克/手（钯 2025-11）
+    'PS': {'tick_size': 5, 'tick_value': 15},      # 5元/吨 * 3吨/手（多晶硅 2024-12）
+    'PT': {'tick_size': 0.05, 'tick_value': 50},   # 0.05元/克 * 1000克/手（铂 2025-11）
+    'SI': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（工业硅）
+
+    # CZCE 郑商所（现役）
+    'CJ': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（红枣）
+    'CY': {'tick_size': 5, 'tick_value': 25},      # 5元/吨 * 5吨/手（棉纱）
+    'FG': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（玻璃）
+    'OI': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（菜油；郑商所公告 2018-05-16 起由 2 调至 1）
+    'PF': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（短纤，六源）
+    'PL': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（丙烯 2026-07-22；郑商所合约文本双源）
+    'PK': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（花生）
+    'PM': {'tick_size': 1, 'tick_value': 50},      # 1元/吨 * 50吨/手（普麦）
+    'PR': {'tick_size': 2, 'tick_value': 30},      # 2元/吨 * 15吨/手（瓶片 2024-08）
+    'PX': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（对二甲苯 2023-09）
+    'RM': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（菜粕）
+    'RS': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（油菜籽）
+    'SA': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（纯碱）
+    'SF': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（硅铁）
+    'SH': {'tick_size': 1, 'tick_value': 30},      # 1元/吨 * 30吨/手（烧碱，干吨）
+    'SM': {'tick_size': 2, 'tick_value': 10},      # 2元/吨 * 5吨/手（锰硅）
+    'UR': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（尿素）
+    'WH': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（强麦）
+    'ZC': {'tick_size': 0.2, 'tick_value': 40},    # 0.2元/吨 * 200吨/手（动力煤）
+
+    # CZCE 郑商所（历史/换码；换码≠tick 继承，各取当时代约本）
+    'ER': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（早籼稻旧码 2009-2013）
+    'JR': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（粳稻 2012-2015）
+    'LR': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（晚籼稻 2012-2015）
+    'ME': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（甲醇旧码，=MA 同值）
+    'RI': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（早籼稻 ER 换码）
+    'RO': {'tick_size': 2, 'tick_value': 20},      # 2元/吨 * 10吨/手（菜油旧码 2007-2013；2007 上市约本 2 元/吨一手报道实证，与 OI 现行 1 不同时代）
+    'TC': {'tick_size': 0.2, 'tick_value': 40},    # 0.2元/吨 * 200吨/手（动力煤旧码，=ZC 同值）
+    'WS': {'tick_size': 1, 'tick_value': 20},      # 1元/吨 * 20吨/手（强麦旧码，=WH 同值）
+    'WT': {'tick_size': 1, 'tick_value': 10},      # 1元/吨 * 10吨/手（硬麦 2005-2012）
 }
 
 # 默认Tick Size（未定义的品种使用默认值）
+# D2-C 注（2026-10-29）：TICK_SIZE_RULES 已覆盖全部 94 数据集品种；本默认仅作
+# 未来新品种过渡兑底——tick 影响面=滑点取整/涨跌停取整/限价校验，错值影响
+# 粒度而非账目量纲，故不採乘数同款硬拦截；新品种应尽快补录权威 tick。
 DEFAULT_TICK_SIZE = {
     'metal': 10,
     'energy': 1,

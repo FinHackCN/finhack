@@ -152,3 +152,66 @@ def test_get_market_info_offtable_degrades():
     assert info['contract_size'] is None
     # 表内品种照常
     assert adapter.get_market_info('SC2606.INE')['contract_size'] == 1000
+
+
+# ==== D2-C：最小变动价位（tick）表补全 + tick_value 自洽（2026-10-29）====
+
+# 鸡蛋报价单位 1元/500千克：tick_value=10 是换算特例（1元/500kg × 5吨=10×500kg）
+JD_TICK_VALUE_SPECIAL = 10
+
+
+def test_tick_table_covers_all_multipliers():
+    """tick 表覆盖乘数表全部品种（GN 无乘数不在内）——新品种补乘数时本测试提醒同步补 tick。"""
+    missing = [p for p in R.CONTRACT_SIZE_RULES if p not in R.TICK_SIZE_RULES]
+    assert missing == [], f"品种缺 tick 配置: {missing}"
+
+
+def test_tick_value_self_consistent():
+    """tick_value 必须等于 tick_size × 合约乘数（JD 500千克报价特例除外）。
+
+    D2-C 修正前 6 处不自洽（旧乘数时代遗留/误抄）：IC/TS/SN/JM/CF/LH。
+    """
+    for product, entry in R.TICK_SIZE_RULES.items():
+        expected = entry['tick_size'] * R.CONTRACT_SIZE_RULES[product]
+        if product == 'JD':
+            expected = JD_TICK_VALUE_SPECIAL
+        assert entry['tick_value'] == pytest.approx(expected), (
+            f"{product}: tick_value={entry['tick_value']} != tick×size={expected}")
+
+
+def test_tick_size_d2c_anchors():
+    """D2-C 定案锚点（来源见 TICK_SIZE_RULES 注释：r search 两轮交叉+官方修订公告）。"""
+    # EC 集运指数：INE 2026-05-11 起 0.1→0.5 点（五源公告，「跳动一下25元」互证）
+    assert R.get_tick_size('EC2506.INE') == 0.5
+    assert R.get_tick_value('EC2506.INE') == 25
+    # TS 2年期国债：中金所合约优化 0.005→0.002（现行值，原表为上市旧值）
+    assert R.get_tick_size('TS2509.CFFEX') == 0.002
+    assert R.get_tick_value('TS2509.CFFEX') == 40
+    # LC 碳酸锂：广期所公告 50→20
+    assert R.get_tick_size('LC601.GFEX') == 20
+    # OI 菜油 2018-05-16 起 2→1；RO 旧码时代约本 2（换码≠tick 继承）
+    assert R.get_tick_size('OI509.CZCE') == 1
+    assert R.get_tick_size('RO309.CZCE') == 2
+    # V PVC 现行 1（2019-03 前 5）；V→tick_value=1×5=5
+    assert R.get_tick_size('V509.DCE') == 1
+    assert R.get_tick_value('V509.DCE') == 5
+    # D2-C 修正的 6 处 tick_value
+    assert R.get_tick_value('IC2506.CFFEX') == 40    # 原 100 不自洽
+    assert R.get_tick_value('SN509.SHF') == 10       # 原 50 不自洽
+    assert R.get_tick_value('JM509.DCE') == 30       # 原 60 旧乘数遗留；「盈亏30元」互证
+    assert R.get_tick_value('CF509.CZCE') == 25      # 原 50 不自洽
+    assert R.get_tick_value('LH509.DCE') == 80       # 原 16 误抄乘数；「一个点80元」互证
+    # 典型补录值
+    assert R.get_tick_size('SC2606.INE') == 0.1      # 原油 0.1元/桶
+    assert R.get_tick_size('BB509.DCE') == 0.05      # 胶合板 0.05元/张
+    assert R.get_tick_size('FB509.DCE') == 0.5       # 纤维板 0.5元/立方米
+    assert R.get_tick_size('PL610.CZCE') == 1        # 丙烯（郑商所合约文本双源）
+    assert R.get_tick_size('WT209.CZCE') == 1        # 硬麦
+
+
+def test_tick_size_offtable_uses_type_default():
+    """表外品种 tick 走分类型默认（不炸）——D2-C 决策：tick 错值影响粒度非账目量纲，
+    且 94 数据集品种已全覆盖，默认仅作未来新品种过渡兜底（与乘数硬拦截策略的
+    差异理由见 DEFAULT_TICK_SIZE 注释）。"""
+    # ZZ 表外（不在前缀映射，CZCE 后缀归 czce → agricultural）：分类型默认 1
+    assert R.get_tick_size('ZZ2509.CZCE') == 1
