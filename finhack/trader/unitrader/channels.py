@@ -302,9 +302,150 @@ class PaperChannel(ExecutionChannel):
         self.market_value = float(mv)
 
 
+# ============================================================
+# unitrader HTTP 通道：直连 unitrader 服务 REST API（方案 B，2026-10-29 实测落地）
+# ============================================================
+
+class UnitraderHTTPChannel(ExecutionChannel):
+    """直连 unitrader 服务（http://host:port）的实盘/模拟执行通道。
+
+    实测依据（2026-10-29 binance_spot 通道 1 USDT 全流程闭环）：
+    - POST /api/v1/orders 下单（请求体 OrderRequest：adapter_id/symbol/side/
+      order_type/volume/price/position_effect/client_order_id）
+    - POST /api/v1/orders/cancel 撤单；GET /api/v1/accounts/{adapter_id}
+      [/positions|/orders|/trades] 查询
+    - 已知数据缺口（对接层已处理/绕开）：avg_fill_price 恒 0.0（以 get_trades
+      的成交价为准）；错误响应 {error_code:500,...} 结构；NOTIONAL/LOT_SIZE
+      过滤器在交易所侧拒单（错误透传）
+    - 代理/连接由 unitrader 服务侧负责（binance 链路 socks5h 间歇性 40%
+      成功率需服务侧重试 ≥10 次——adapter_retry 配置）
+    """
+
+    name = 'http'
+
+    def __init__(self, base_url: str = 'http://localhost:8000',
+                 adapter_id: str = '', timeout: float = 15.0):
+        import requests
+        self._requests = requests
+        self.base_url = base_url.rstrip('/')
+        self.adapter_id = adapter_id
+        self.timeout = timeout
+        self._cb: Optional[Callable] = None
+
+    # ---- 连接与订阅 ----
+    def connect(self, config: Dict[str, Any]) -> None:
+        cfg = config or {}
+        self.base_url = cfg.get('base_url', self.base_url).rstrip('/')
+        self.adapter_id = cfg.get('adapter_id', self.adapter_id)
+        r = self._requests.get(f"{self.base_url}/api/v1/adapters",
+                               timeout=self.timeout)
+        r.raise_for_status()
+        adapters = {a['id']: a for a in r.json().get('adapters', [])}
+        info = adapters.get(self.adapter_id)
+        if info is None:
+            raise ChannelNotAvailable(
+                f"适配器 {self.adapter_id!r} 不在 unitrader 服务 "
+                f"({self.base_url}) 的已加载列表；可用: {sorted(adapters)}")
+        if not info.get('connected'):
+            raise ChannelNotAvailable(
+                f"适配器 {self.adapter_id} 未连接（connected=false）")
+
+    def subscribe_market(self, codes, freq='1d') -> None:
+        pass  # 行情回放走 finhack 数据底座（Mode C：unitrader 只做执行域）
+
+    # ---- 交易 ----
+    def place_order(self, symbol: str, side: str, volume: float,
+                    price: Optional[float] = None,
+                    order_type: str = 'MARKET',
+                    position_effect: Optional[str] = None,
+                    client_order_id: Optional[str] = None,
+                    **kw) -> Optional[str]:
+        side_u, pe = map_side(side)
+        if position_effect is not None:
+            pe = str(getattr(position_effect, 'value', position_effect)).upper()
+        ot = str(order_type).upper()
+        if ot == 'MARKET' and price is not None:
+            ot = 'LIMIT'
+        body = {'adapter_id': self.adapter_id, 'symbol': symbol,
+                'side': side_u, 'order_type': ot,
+                'volume': float(abs(volume))}
+        if price is not None:
+            body['price'] = float(price)
+        if pe:
+            body['position_effect'] = pe
+        if client_order_id:
+            body['client_order_id'] = client_order_id
+        r = self._requests.post(f"{self.base_url}/api/v1/orders",
+                                json=body, timeout=self.timeout)
+        data = r.json() if r.headers.get('content-type', '').startswith('application/json') else {}
+        if r.status_code != 200 or data.get('error_code'):
+            # 交易所/服务侧错误透传（含 NOTIONAL/LOT_SIZE 过滤器拒单）
+            raise RuntimeError(f"[ut-http] 下单失败: {data.get('error_details') or r.text[:200]}")
+        oid = data.get('order_id')
+        if self._cb:
+            self._cb('on_order_update', data)
+        return oid
+
+    def cancel_order(self, order_id: str) -> bool:
+        r = self._requests.post(f"{self.base_url}/api/v1/orders/cancel",
+                                json={'adapter_id': self.adapter_id,
+                                      'order_id': order_id},
+                                timeout=self.timeout)
+        return bool(r.json().get('success'))
+
+    def get_order_status(self, order_id: str) -> Dict[str, Any]:
+        """查单。注意：默认读 Redis 缓存（30s 刷新）——新挂单最长 30s 盲窗
+        （实测复现：挂单后立即查 NOT_FOUND）；refresh=True 强制回源但会
+        走 binance 链路（间歇性 40% 成功率，易超时）。"""
+        r = self._requests.get(
+            f"{self.base_url}/api/v1/accounts/{self.adapter_id}/orders",
+            params={'refresh': 'true', 'limit': 200},
+            timeout=self.timeout)
+        r.raise_for_status()
+        for o in r.json().get('orders', []):
+            if str(o.get('order_id')) == str(order_id):
+                return {'status': o.get('status'),
+                        'volume': o.get('volume'),
+                        'filled_volume': o.get('filled_volume'),
+                        'avg_fill_price': o.get('avg_fill_price') or 0.0}
+        return {'status': 'NOT_FOUND'}
+
+    # ---- 账户 ----
+    def get_positions(self) -> List[Dict[str, Any]]:
+        r = self._requests.get(
+            f"{self.base_url}/api/v1/accounts/{self.adapter_id}/positions",
+            timeout=self.timeout)
+        r.raise_for_status()
+        out = []
+        for p in r.json().get('positions', []):
+            out.append({'symbol': p.get('symbol'), 'volume': p.get('volume'),
+                        'available': p.get('available_volume'),
+                        'cost_price': p.get('cost_price'),
+                        'position_side': p.get('position_side'),
+                        'market_value': p.get('market_value')})
+        return out
+
+    def get_account(self) -> Dict[str, Any]:
+        r = self._requests.get(
+            f"{self.base_url}/api/v1/accounts/{self.adapter_id}",
+            timeout=self.timeout)
+        r.raise_for_status()
+        a = r.json()
+        return {'cash': a.get('cash_available'),
+                'available': a.get('cash_available'),
+                'market_value': a.get('market_value'),
+                'total': a.get('total_assets'),
+                'currency': a.get('currency')}
+
+    def on_event(self, kind: str, payload: Dict[str, Any]) -> None:
+        if self._cb:
+            self._cb(kind, payload)
+
+
 # 通道注册表（--vendor=unitrader channel=<name>）
 CHANNELS: Dict[str, type] = {
     'paper': PaperChannel,
+    'http': UnitraderHTTPChannel,
     'qmt': QmtChannel,
     'ctp': CtpChannel,
     'binance': BinanceChannel,

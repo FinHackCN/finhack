@@ -140,3 +140,92 @@ class TestPlaceOrderNewSignature:
         oid2 = ch.place_order('X', 'BUY', 1, client_order_id='dup')
         assert oid1 != oid2
         assert ch.get_order_status(oid1)['volume'] == 1
+
+
+class TestUnitraderHTTPChannel:
+    """HTTP 通道（方案 B）——mock requests 层，语义对齐 2026-10-29 binance 实测。"""
+
+    def _mk(self, monkeypatch, responses):
+        """responses: {('GET'|'POST', url_suffix): (status, json_body)}"""
+        from finhack.trader.unitrader import channels as M
+        calls = []
+
+        class _Resp:
+            def __init__(self, status, body):
+                self.status_code = status
+                self._body = body
+                self.headers = {'content-type': 'application/json'}
+                self.text = str(body)
+            def json(self):
+                return self._body
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+        class _Req:
+            def get(self, url, timeout=None, params=None):
+                calls.append(('GET', url.split('/api/v1/')[-1].split('?')[0], params))
+                key = ('GET', url.split('/api/v1/')[-1].split('?')[0])
+                if key in responses:
+                    s, b = responses[key]
+                    return _Resp(s, b)
+                return _Resp(200, {})
+            def post(self, url, json=None, timeout=None):
+                suffix = url.split('/api/v1/')[-1]
+                calls.append(('POST', suffix, json))
+                key = ('POST', suffix)
+                if key in responses:
+                    s, b = responses[key]
+                    return _Resp(s, b)
+                return _Resp(200, {})
+
+        ch = M.UnitraderHTTPChannel(base_url='http://x:1', adapter_id='a1')
+        monkeypatch.setattr(ch, '_requests', _Req())
+        return ch, calls
+
+    def test_connect_ok(self, monkeypatch):
+        ch, _ = self._mk(monkeypatch, {
+            ('GET', 'adapters'): (200, {'adapters': [
+                {'id': 'a1', 'connected': True}]})})
+        ch.connect({})
+
+    def test_connect_unknown_adapter(self, monkeypatch):
+        ch, _ = self._mk(monkeypatch, {
+            ('GET', 'adapters'): (200, {'adapters': [
+                {'id': 'other', 'connected': True}]})})
+        from finhack.trader.unitrader.channels import ChannelNotAvailable
+        with pytest.raises(ChannelNotAvailable, match='不在 unitrader 服务'):
+            ch.connect({})
+
+    def test_place_order_maps_side_and_sends_body(self, monkeypatch):
+        ch, calls = self._mk(monkeypatch, {
+            ('POST', 'orders'): (200, {'order_id': 'B-1', 'status': 'NEW'})})
+        oid = ch.place_order('DOGEUSDT', 'SHORT_OPEN', 17, price=0.06)
+        assert oid == 'B-1'
+        body = calls[-1][2]
+        assert body['side'] == 'SELL' and body['position_effect'] == 'OPEN'
+        assert body['order_type'] == 'LIMIT' and body['volume'] == 17.0
+
+    def test_place_order_error_passthrough(self, monkeypatch):
+        ch, _ = self._mk(monkeypatch, {
+            ('POST', 'orders'): (500, {'error_code': 500,
+                                       'error_details': 'NOTIONAL 拒单'})})
+        with pytest.raises(RuntimeError, match='NOTIONAL'):
+            ch.place_order('X', 'BUY', 1, price=0.5)
+
+    def test_get_order_status_refresh_and_match(self, monkeypatch):
+        ch, _ = self._mk(monkeypatch, {
+            ('GET', 'accounts/a1/orders'): (200, {'orders': [
+                {'order_id': 'B-9', 'status': 'NEW', 'volume': 17,
+                 'filled_volume': 0, 'avg_fill_price': 0.0}]})})
+        st = ch.get_order_status('B-9')
+        assert st['status'] == 'NEW'
+        assert ch.get_order_status('nope')['status'] == 'NOT_FOUND'
+
+    def test_account_field_mapping(self, monkeypatch):
+        ch, _ = self._mk(monkeypatch, {
+            ('GET', 'accounts/a1'): (200, {
+                'cash_available': 142.31, 'total_assets': 160.82,
+                'market_value': 18.5, 'currency': 'USDT'})})
+        a = ch.get_account()
+        assert a['cash'] == 142.31 and a['total'] == 160.82
