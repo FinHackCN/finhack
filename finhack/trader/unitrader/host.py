@@ -237,25 +237,41 @@ class UnitraderHost:
             days = [d for d in days if str(d) <= end_time[:10]]
         return days
 
-    # 下单（channel 转发）
-    def place_order(self, adapter_id, symbol, side, order_type, volume, price=None, **kw):
-        return self.channel.place_order(symbol, getattr(side, 'value', side),
-                                        volume, price)
+    # 下单（channel 转发；签名对齐 unitrader BaseAdapter，side 经通道 map_side 归一）
+    def place_order(self, adapter_id, symbol, side, order_type, volume, price=None,
+                    position_effect=None, client_order_id=None, **kw):
+        return self.channel.place_order(symbol, getattr(side, 'value', side), volume,
+                                        price,
+                                        order_type=str(getattr(order_type, 'value', order_type or 'MARKET')).upper(),
+                                        position_effect=position_effect,
+                                        client_order_id=client_order_id)
 
     def cancel_order(self, order_id, **kw):
         return self.channel.cancel_order(order_id)
 
     def order_buy(self, context, symbol, volume, price=None, **kw):
-        return self.channel.place_order(symbol, 'BUY', volume, price)
+        return self.channel.place_order(symbol, 'BUY', volume, price,
+                                        client_order_id=kw.get('client_order_id'))
 
     def order_sell(self, context, symbol, volume, price=None, **kw):
-        return self.channel.place_order(symbol, 'SELL', volume, price)
+        return self.channel.place_order(symbol, 'SELL', volume, price,
+                                        client_order_id=kw.get('client_order_id'))
 
     def order_short(self, context, symbol, volume, price=None, **kw):
-        raise NotImplementedError("[ut-host] 做空通道待实装（期货/永续）")
+        # finhack SHORT_OPEN → unitrader SELL+OPEN（channels.map_side 归一；
+        # paper 股票语义无券拒单，实盘期货/永续通道接通后生效）
+        return self.channel.place_order(symbol, 'SHORT_OPEN', volume, price)
 
     def close_short(self, context, symbol, volume=None, price=None, **kw):
-        raise NotImplementedError("[ut-host] 做空通道待实装")
+        # SHORT_CLOSE → BUY+CLOSE；缺省全平需通道提供 position_side=SHORT 持仓
+        vol = volume
+        if vol is None:
+            for p in self.channel.get_positions():
+                if p.get('symbol') == symbol and str(p.get('position_side', '')).upper() == 'SHORT':
+                    vol = p['volume']
+        if not vol:
+            raise ValueError("[ut-host] close_short 需显式 volume（或通道提供 position_side=SHORT 持仓）")
+        return self.channel.place_order(symbol, 'SHORT_CLOSE', vol, price)
 
     def close_long(self, context, symbol, volume=None, price=None, **kw):
         vol = volume

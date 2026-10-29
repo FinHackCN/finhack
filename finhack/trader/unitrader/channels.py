@@ -21,6 +21,30 @@ class ChannelNotAvailable(RuntimeError):
     """通道 SDK 未安装或未配置凭证（接口层兼容验证阶段的预期行为）。"""
 
 
+def map_side(side) -> tuple:
+    """finhack Side（四值混合编码）→ unitrader (side, position_effect) 正交分解。
+
+    两侧编码差异（2026-10-29 对 /data/code/unitrader 实码比对，详见
+    artifacts/unitrader-interface-compat.md）：
+      finhack:   BUY/SELL/SHORT_OPEN/SHORT_CLOSE（方向+开平混合一个枚举）
+      unitrader: Side(BUY/SELL) × PositionEffect(OPEN/CLOSE/CLOSETODAY/CLOSEYESTERDAY)
+    映射四规则（无信息损失；平今 CLOSETODAY/平昨细分由通道层按交易所规则补充，
+    如上期所平今免费品种）：
+      BUY → (BUY, OPEN)；SELL → (SELL, CLOSE)
+      SHORT_OPEN → (SELL, OPEN)；SHORT_CLOSE → (BUY, CLOSE)
+    """
+    s = str(getattr(side, 'value', side)).upper()
+    if s == 'BUY':
+        return 'BUY', 'OPEN'
+    if s == 'SELL':
+        return 'SELL', 'CLOSE'
+    if s == 'SHORT_OPEN':
+        return 'SELL', 'OPEN'
+    if s == 'SHORT_CLOSE':
+        return 'BUY', 'CLOSE'
+    raise ValueError(f"未知 side: {side!r}（期望 BUY/SELL/SHORT_OPEN/SHORT_CLOSE）")
+
+
 class ExecutionChannel(ABC):
     """实盘/模拟执行通道接口（六域能力）。
 
@@ -43,8 +67,22 @@ class ExecutionChannel(ABC):
     # ---- 交易 ----
     @abstractmethod
     def place_order(self, symbol: str, side: str, volume: float,
-                    price: Optional[float] = None, **kw) -> Optional[str]:
-        """下单（price=None 市价）；返回通道侧 order_id。"""
+                    price: Optional[float] = None,
+                    order_type: str = 'MARKET',
+                    position_effect: Optional[str] = None,
+                    client_order_id: Optional[str] = None,
+                    **kw) -> Optional[str]:
+        """下单，返回通道侧 order_id。
+
+        签名对齐 unitrader BaseAdapter.place_order（2026-10-29 实码比对）：
+        - side 接受 finhack 四值（BUY/SELL/SHORT_OPEN/SHORT_CLOSE），
+          实现方经 map_side() 归一为 unitrader (side, position_effect)；
+        - order_type 显式化（LIMIT/MARKET/BEST_PRICE/FIVE_LEVEL_PRICE，
+          与 unitrader OrderType 枚举同名同义；price 给定且未显式指定时
+          默认 LIMIT）；
+        - position_effect 显式开平仓（None 时由 side 映射推导）；
+        - client_order_id 幂等键（透传至 unitrader；None 时通道自生成）。
+        """
 
     @abstractmethod
     def cancel_order(self, order_id: str) -> bool:
@@ -84,7 +122,8 @@ class _StubChannel(ExecutionChannel):
     def subscribe_market(self, codes, freq='1d'):
         raise ChannelNotAvailable(f"通道 {self.name} 未实装")
 
-    def place_order(self, symbol, side, volume, price=None, **kw):
+    def place_order(self, symbol, side, volume, price=None, order_type='MARKET',
+                    position_effect=None, client_order_id=None, **kw):
         raise ChannelNotAvailable(f"通道 {self.name} 未实装")
 
     def cancel_order(self, order_id):
@@ -155,7 +194,20 @@ class PaperChannel(ExecutionChannel):
 
     # ---- 交易 ----
     def place_order(self, symbol: str, side: str, volume: float,
-                    price: Optional[float] = None, **kw) -> Optional[str]:
+                    price: Optional[float] = None,
+                    order_type: str = 'MARKET',
+                    position_effect: Optional[str] = None,
+                    client_order_id: Optional[str] = None,
+                    **kw) -> Optional[str]:
+        # finhack 四值 side → unitrader 正交分解归一（SHORT_OPEN→SELL+OPEN 等）。
+        # paper 为股票语义：SHORT_OPEN 归一为 SELL 后走持仓校验（无券拒单），
+        # 与「无融券的实盘账户」同语义；期货空仓账本待期货通道实装。
+        side_u, pe = map_side(side)
+        if position_effect is not None:
+            pe = str(getattr(position_effect, 'value', position_effect)).upper()
+        ot = str(order_type).upper()
+        if ot == 'MARKET' and price is not None:
+            ot = 'LIMIT'  # 带价默认限价（与 unitrader 限价单必填 price 对齐）
         vol = abs(float(volume))
         if vol <= 0:
             return None
@@ -163,14 +215,18 @@ class PaperChannel(ExecutionChannel):
         if px <= 0:
             return None  # 无行情快照（与实盘「行情未就绪拒单」同语义）
         self._order_seq += 1
-        oid = f"ut-{self._order_seq:06d}"
+        oid = client_order_id or f"ut-{self._order_seq:06d}"
+        if oid in self.orders:
+            self._order_seq += 1
+            oid = f"ut-{self._order_seq:06d}"  # 幂等键冲突时退自生成（不覆盖既有单）
         cost = px * vol
         # 前端校验：买入需资金、卖出需持仓（与实盘通道一致）
-        side_u = str(side).upper()
         base = symbol.split('_')[0]
         if side_u == 'BUY' and cost > self.available + 1e-9:
             self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
                                 'volume': vol, 'price': px, 'status': 'REJECTED',
+                                'position_effect': pe, 'order_type': ot,
+                                'client_order_id': client_order_id,
                                 'reason': '资金不足'}
             return oid
         if side_u == 'SELL':
@@ -178,10 +234,14 @@ class PaperChannel(ExecutionChannel):
             if not pos or pos['available'] < vol - 1e-9:
                 self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
                                     'volume': vol, 'price': px, 'status': 'REJECTED',
+                                    'position_effect': pe, 'order_type': ot,
+                                    'client_order_id': client_order_id,
                                     'reason': '持仓不足'}
                 return oid
         self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
-                            'volume': vol, 'price': px, 'status': 'FILLED'}
+                            'volume': vol, 'price': px, 'status': 'FILLED',
+                            'position_effect': pe, 'order_type': ot,
+                            'client_order_id': client_order_id}
         self._settle(oid, symbol, side_u, vol, px)
         return oid
 
