@@ -227,14 +227,18 @@ LOT_SIZE_VERSIONS = [
     {
         'version': 'v20190722_star',
         'effective_date': date(2019, 7, 22),
-        'description': '科创板200股起买，1股递增',
+        'description': '科创ETF(588xxx)：申报单位100份整数倍（与主板ETF一致）',
+        # 2026-10-30 修正：本表为 ETF 专用规则表——原值(200股起/1股递增)是从科创板
+        # 股票(688xxx)规则误抄；上交所 ETF（含科创ETF）二级市场申报单位均为100份
+        # 或其整数倍。实测触发路径：buyhold_top 组合 588000.SH 买 100 份被拒
+        # （multi_asset_matrix 冒烟）。零测试锚定旧值、零既有策略成交 588 系。
         'rules': {
             'star_market': {
-                'min_buy': 200,
-                'buy_increment': 1,  # 1股递增
+                'min_buy': 100,
+                'buy_increment': 100,  # 100份整数倍
                 'sell_allow_fractional': True,
                 'sell_min': 1,
-                'sell_below_min_buy': True,  # 卖出可低于200股
+                'sell_below_min_buy': True,
             }
         }
     },

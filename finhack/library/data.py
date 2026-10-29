@@ -2282,15 +2282,29 @@ class DataInterface:
                     stk_bo_rate = row.get('stk_bo_rate', 0)
                     stk_co_rate = row.get('stk_co_rate', 0)
                     cash_div = row.get('cash_div', 0)
+                    stk_div = row.get('stk_div', None)
 
                     # 跳过没有任何公司行为的记录
-                    if pd.isna(stk_bo_rate) and pd.isna(stk_co_rate) and pd.isna(cash_div):
+                    if pd.isna(stk_bo_rate) and pd.isna(stk_co_rate) and pd.isna(cash_div) \
+                            and (stk_div is None or pd.isna(stk_div)):
                         continue
 
+                    # 2026-10-30 修复（v17 探针实锤）：split_ratio 取 stk_div
+                    # （送转合计：送股+转增都扩股本）——原映射只取 stk_bo_rate
+                    # （纯送股），转增型分配（002984.SZ 2024-04-19：stk_div=0.4/
+                    # bo 空/co=0.4）的股本扩张在数据层整条丢失（split_ratio=0 →
+                    # 事件退化为纯现金分红）。stk_div 缺失时回退 bo+co 合计。
+                    _stk_div = float(stk_div) if stk_div is not None and not pd.isna(stk_div) and str(stk_div).strip() != '' else None
+                    if _stk_div and _stk_div > 0:
+                        _split = _stk_div
+                    else:
+                        _bo = float(stk_bo_rate) if pd.notna(stk_bo_rate) else 0
+                        _co = float(stk_co_rate) if pd.notna(stk_co_rate) else 0
+                        _split = _bo + _co
                     action = {
                         'symbol': row.get('code', ''),
                         'action_date': date_str,
-                        'split_ratio': float(stk_bo_rate) if pd.notna(stk_bo_rate) else 0,
+                        'split_ratio': _split,
                         'dividend_ratio': float(cash_div) if pd.notna(cash_div) else 0,
                         'transfer_ratio': float(stk_co_rate) if pd.notna(stk_co_rate) else 0,
                         'record_date': row.get('record_date', ''),

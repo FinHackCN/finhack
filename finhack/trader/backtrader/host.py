@@ -110,6 +110,23 @@ class BacktraderHost:
             print(f"[bt-host] DataCenter 不可用（{type(e).__name__}: {e}），回退 parquet 直读", flush=True)
         if df is None or (hasattr(df, 'empty') and df.empty):
             df = self._load_klines_parquet(codes, start_override=warmup_start)
+        # 部分覆盖补齐（2026-10-30 多标的矩阵实证）：parquet 年度文件存在但其
+        # code 覆盖不含全部请求 codes（cn_index 2023：930903.CSI 只在 timebased，
+        # 不在 codebased parquet——df 非空故 L113 全空回退不触发）→ 对缺失
+        # codes 单独走第三级 timebased 补齐合并。全空路径保持不变。
+        cl0 = [codes] if isinstance(codes, str) else (list(codes) if codes else [])
+        if cl0 and df is not None and hasattr(df, 'index') and not df.empty:
+            names = getattr(df.index, 'names', None) or []
+            have = set(df.index.get_level_values('code').unique()) \
+                if 'code' in names else set(df['code'].unique()) if 'code' in getattr(df, 'columns', []) else set()
+            missing = [c for c in cl0 if c not in have]
+            if missing:
+                extra = self._load_klines_timebased(missing, start_override=warmup_start)
+                if extra is not None and not extra.empty:
+                    df = pd.concat([df.reset_index() if names else df,
+                                    extra.reset_index() if getattr(extra.index, 'names', None)
+                                    else extra], ignore_index=True)
+                    df = df.set_index(['time', 'code']).sort_index()
         if (df is None or (hasattr(df, 'empty') and df.empty)) and codes:
             # 第三级回退：timebased 日文件——codebased parquet 存在但 code 不覆盖时
             # （cn_index 实证：tushare 源有 000905.SH 而 codebuilt parquet 189 codes 无）

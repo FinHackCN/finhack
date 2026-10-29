@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""multi_asset_matrix.py — 多标的组合覆盖矩阵（2026-10-30 补缺：每用例 ≥10 标的）。
+
+背景：cross_matrix 39 用例全部单标的；用户全面覆盖标准=每回测至少 10 个标的。
+本矩阵补三类缺口：
+  G1 多标的组合：11 市场×1d + 7 市场×1m，每用例 10 标的（成交额 top，稳定币滤除）
+  G2 1m 跨月窗口：7 市场（hk 1m 数据 9 月底空洞跳过——记档）
+  G3 国庆窗口：cn 系 4 市场 2023 双节窗 + cn_future 2025 国庆窗（此前全矩阵零覆盖）
+引擎：native（基线）+ backtrader 对账（复用 cross_matrix 基础设施）。
+用法：python tests/vendor_pipeline/multi_asset_matrix.py [--out DIR] [--only 1d,1m,national]
+"""
+from __future__ import annotations
+import argparse, json, os, sys, traceback
+
+sys.path.insert(0, os.path.dirname(__file__))
+from cross_matrix import run_native, run_bt, compare  # noqa: E402
+
+# (tag, market, freq, strategy, start, end, account, cash)
+CASES = [
+    # ---- G1a: 1d 10 标的组合（11 市场，跨月主窗）----
+    ('top10_cn_stock_1d',      'cn_stock', '1d', 'buyhold_top', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
+    ('top10_cn_fund_1d',       'cn_fund', '1d', 'buyhold_top', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
+    ('top10_cn_future_1d',     'cn_future', '1d', 'buyhold_top', '2026-01-01', '2026-03-31', 'futures', 10_000_000),
+    ('top10_cn_index_1d',      'cn_index', '1d', 'buyhold_top', '2018-04-01', '2018-06-30', 'stock', 1_000_000),
+    ('top10_cn_cb_1d',         'cn_cb', '1d', 'buyhold_top', '2018-02-01', '2018-04-30', 'stock', 1_000_000),
+    ('top10_hk_stock_1d',      'hk_stock', '1d', 'buyhold_top', '2017-08-01', '2017-10-31', 'stock', 1_000_000),
+    ('top10_us_stock_1d',      'us_stock', '1d', 'buyhold_top', '2020-10-01', '2020-12-31', 'stock', 1_000_000),
+    ('top10_cryptospot_1d',    'global_cryptospot', '1d', 'buyhold_top', '2024-04-01', '2024-06-30', 'stock', 1_000_000),
+    ('top10_cryptoswap_1d',    'global_cryptoswap', '1d', 'buyhold_top', '2024-04-01', '2024-06-30', 'stock', 1_000_000),
+    ('top10_fx_1d',            'global_fx', '1d', 'buyhold_top', '2018-03-01', '2018-05-31', 'stock', 1_000_000),
+    # ---- G1b+G2: 1m 10 标的组合（7 市场，跨月窗）----
+    ('top10_cn_stock_1m',      'cn_stock', '1m', 'buyhold_top_1m', '2024-06-27', '2024-07-02', 'stock', 1_000_000),
+    ('top10_cn_fund_1m',       'cn_fund', '1m', 'buyhold_top_1m', '2024-06-27', '2024-07-02', 'stock', 1_000_000),
+    ('top10_cn_future_1m',     'cn_future', '1m', 'buyhold_top_1m', '2026-01-29', '2026-02-03', 'futures', 10_000_000),
+    ('top10_cn_option_1m',     'cn_option', '1m', 'buyhold_top_1m', '2025-08-28', '2025-09-02', 'stock', 1_000_000),
+    ('top10_us_stock_1m',      'us_stock', '1m', 'buyhold_top_1m', '2026-08-28', '2026-09-02', 'stock', 1_000_000),
+    ('top10_cryptospot_1m',    'global_cryptospot', '1m', 'buyhold_top_1m', '2024-04-29', '2024-05-02', 'stock', 1_000_000),
+    ('top10_cryptoswap_1m',    'global_cryptoswap', '1m', 'buyhold_top_1m', '2024-04-29', '2024-05-02', 'stock', 1_000_000),
+    # ---- G3: 国庆窗口（cb/index 用 2023 当期池独立策略；期货剔除：2025-09 活跃
+    #      月份合约仅 TF2512 一个——多标的用例数据面不足，记档数据边界，国庆覆盖
+    #      由 cn 系 stock/fund/index/cb 4 市场承担）----
+    ('natday_cn_stock_1d',     'cn_stock', '1d', 'buyhold_top', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
+    ('natday_cn_fund_1d',      'cn_fund', '1d', 'buyhold_top', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
+    ('natday_cn_index_1d',     'cn_index', '1d', 'buyhold_top_nd', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
+    ('natday_cn_cb_1d',        'cn_cb', '1d', 'buyhold_top_nd', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', default='/tmp/multi_asset_matrix')
+    ap.add_argument('--only', default=None, help='1d,1m,national 子集')
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    cases = CASES
+    if a.only:
+        sel = set(a.only.split(','))
+        def want(tag, freq):
+            if 'national' in sel and tag.startswith('natday'):
+                return True
+            if freq in sel and not tag.startswith('natday'):
+                return True
+            return False
+        cases = [c for c in CASES if want(c[0], c[2])]
+
+    results, fails = [], []
+    for i, (tag, market, freq, strat, start, end, acct, cash) in enumerate(cases, 1):
+        print(f'\n===== [{i}/{len(cases)}] {tag} {start}~{end} =====', flush=True)
+        keep = os.path.join(a.out, tag)
+        os.makedirs(keep, exist_ok=True)
+        row = dict(tag=tag, market=market, freq=freq, strategy=strat, start=start, end=end, cash=cash)
+        try:
+            nat = run_native(market, strat, freq, start, end, cash, keep)
+            # run_native 内部按 MARKET_CFG 映射 real_market；非 cross_matrix 市场键直传
+            sn = nat.summary or {}
+            row['native'] = {'trades': sn.get('trades_count'), 'ret': sn.get('total_return')}
+            print(f"  native: trades={sn.get('trades_count')} ret={sn.get('total_return')}%")
+        except Exception as e:
+            fails.append(tag + '/native')
+            row['native'] = {'error': str(e)[:300]}
+            print(f'  [FAIL-native] {str(e)[:150]}')
+            traceback.print_exc()
+            results.append(row)
+            continue
+        try:
+            vnd = run_bt(market, strat, freq, start, end, cash)
+            sv = vnd.summary or {}
+            row['bt'] = {'trades': sv.get('trades_count'), 'ret': sv.get('total_return')}
+            cmp = compare(nat, vnd)
+            row['compare'] = cmp
+            gap = None
+            if sn.get('total_return') is not None and sv.get('total_return') is not None:
+                gap = round((sv['total_return'] - sn['total_return']) * 100, 2)
+            row['gap_bp'] = gap
+            print(f"  bt: trades={sv.get('trades_count')} ret={sv.get('total_return')}% "
+                  f"gap={gap}bp verdict={cmp.get('verdict')}")
+            if cmp.get('verdict') == 'MISMATCH':
+                fails.append(tag + '/mismatch')
+        except Exception as e:
+            row['bt'] = {'error': str(e)[:300]}
+            row['compare'] = {'verdict': 'ERROR', 'reason': f'bt exception: {str(e)[:200]}'}
+            fails.append(tag + '/bt-error')
+            print(f'  [bt-error→FAIL] {str(e)[:150]}')
+        results.append(row)
+
+    with open(os.path.join(a.out, 'multi_asset_matrix.json'), 'w', encoding='utf-8') as f:
+        json.dump(results, f, ensure_ascii=False, indent=2, default=str)
+    from collections import Counter
+    vc = Counter((r.get('compare') or {}).get('verdict', 'NO_COMPARE') for r in results)
+    n_real = vc.get('MATCH', 0) + vc.get('KNOWN_DIFF', 0)
+    print(f'\n===== 多标的矩阵: {len(results)} 用例 | verdict: MATCH={vc.get("MATCH",0)} '
+          f'KNOWN_DIFF={vc.get("KNOWN_DIFF",0)} NO_TRADES={vc.get("NO_TRADES",0)} '
+          f'MISMATCH={vc.get("MISMATCH",0)} ERROR={vc.get("ERROR",0)} '
+          f'| fails={fails or "无"} =====')
+    print(f'[out] {a.out}')
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

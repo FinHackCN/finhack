@@ -460,10 +460,16 @@ class EventCenter:
                 split_ratio = action.get('split_ratio', 0) or 0
                 transfer_ratio = action.get('transfer_ratio', 0) or 0
 
-                # 转换为每股比例（数据中通常是每10股的比例）
-                dividend_per_share = float(dividend_ratio) / 10 if dividend_ratio else 0
-                bonus_ratio = float(split_ratio) / 10 if split_ratio else 0
-                transfer_per_share = float(transfer_ratio) / 10 if transfer_ratio else 0
+                # 2026-10-30 量纲修复（v17 探针连环实锤）：tushare
+                # astock_finance_dividend 的 cash_div/stk_div/stk_bo_rate/
+                # stk_co_rate 均为**每股**口径（600036 每股 1.972 元 ✓；
+                # 森麒麟 002984 每股转 0.4/派 0.41 ✓——回购价上限调整公式
+                # (35-0.41)/1.4=24.71≈24.73 公告值交叉验证）。原 /10 换算把
+                # 每股当每10股 → 分红/送转账务一律少算 10 倍（v13b 的
+                # 17.748「精确」断言实为锚定本 bug，真实应 177.48）。
+                dividend_per_share = float(dividend_ratio) if dividend_ratio else 0
+                bonus_ratio = float(split_ratio) if split_ratio else 0
+                transfer_per_share = float(transfer_ratio) if transfer_ratio else 0
 
                 # 判断事件类型
                 if dividend_per_share > 0 and bonus_ratio > 0:

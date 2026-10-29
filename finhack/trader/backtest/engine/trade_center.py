@@ -1802,8 +1802,9 @@ class TradeCenter:
                     Log.logger.debug(f"公司行为已处理，跳过: {symbol} {action_type} {ex_date}")
                     return
 
-            # 处理除权除息
-            if action_type in ['dividend', 'bonus', 'split', 'rights']:
+            # 处理除权除息（gate 须含 dividend_bonus：混合事件——2026-10-30
+            # v17 实锤，内层 elif 分派已补但外层 gate 漏放行曾致静默跳过）
+            if action_type in ['dividend', 'bonus', 'split', 'rights', 'dividend_bonus']:
                 if symbol not in self.positions:
                     return
 
@@ -1820,6 +1821,15 @@ class TradeCenter:
                 # 处理拆股
                 elif action_type == 'split':
                     self._handle_split(event, position, symbol)
+
+                # 混合事件（现金分红+送转，2026-10-30 v17 探针实锤补齐）：
+                # event_center 对 dividend_per_share>0 且 bonus_ratio>0 生成
+                # action_type='dividend_bonus' 单事件——此前不匹配任何分支，
+                # 整条事件被静默跳过（分红送股双丢失）。顺序：先现金后送转
+                # （成本先减派现再按扩股摊薄，与除权参考价算法一致）。
+                elif action_type == 'dividend_bonus':
+                    self._handle_dividend(event, position, symbol)
+                    self._handle_bonus(event, position, symbol)
 
                 # 更新持仓市值（公司行为后需要重新计算）
                 # 获取当前价格重新计算市值
@@ -1885,8 +1895,11 @@ class TradeCenter:
 
         bonus_shares = int(position.volume * bonus_ratio)
         if bonus_shares > 0:
-            # 100股整数倍
-            bonus_shares = (bonus_shares // 100) * 100
+            # 2026-10-30 修复（v17 探针实锤）：去掉 //100 整手截断——A股送股零股
+            # 照发照登（10送4 持 100 股到账 104 股，零股 4 股可卖出）。原实现
+            # (bonus_shares // 100) * 100 把不足整手的送股全部丢弃（100 股送 4
+            # → 0 股入账，v17_bonus 002984.SZ 2024-04-19 实证）。送股路径此前
+            # 零测试（coverage P0-4），无既有基线锚定旧行为。
             old_volume = position.volume
             position.volume += bonus_shares
             position.available_volume += bonus_shares
