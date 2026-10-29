@@ -33,12 +33,20 @@ def is_valid_price(price: float, tick_size: float, tolerance: float = 1e-6) -> b
     Args:
         price: 订单价格
         tick_size: 最小价格变动单位
-        tolerance: 允许的浮点误差
+        tolerance: 允许的浮点误差（下限；实际容差 = max(tolerance, tick_size*0.01)）
 
     Returns:
         bool: True 表示有效
+
+    2026-10-30 修复：数据层部分价格以 float32 存储（1m parquet），1245.70 →
+    1245.699951171875（尾差 4.9e-5 > 旧绝对容差 1e-6）被误拒（AU2604.SHFE
+    tick=0.02，multi_asset_matrix 期货 1m 用例 7 处实锤）。容差改为
+    max(tolerance, tick_size*1%)：吸收 float32 尾差（尾差 << tick 的 1%）
+    且真错价（偏差 ≥ tick 整数倍间距离的 1% 判别线内仍无法区分者属浮点
+    噪声）不会被放过。
     """
     if tick_size <= 0 or price <= 0:
         return True
+    eff_tol = max(tolerance, abs(tick_size) * 0.01)
     remainder = price % tick_size
-    return remainder <= tolerance or abs(remainder - tick_size) <= tolerance
+    return remainder <= eff_tol or abs(remainder - tick_size) <= eff_tol
