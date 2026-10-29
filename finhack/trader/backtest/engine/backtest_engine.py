@@ -2515,9 +2515,18 @@ class BacktestEngine:
                 except Exception:
                     pass
             
-            Log.logger.info(f"回测绩效 - 总收益: {total_return:.2%}, 年化收益: {annual_return:.2%}, "
-                          f"夏普比率: {sharpe_ratio:.2f}, 最大回撤: {max_drawdown:.2%}, "
-                          f"胜率: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}")
+            # 显示层修复（2026-10-30 用户实证质疑触发）：总收益 %.2% 会把小额真实
+            # 盈亏吞成 0.00%（3.71 元/100 万 = 0.0004% → 显示 0.00%，被误读为
+            # 「没成交/没赚钱」）——精度提到 %.4% 并补净盈亏绝对额与期末权益；
+            # win_ratio 实为「盈利日占比」（盈利交易日/总交易日，1/76=1.32%
+            # 实证）而非交易胜率——口径改名防误读；夏普在近零波动下除法放大
+            # （短持仓窗日收益近全零 → -408 之类极端值）——低波动 guard 置 0。
+            _net_pnl = daily_history[-1]['total_assets'] - initial_capital
+            _sharpe_disp = sharpe_ratio if annual_volatility > 1e-4 else 0.0
+            Log.logger.info(f"回测绩效 - 总收益: {total_return:.4%} (净盈亏 {_net_pnl:+,.2f} 元, "
+                          f"期末权益 {daily_history[-1]['total_assets']:,.2f}), 年化收益: {annual_return:.2%}, "
+                          f"夏普比率: {_sharpe_disp:.2f}, 最大回撤: {max_drawdown:.2%}, "
+                          f"盈利日占比: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}")
 
             # ========== 计算基准收益率和超额收益 ==========
             self._calculate_benchmark_performance(daily_history, returns_array, trading_days)
