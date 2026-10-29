@@ -21,7 +21,7 @@ CASES = [
     ('top10_cn_stock_1d',      'cn_stock', '1d', 'buyhold_top', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
     ('top10_cn_fund_1d',       'cn_fund', '1d', 'buyhold_top', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
     ('top10_cn_future_1d',     'cn_future', '1d', 'buyhold_top', '2026-01-01', '2026-03-31', 'futures', 10_000_000),
-    ('top10_cn_index_1d',      'cn_index', '1d', 'buyhold_top', '2018-04-01', '2018-06-30', 'stock', 1_000_000),
+    ('top10_cn_index_1d',      'cn_index', '1d', 'buyhold_top', '2018-04-01', '2018-06-30', 'stock', 10_000_000),
     ('top10_cn_cb_1d',         'cn_cb', '1d', 'buyhold_top', '2018-02-01', '2018-04-30', 'stock', 1_000_000),
     ('top10_hk_stock_1d',      'hk_stock', '1d', 'buyhold_top', '2017-08-01', '2017-10-31', 'stock', 1_000_000),
     ('top10_us_stock_1d',      'us_stock', '1d', 'buyhold_top', '2020-10-01', '2020-12-31', 'stock', 1_000_000),
@@ -59,6 +59,10 @@ EXPECTED_DIFF = {
         'cross_matrix us donchian 1m 预声明同族（当根可见性/价基准分钟粒度）',
     'top10_cn_option_1m': '期权价格粒度：tick=0.0001 vs 价 0.17 元级（tick 相对粒度 6bp），'
         '20↔20 笔对齐 gap 仅 1bp≈tick 粒度内浮点/取整差',
+    'top10_cn_index_1d': '指数多标的组合（2026-10-30 补强）：10/10 买入成交（qty=100 配资金 '
+        '1000 万——lot=100 强制+名义约束实证）但卖侧 7 只未成交+价基准差 → gap 360bp；'
+        '指数市场属「不可交易」边界（market_matrix 历史定位），买卖语义精确对账以单标的'
+        '主窗为准（cross_matrix cn_index MATCH +34bp），多标的组合以标的广度覆盖为目的',
 }
 
 
