@@ -206,7 +206,7 @@ class TradeConfig:
     market: str = "cn_stock"
     start_time: str = "2023-01-01 00:00:00"
     end_time: str = "2024-12-31 23:59:59"
-    benchmark: str = "000001.SH"
+    benchmark: str = "skip"  # 2026-10-30: 默认 skip，实际值由 context_manager 按 MARKET_CONFIG 注入
     strategy: str = "DemoStrategy"
     frequency: str = "1d"  # 1d, 1h, 1m, 1s
     

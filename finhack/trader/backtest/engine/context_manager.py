@@ -149,7 +149,20 @@ class ContextManager:
         """
         # 创建全局变量容器
         g = DictObj()
-        
+
+        # 2026-10-30 修复（硬编码审计 P0-1）：benchmark 默认接 MARKET_CONFIG 按市场
+        # 取值（cn=000300.SH / hk=HSI / us=SPX / crypto=BTC / 其余 skip）——原双硬编码
+        # 默认 '000001.SH'（L160）与 '000300.XSHG'（L169）不一致且无市场感知，
+        # us_stock 回测基准实跑成上证指数（跨市场污染实证：us 日志 benchmark=
+        # 000001.SH 基准收益 +6.14%=2020Q4 A股涨幅）。显式传入值最优先。
+        _market = params.get('market', 'cn_stock')
+        try:
+            from finhack.library.market_context import MARKET_CONFIG as _MC
+            _bench_default = (_MC.get(_market) or {}).get('benchmark', 'skip')
+        except Exception:
+            _bench_default = 'skip'
+        _bench = params.get('benchmark') or _bench_default
+
         # 构建完整的上下文结构
         context_data = {
             # 1. 基础信息
@@ -157,16 +170,16 @@ class ContextManager:
             'current_dt': None,
             'previous_date': None,
             'params': params.get('params', {}),
-            'benchmark': params.get('benchmark', '000001.SH'),
-            
+            'benchmark': _bench,
+
             # 2. 静态配置
             'settings': DictObj({
-                'market': params.get('market', 'cn_stock'),
+                'market': _market,
                 'strategy_name': params.get('strategy_name', ''),
                 'start_date': params.get('start_date', '2023-01-01'),
                 'end_date': params.get('end_date', '2023-12-31'),
                 'frequency': params.get('frequency', '1d'),
-                'benchmark': params.get('benchmark', '000300.XSHG'),
+                'benchmark': _bench,
                 'universe': params.get('universe', []),
                 
                 # 交易与费用配置

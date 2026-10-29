@@ -217,7 +217,15 @@ class BacktestTrader:
         start_date = getattr(self.args, 'start_time', '2024-01-01')
         end_date = getattr(self.args, 'end_time', '2024-12-31')
         initial_cash = float(getattr(self.args, 'cash', 1000000))
-        benchmark = getattr(self.args, 'benchmark', '000001.SH')
+        # 2026-10-30 修复（硬编码审计 P0-1）：默认 benchmark 接 MARKET_CONFIG 按市场
+        # 取值——原硬编码 '000001.SH' 使 us/hk/crypto 回测基准实跑成上证指数
+        _bmkt = getattr(self.args, 'market', 'cn_stock') or 'cn_stock'
+        try:
+            from finhack.library.market_context import MARKET_CONFIG as _MC
+            _bdef = (_MC.get(_bmkt) or {}).get('benchmark', 'skip')
+        except Exception:
+            _bdef = 'skip'
+        benchmark = getattr(self.args, 'benchmark', None) or _bdef
         strategy_name = getattr(self.args, 'strategy', 'simple_1m_strategy')
 
         # 如果args中没有这些参数，尝试从配置文件中读取
