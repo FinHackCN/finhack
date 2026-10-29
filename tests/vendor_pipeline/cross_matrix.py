@@ -41,7 +41,7 @@ MARKET_CFG = {
     # 用例——首版踩过）；跑法 --markets global_cryptospot_eth
     'global_cryptospot_eth': dict(sym='ETHUSDT', qty=10, d_start='2024-04-01', d_end='2024-06-30',
                                   m_start='2024-04-01', m_end='2024-04-03', has_1m=True,
-                                  real_market='global_cryptospot'),
+                                  real_market='global_cryptospot', strat_suf='_eth'),
     'global_fx':         dict(sym='AUDCAD.FXCM', qty=1000, d_start='2018-03-01', m_start=None,
                               d_end='2018-05-31', m_end=None, has_1m=False),
     'hk_stock':          dict(sym='00005.HK', qty=100, d_start='2017-08-01', d_end='2017-10-31',
@@ -147,12 +147,17 @@ def main() -> int:
                 if freq == '1m':
                     start, end = cfg['m_start'], cfg['m_end']
                     # 1m 专用探针优先（buyhold_1m/donchian_cross_1m：
-                    # m_sym 代码别名/合约月份/短回看参数都在探针内）
-                    strat = s + '_1m' if os.path.exists(
-                        f'/mnt/ssd2/finhack-dev/demo_project/strategies/{m}/{s}_1m.py') else s
+                    # m_sym 代码别名/合约月份/短回看参数都在探针内）。
+                    # 存在性检查用引擎真实加载目录（real_market）——
+                    # ETH 用例曾因检查用例键目录/加载 real_market 目录不一致
+                    # 而 actual 加载 BTC 策略（假覆盖，2026-10-30 审计发现）
+                    rm = cfg.get('real_market', m)
+                    base = s + cfg.get('strat_suf', '')
+                    strat = base + '_1m' if os.path.exists(
+                        f'/mnt/ssd2/finhack-dev/demo_project/strategies/{rm}/{base}_1m.py') else base
                 else:
                     start, end = cfg['d_start'], cfg['d_end']
-                    strat = s
+                    strat = s + cfg.get('strat_suf', '')
                 cases.append((m, strat, freq, start, end))
 
     for i, (m, s, freq, start, end) in enumerate(cases, 1):
