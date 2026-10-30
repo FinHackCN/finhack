@@ -1708,6 +1708,18 @@ class DataCenter:
         else:
             logger.debug(f"[get_quotes] 从缓存获取数据: shape={result.shape}")
 
+        # 【engine-gaps #13 修复 2026-10-30】终级回退（两路径通用兑底）：缓存与
+        # data_interface 任一返回空时，从预加载月缓存（策略 get_klines 的数据源）
+        # 提取——两源对 timebased-only 标的（cn_option 10008793.SHO 不在 codebased
+        # parquet）覆盖不一致，曾致 validate 误拒「无行情数据」（策略可见 5 根但
+        # _get_last_price 空——下单链路断裂日志实证；且缓存路径返回空 df 非 None
+        # 时原实现不走 data_interface 分支，回退必须在两分支之后统一做）。只在
+        # 空结果时触发，正常标的不进此路径。
+        if result is None or (hasattr(result, 'empty') and result.empty):
+            fb = self._quotes_from_preloaded(codes, freq, time, fields)
+            if fb is not None:
+                result = fb
+
         # 双重保险：过滤可能超过回测时间的数据
         if hasattr(result, 'index') and hasattr(result.index, 'names') and 'time' in getattr(result.index, 'names', []):
             filtered = self._filter_future_data(result, backtest_time, freq=freq)
@@ -1729,6 +1741,64 @@ class DataCenter:
         self._perf_api_timings[_key][0] += _dt
         self._perf_api_timings[_key][1] += 1
         return self._normalize_return_index(result, codes)
+
+    def _quotes_from_preloaded(self, codes, freq, time, fields):
+        """终级回退：从预加载月缓存（key={market}_{freq}_{YYYY-MM}）提取最近价。
+
+        engine-gaps #13：get_quotes 与 get_klines 数据源不一致的兑底对齐——
+        预加载缓存是策略 get_klines 的真实数据源（timebased），含 codebased
+        parquet 之外的标的。逐月缓存取 ≤time 的最后一根 bar。
+        """
+        market = self._get_market_from_context()
+        cl = [codes] if isinstance(codes, str) else list(codes)
+        rows = []
+        for key, df in list(self.kline_cache.items()):
+            if not key.startswith(f"{market}_{freq}_"):
+                continue
+            try:
+                tlv = df.index.get_level_values('time')
+                sub = df[tlv <= time]
+                if sub.empty:
+                    continue
+                for code in cl:
+                    try:
+                        tail = sub.xs(code, level='code').tail(1)
+                        rec = tail.reset_index().to_dict('records')[0]
+                        rec['code'] = code
+                        rows.append(rec)
+                    except KeyError:
+                        continue
+            except Exception:
+                continue
+        out = None
+        if rows:
+            out = pd.DataFrame(rows).set_index('code')
+            avail = [f for f in (fields or ['open', 'high', 'low', 'close', 'volume'])
+                     if f in out.columns]
+            out = out[avail] if avail else out
+        if out is not None and not out.empty:
+            return out
+        # 终级：self.get_klines（策略 get_klines 的同款公共 API——数据源 100%
+        # 一致即 #13 的本质诉求）。月缓存无该 freq 键时策略 1d 即时查询不走
+        # 月缓存（TMPDBG 插桩实证：仅 cn_option_1m 键存在），必须落到此级。
+        try:
+            from datetime import timedelta as _td
+            kl = self.get_klines(codes=cl, freq=freq,
+                                 start_time=(time - _td(days=30)).strftime('%Y-%m-%d'),
+                                 end_time=time.strftime('%Y-%m-%d'))
+            if kl is None or kl.empty:
+                return None
+            tlv = kl.index.get_level_values('time')
+            sub = kl[tlv <= time]
+            if sub.empty:
+                return None
+            tail = sub.groupby(level='code').tail(1).reset_index(level='time', drop=True)
+            avail = [f for f in (fields or ['open', 'high', 'low', 'close', 'volume'])
+                     if f in tail.columns]
+            return tail[avail] if avail else tail
+        except Exception as e:
+            logger.debug(f"[get_quotes] #13 get_klines 终级失败: {e}")
+            return None
 
     def _get_or_load_daily_klines(self, codes, market, freq, time_point, fields):
         """日级别K线缓存 - 对同一代码同一天的1m查询复用已加载数据
