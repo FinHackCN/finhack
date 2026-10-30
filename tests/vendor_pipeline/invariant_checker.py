@@ -4,12 +4,33 @@
 不变量（对任意 keep_dir 产物 run__*.json 验证）：
   I1 现金守恒: cash + market_value ≡ total（equity_df 逐日，容差 1e-6 相对）
   I2 盈亏可重算: 期末 total − 初始 cash ≈ Σ(sell 收入) − Σ(buy 支出)（trades 重算，
-     含 commission/tax 列；容差 0.01 元级——浮点累加）
+     含 commission/tax 列；容差 0.01 元级——浮点累加；crypto 永续补 funding 流
+     ——run.cli.log「累计资金费」行提取，2026-10-30 修复：cryptoswap 实测
+     Δ+42.42≈累计资金费 -42.52）
   I3 持仓清零后现金单调性辅助检查（期末空仓时 I2 即终验）
 输出: 违例清单（新 bug 候选）+ 全量统计。
 用法: python3 invariant_checker.py <keep_dir...>  （目录含 run__equity_df.json 等）
 """
-import json, os, sys
+import json, os, re, sys
+
+_funding_re = re.compile(r'累计资金费=([\-\d.]+)')
+
+
+def _funding_net(d):
+    """run.cli.log 尾部「累计资金费=X」最后一行 → 累计 funding 净额（无 log/无行→None）。"""
+    lp = os.path.join(d, 'run.cli.log')
+    if not os.path.exists(lp):
+        return None
+    last = None
+    try:
+        with open(lp, errors='ignore') as f:
+            for line in f:
+                m = _funding_re.search(line)
+                if m:
+                    last = float(m.group(1))
+    except Exception:
+        return None
+    return last
 
 def check_dir(d):
     """返回 (tag, violations[])——空列表=全过"""
@@ -24,16 +45,33 @@ def check_dir(d):
     # I1 守恒（按账户模型适配：现货 cash+mv；保证金市场 cash+frozen+margin+mv——
     # 期货 total 含保证金占用与浮盈，不含 margin 会全线误报）
     bad_i1 = 0
+    n_f32 = 0
+    i1_detail = []
     for i, row in enumerate(eq):
         tot, cash, mv = row.get('total'), row.get('cash'), row.get('market_value')
         frozen = row.get('cash_frozen') or 0
         margin = row.get('margin_used') or row.get('margin') or 0
         if None in (tot, cash, mv):
             continue
-        if abs((cash + frozen + margin + mv) - tot) > max(1e-6, abs(tot) * 1e-9):
+        diff = (cash + frozen + margin + mv) - tot
+        if abs(diff) > max(1e-6, abs(tot) * 1e-9):
+            # float32 存储精度带（2026-10-30 定性）：cash/total 以 float32 落盘
+            # （ulp≈0.06 元 @ 百万级，值恰落 0.0625 网格实证），mv 为 float64——
+            # 列间精度混搭产生 ≤0.07 元伪差，非账务破绽（现金不丢，量级 <3bp×1e-3）。
+            # 上轮「funding 尾差 0.0124 缺陷」实为本精度带（Δ 与 funding 金额无关）。
+            if abs(diff) < 0.07 and abs(tot) >= 1e5:
+                n_f32 += 1
+                continue
             bad_i1 += 1
+            if len(i1_detail) < 3:
+                i1_detail.append(f"{row.get('date')} Δ={diff:+.6f}"
+                                 f"（cash={cash:.4f} frozen={frozen} margin={margin}"
+                                 f" mv={mv:.4f} total={tot:.4f}）")
+    if n_f32:
+        v.append(f'[warn] I1 float32 精度带 {n_f32} 日（Δ<0.07 元列精度混搭，非账务破绽）')
     if bad_i1:
-        v.append(f'I1 现金守恒违例 {bad_i1}/{len(eq)} 日（cash+market_value≠total）')
+        v.append(f'I1 现金守恒违例 {bad_i1}/{len(eq)} 日（cash+market_value≠total）'
+                 + '；'.join([''] + i1_detail))
     # I2 盈亏可重算（保证金市场跳过：保证金占用/释放现金流不在简化公式内）
     _margin_mkt = any(k in tag for k in ('cn_future',))
     if _margin_mkt and os.path.exists(tp):
@@ -54,9 +92,17 @@ def check_dir(d):
             mv_last = eq[-1].get('market_value') or 0
             cash0 = eq[0].get('cash')
             expect_final = cash0 + net + mv_last
-            if final is not None and abs(expect_final - final) > 0.05 * max(1, len(tr)):
+            # crypto 永续 funding 流补正（2026-10-30）：funding 只动 cash 不在
+            # trades 表——重算公式不含则系统性偏差（cryptoswap 实测 Δ+42.42
+            # ≈累计资金费 -42.52）。从 run.cli.log 提取；log 缺失时注明未校正。
+            funding = _funding_net(os.path.dirname(tp))
+            if funding is not None:
+                expect_final += funding
+            tol = 0.05 * max(1, len(tr))
+            if final is not None and abs(expect_final - final) > tol:
+                note = '' if funding is not None else '（funding 未校正：无 run.cli.log）'
                 v.append(f'I2 盈亏重算偏差 {expect_final:.2f} vs 实际 {final:.2f}'
-                         f'（Δ={expect_final-final:+.4f}，{len(tr)} 笔）')
+                         f'（Δ={expect_final-final:+.4f}，{len(tr)} 笔，funding={funding}）{note}')
     return tag, v
 
 
@@ -84,8 +130,9 @@ def main():
         tag, v = check_dir(d)
         if not v:
             n_ok += 1
-        elif v and v[0].startswith('[skip]'):
-            n_skip += 1
+        elif all(x.startswith(('[skip]', '[warn]')) for x in v):
+            n_skip += 1   # 纯 warn/skip（精度带等已定性形态）不计违例，明细照打
+            print(f'  ~ {tag}: ' + ' | '.join(v))
         else:
             n_bad += 1
             bad_list.append((tag, v))
