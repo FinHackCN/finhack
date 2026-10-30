@@ -52,6 +52,11 @@ CASES = [
     #      cancel_order 实装 broker.cancel 后同源对账）。策略 cn_stock/cancel_probe.py
     #      （远价限价挂单×2 + 当日撤单×2，锚点=零成交/现金守恒/提交流一致）。----
     ('cancel_cn_stock_1d',     'cn_stock', '1d', 'cancel_probe', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
+    # ---- P2×3 节假日补窗（2026-10-31 收官：时间对账报告 §6 建议——hk 受难日/清明、
+    #      us 阵亡将士/独立日、cn_cb 五一/端午；数据在货实证：05-25/07-03 休市空缺正确）----
+    ('holiday_hk_1d',         'hk_stock', '1d', 'buyhold', '2018-03-26', '2018-04-10', 'stock', 1_000_000),
+    ('holiday_us_1d',         'us_stock', '1d', 'buyhold', '2020-05-20', '2020-07-10', 'stock', 1_000_000),
+    ('holiday_cncb_1d',       'cn_cb', '1d', 'buyhold', '2018-04-25', '2018-06-20', 'stock', 1_000_000),
 ]
 
 
