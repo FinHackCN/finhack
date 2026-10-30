@@ -2530,13 +2530,15 @@ class DataInterface:
         try:
             original_memory = df.memory_usage(deep=True).sum()
 
-            # 优化价格列 (float64 -> float32)
-            price_columns = ['open', 'high', 'low', 'close']
-            for col in price_columns:
-                if col in df.columns and df[col].dtype == 'float64':
-                    df[col] = df[col].astype('float32')
+            # 价格列保持 float64（2026-10-30 定性修复，与 data_center._optimize_dtypes
+            # 同款）：float32 价格经撮合/账务运算污染现金账户（np.float32 标量与
+            # Python float 运算保持 float32——百万级现金 ulp≈0.06 元，equity 守恒
+            # 伪差 17 日实证 [invariant I1 float32 精度带]；值落 0.0625 网格铁证）。
+            # 代价：价格 4 列 float64（总宽 +~25%）——正确性优先于内存。
+            # CSV 优先路径（本函数）是 cryptospot/swap 等用例实际加载链——仅修
+            # data_center 侧时本路径仍产生 float32 污染（probe 实证 17 日 warn 未消）。
 
-            # 优化成交量 (int64 -> int32)
+            # 优化成交量 (int64 -> int32；float 量列[如 crypto 小数币量]保持不动)
             if 'volume' in df.columns and df['volume'].dtype == 'int64':
                 df['volume'] = df['volume'].astype('int32')
 

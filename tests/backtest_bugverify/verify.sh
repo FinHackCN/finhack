@@ -58,7 +58,10 @@ step "ma_cross 确定性基线"
 ( cd $PROJ && $FINHACK trader run --vendor=backtest --project_path=$PROJ \
     market=cn_stock start_time=2024-03-01 end_time=2024-06-30 freq=1d \
     strategy=ma_cross cash=1000000 benchmark=000300.SH > "$LOGDIR/ma_cross.log" 2>&1 ) || FAIL=1
-MA=$(grep -oE "总收益: -[0-9.]+%, 年化收益: -[0-9.]+%, 夏普比率: -[0-9.]+, 最大回撤: -[0-9.]+%, 胜率: [0-9.]+%, 交易次数: [0-9]+" "$LOGDIR/ma_cross.log" | tail -1)
+# 提取格式与 L67 期望串同步（2026-10-30 修半更新 bug：续三十二绩效显示层
+# 修复改了输出格式[净盈亏/期末权益段+胜率→盈利日占比]，期望串已重锚而提取
+# grep 仍是旧格式 → 提取恒空、verify quick 自那以后恒报漂移[实值零漂移]）
+MA=$(grep -oE "总收益: -?[0-9.]+% \(净盈亏 -?[0-9,.]+ 元, 期末权益 [0-9,.]+\), 年化收益: -?[0-9.]+%, 夏普比率: -?[0-9.]+, 最大回撤: -?[0-9.]+%, 盈利日占比: [0-9.]+%, 交易次数: [0-9]+" "$LOGDIR/ma_cross.log" | tail -1)
 echo "ma_cross: $MA"
 # 基线重锚（2026-10-27，DataCenter 标的覆盖校验修复）：旧基线 -1.68%/18笔 中
 # 600036 回买延迟至 04-16——月缓存 tmax 滞后（自愈去抖）导致信号拖后两周的错误

@@ -917,14 +917,15 @@ class DataCenter:
         try:
             original_memory = df.memory_usage(deep=True).sum()
 
-            # 优化价格列 (float64 -> float32)
-            price_columns = ['open', 'high', 'low', 'close']
-            for col in price_columns:
-                if col in df.columns:
-                    df[col] = df[col].astype('float32')
-
-            # 优化成交量 (int64 -> int32, 或使用uint32如果数据都是正数)
-            if 'volume' in df.columns:
+            # 价格列保持 float64（2026-10-30 定性修复）：float32 价格经撮合/账务
+            # 运算污染现金账户（np.float32 标量与 Python float 运算结果保持
+            # float32——百万级现金 ulp≈0.06 元，equity 守恒伪差 17 日实证
+            # [invariant I1 float32 精度带]；值落 0.0625 网格铁证）。
+            # 代价：价格 4 列 float64（总宽 +~25%）——正确性优先于内存。
+            # （原实现 float64→float32 为内存优化，us 1m 13.5GB 背景下的取舍；
+            # 量额列仍压缩，volume 仅整数 dtype 收敛 int32——crypto 等小数量
+            # 列保持 float，防截断。）
+            if 'volume' in df.columns and pd.api.types.is_integer_dtype(df['volume']):
                 df['volume'] = df['volume'].astype('int32')
 
             # 优化成交额 (float64 -> float32)
