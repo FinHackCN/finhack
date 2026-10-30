@@ -13,6 +13,7 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+import glob
 import pandas as pd
 
 from finhack.trader.vendor_common.base import (
@@ -187,6 +188,11 @@ class BacktraderHost:
         场景：codebased parquet 存在但所需 code 不在其覆盖内（cn_index 实证：
         timebased tushare 源有 000905.SH，codebased 189 codes 无——双源 code
         覆盖不一致）。日历日遍历读日文件，仅当目录存在才读。
+        健壮化（2026-10-30 G6 补格首跑即抓两坑）：
+        ① 表头嗅探——iquant 源 merged 文件带表头（cn_cb 1m 实证，首行 'time,code,…'），
+          tushare 源无表头（cn_index 1d）——固定 names= 会把表头行当数据致列错位
+          过滤恒空；② 文件名多形态——cn_option 日文件是 {market}_kline_1d.csv
+          非 _merged，miss 时 glob 任意 {market}_kline_*.csv 回退。
         """
         base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
                             'timebased', self.ctx.market, self.ctx.freq)
@@ -200,8 +206,15 @@ class BacktraderHost:
         while d <= end:
             dp = os.path.join(base, f"{d.year}", f"{d.month:02d}", f"{d.day:02d}")
             mp = os.path.join(dp, f"{self.ctx.market}_kline_merged.csv")
-            if os.path.exists(mp):
-                m_df = pd.read_csv(mp, names=self._CSV_COLS)
+            if not os.path.exists(mp):
+                cands = sorted(glob.glob(os.path.join(dp, f"{self.ctx.market}_kline_*.csv")))
+                mp = cands[0] if cands else None
+            if mp and os.path.exists(mp):
+                with open(mp) as fh:
+                    head = fh.readline().lower()
+                has_header = ('time' in head) or ('code' in head)
+                m_df = pd.read_csv(mp, names=self._CSV_COLS,
+                                   header=0 if has_header else None)
                 if cl:
                     m_df = m_df[m_df['code'].isin(cl)]
                 if not m_df.empty:

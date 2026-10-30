@@ -30,9 +30,9 @@ MARKET_CFG = {
     'cn_future':         dict(sym='A.DCE', qty=2, d_start='2026-01-01', d_end='2026-03-31',
                               m_sym='A2605.DCE', m_start='2026-02-02', m_end='2026-02-04', has_1m=True),  # 1m 需具体月份合约
     'cn_index':          dict(sym='000905.SH', qty=100, d_start='2018-04-01', d_end='2018-06-30',
-                              m_start=None, m_end=None, has_1m=False),
+                              m_sym='000905.SH', m_start='2024-11-25', m_end='2024-12-06', has_1m=True),  # 1m 数据 2024 起（1665 文件实存；2026-10-30 维度对账发现声明过期，G6 补格）
     'cn_cb':             dict(sym='128013.SZ', qty=10, d_start='2018-02-01', d_end='2018-04-30',
-                              m_start=None, m_end=None, has_1m=False),  # cn_cb 无 1m 数据
+                              m_sym='110048.SH', m_start='2024-11-25', m_end='2024-12-06', has_1m=True),  # 1m 数据 2024-09 起（1534 文件实存；原「无 1m 数据」声明过期）；110048.SH 2024-11 窗口验证在货（转债活跃代际 2018/2024 不同，m_sym 独立配置）
     'global_cryptospot': dict(sym='BTCUSDT', qty=1, d_start='2024-04-01', d_end='2024-06-30',
                               m_start='2024-04-01', m_end='2024-04-03', has_1m=True),
     'global_cryptoswap': dict(sym='BTCUSDT', qty=1, d_start='2024-04-01', d_end='2024-06-30',
@@ -48,8 +48,8 @@ MARKET_CFG = {
                               m_sym='0005.HK', m_start='2026-09-07', m_end='2026-09-23', has_1m=True),  # 1m 是 4 位码；缺口日 09-08 已被数据团队回填（2026-10-29 确认），窗口 3→13 个连续交易日提升 1m 检验力（donchian entry_n=60 分钟根有充足触发窗）
     'us_stock':          dict(sym='AAPL', qty=1, d_start='2020-10-01', d_end='2020-12-31',
                               m_start='2026-08-10', m_end='2026-08-28', has_1m=True),  # us 1m 数据 2026-08-10 起（-04:00 时区）；08 月已回填 16 天，窗口 3→15 个交易日
-    'cn_option':         dict(sym='10009217.SHO', qty=100, d_start=None, d_end=None,
-                              m_start='2025-09-01', m_end='2025-09-03', has_1m=True, only_1m=True),
+    'cn_option':         dict(sym='10008793.SHO', qty=100, d_start='2025-05-07', d_end='2025-06-30',
+                              m_sym='10009217.SHO', m_start='2025-09-01', m_end='2025-09-03', has_1m=True),  # only_1m 移除（2026-10-30 G6）：1d 2025 全年 243 日连续（331 文件）——10008793 覆盖 03~09 月；新 1d 窗 2025-04~06 顺带跨清明/五一/端午（节假日 P1 缺口一并补）；1m 窗口/标的不变（10009217 九月在货）
 }
 
 ACCT = {'cn_future': 'futures'}
@@ -62,6 +62,16 @@ ACCT = {'cn_future': 'futures'}
 # 已实现 _attribute_schedule_divergence 自动归因（2026-10-29，branch=
 # schedule_divergence），真实 fx 数据离线验证通过，不再需要预声明。
 EXPECTED_DIFF = {
+    # G6 cn_option 1d 补格首跑实证（2026-10-30）：native validate 的标的合法性
+    # 校验走 get_quotes——对 timebased-only 标的（10008793.SHO 不在 codebased
+    # parquet，1d 日文件在货）返回空 → 误拒「无行情数据」；bt 侧无此校验成交
+    # 2 笔（gap 0.0bp/收益相同）。策略视角 get_klines 正常可见 5 根——get_quotes
+    # 标的覆盖与 get_klines 不一致（engine-gaps #13），修复后回收本预声明。
+    ('cn_option', 'buyhold', '1d'):
+        '引擎缺口 engine-gaps #13：get_quotes 对 timebased-only 标的覆盖不及 '
+        'get_klines（策略可见 5 根但 _get_last_price 空）→ native 误拒 vs bt 成交；'
+        '日志实证 05-07 09:35「订单被拒绝: 10008793.SHO 无行情数据」（T-1 05-06 '
+        '日文件在货已排除数据缺失）',
     ('us_stock', 'donchian_cross_1m', '1m'):
         '1m 当根可见性语义差（非引擎 bug）：native get_klines end=strict< 当前分钟'
         '（09:35 调度只见 09:34 bar）vs bt 含已收盘当根（见 09:35 bar）——donchian1m_probe '

@@ -43,6 +43,11 @@ CASES = [
     ('natday_cn_fund_1d',      'cn_fund', '1d', 'buyhold_top', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
     ('natday_cn_index_1d',     'cn_index', '1d', 'buyhold_top_nd', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
     ('natday_cn_cb_1d',        'cn_cb', '1d', 'buyhold_top_nd', '2023-09-25', '2023-10-13', 'stock', 1_000_000),
+    # ---- G1: 做空链路对账（2026-10-30 全面对账缺口补强：全矩阵做空仅 2 笔）。
+    #      策略 demo_project/strategies/cn_future/short_hold.py（day1 开空/day3 平空/
+    #      day4 报表，镜像 buyhold 空头版）；bt 桥 order_short/close_short 已实装
+    #      （dd396fd：SELL 建空/BUY 回补）。----
+    ('short_cn_future_1d',     'cn_future', '1d', 'short_hold', '2026-01-01', '2026-03-31', 'futures', 1_000_000),
 ]
 
 
@@ -76,13 +81,17 @@ def main() -> int:
     cases = CASES
     if a.only:
         sel = set(a.only.split(','))
-        def want(tag, freq):
-            if 'national' in sel and tag.startswith('natday'):
-                return True
-            if freq in sel and not tag.startswith('natday'):
-                return True
-            return False
-        cases = [c for c in CASES if want(c[0], c[2])]
+        if all(t in {c[0] for c in CASES} for t in sel):
+            # 全部命中 tag 名 → 按 tag 直选（补强用例单跑，2026-10-30 G1）
+            cases = [c for c in CASES if c[0] in sel]
+        else:
+            def want(tag, freq):
+                if 'national' in sel and tag.startswith('natday'):
+                    return True
+                if freq in sel and not tag.startswith('natday'):
+                    return True
+                return False
+            cases = [c for c in CASES if want(c[0], c[2])]
 
     results, fails = [], []
     for i, (tag, market, freq, strat, start, end, acct, cash) in enumerate(cases, 1):

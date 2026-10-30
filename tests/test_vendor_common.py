@@ -688,3 +688,18 @@ def test_compare_set_align_skips_signature_check():
     if rep.cascade_root:   # 冷启动归因成立时
         assert any('签名检验跳过' in n for n in rep.notes)
         assert not any('签名断裂' in n for n in rep.notes)
+
+
+def test_norm_side_short_semantics():
+    """做空向量化归一（2026-10-30 G1 做空用例首跑即抓）：SHORT_CLOSE=买入平空→BUY、
+    LONG_CLOSE=卖出平多→SELL——原实现按字面 CLOSE/SHORT 归类致流伪断裂。"""
+    from finhack.trader.vendor_common.compare import _norm_side
+    assert _norm_side('SHORT_CLOSE') == 'BUY'      # 买入平空
+    assert _norm_side('CLOSE_SHORT') == 'BUY'
+    assert _norm_side('SHORT_OPEN') == 'SELL'      # 卖出开空
+    assert _norm_side('OPEN_SHORT') == 'SELL'
+    assert _norm_side('LONG_CLOSE') == 'SELL'      # 卖出平多
+    assert _norm_side('CLOSE_LONG') == 'SELL'
+    assert _norm_side('BUY') == 'BUY'
+    assert _norm_side('SELL') == 'SELL'
+    assert _norm_side('buy') == 'BUY'

@@ -81,9 +81,15 @@ class CompareReport:
 
 def _norm_side(s: Any) -> str:
     v = str(getattr(s, 'value', s)).upper()
-    if 'BUY' in v or 'LONG_OPEN' in v:
+    # 做空语义修正（2026-10-30 G1 做空用例首跑即抓）：SHORT_CLOSE/CLOSE_SHORT
+    # 是买入平空、LONG_CLOSE/CLOSE_LONG 是卖出平多——平仓方向由动作决定而非
+    # 字面 CLOSE/SHORT。原实现 SHORT_CLOSE 落 'CLOSE' in v → SELL，做空用例
+    # 提交流 [SELL,SELL] vs bt [SELL,BUY] 伪断裂（做空此前从未进对账矩阵，
+    # bug 潜伏至今）。
+    if 'BUY' in v or 'LONG_OPEN' in v or 'SHORT_CLOSE' in v or 'CLOSE_SHORT' in v:
         return 'BUY'
-    if 'SELL' in v or 'CLOSE' in v or 'SHORT' in v:
+    if 'SELL' in v or 'LONG_CLOSE' in v or 'CLOSE_LONG' in v \
+            or 'SHORT_OPEN' in v or 'OPEN_SHORT' in v:
         return 'SELL'
     return v
 
