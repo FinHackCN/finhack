@@ -48,6 +48,10 @@ CASES = [
     #      day4 报表，镜像 buyhold 空头版）；bt 桥 order_short/close_short 已实装
     #      （dd396fd：SELL 建空/BUY 回补）。----
     ('short_cn_future_1d',     'cn_future', '1d', 'short_hold', '2026-01-01', '2026-03-31', 'futures', 1_000_000),
+    # ---- G3: 撤单链路对账（2026-10-31 补强：显式撤单此前无 bt 侧锚定；bt 桥
+    #      cancel_order 实装 broker.cancel 后同源对账）。策略 cn_stock/cancel_probe.py
+    #      （远价限价挂单×2 + 当日撤单×2，锚点=零成交/现金守恒/提交流一致）。----
+    ('cancel_cn_stock_1d',     'cn_stock', '1d', 'cancel_probe', '2024-02-01', '2024-05-31', 'stock', 1_000_000),
 ]
 
 

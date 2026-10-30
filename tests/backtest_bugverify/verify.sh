@@ -52,6 +52,9 @@ else
   grep -q "\[VERIFY-V7-mtm\] OK" "$LOGDIR/all.out" || { echo "v7 期货逐日盯市失效（A1）"; FAIL=1; }
   grep -q "\[VERIFY-v16-noon\] OK" "$LOGDIR/all.out" || { echo "v16 午休边界失效（A2 freq 默认）"; FAIL=1; }
   grep -q "\[VERIFY-v16-close\] OK" "$LOGDIR/all.out" || { echo "v16 收盘边界失效"; FAIL=1; }
+  # v18 高频强度（G2）：单日 9 笔交替全成交 + 期末费率扣量持仓 + 现金守恒带
+  grep -q "VERIFY-v18-final] pos_vol=0.009" "$LOGDIR/all.out" || { echo "v18 高频探针失效（G2）"; FAIL=1; }
+  grep -acE "\[HFT\].*BUY #" "$LOGDIR/all.out" | grep -q "[5-9]" || { echo "v18 高频买入笔数不足"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"

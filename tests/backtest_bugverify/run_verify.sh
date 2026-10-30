@@ -19,6 +19,7 @@ run() {
 }
 
 case "${1:-all}" in
+  v18) run v18 market=global_cryptospot start_time=2024-04-01 end_time=2024-04-03 freq=1m strategy=v18_hft_probe cash=100000 ;;
   v1) run v1 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v1_lookahead cash=100000 ;;
   v2) run v2 market=cn_stock start_time=2024-02-01 end_time=2024-02-07 freq=1d strategy=v2_limitdown cash=100000 ;;
   v3) run v3 market=cn_future start_time=2026-02-02 end_time=2026-02-06 freq=1d strategy=v3_fee cash=200000 ;;

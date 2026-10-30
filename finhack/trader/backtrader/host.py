@@ -492,7 +492,19 @@ class BacktraderHost:
         return self._bt_submit(symbol, 'SELL', int(vol or 0), price) if vol else None
 
     def cancel_order(self, order_id, **kw):
-        return False
+        """G3（2026-10-31 实装，替换 return False 桩）：backtrader broker.cancel 桥接。
+
+        下单返回 bt.Order 对象（策略持有后撤单直传该对象）；pending 订单可撤，
+        已成交/已撤销抛异常 → False。时序注：bt 订单在下根 bar 撮合检查——
+        同根 bar 内「挂单→更晚时刻撤单」（1d 的 09:35 挂/14:50 撤）时订单尚
+        pending 可撤；跨 bar 已成交则撤不掉（与 native 限价撮合时序语义差
+        由对账白名单管）。
+        """
+        try:
+            self._bridge.broker.cancel(order_id)
+            return True
+        except Exception:
+            return False
 
     # ================================================================
     # 查询域
