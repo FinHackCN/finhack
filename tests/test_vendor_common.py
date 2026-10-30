@@ -477,6 +477,54 @@ def test_compare_mirror_rejected_requires_equity():
     assert rep2.verdict == 'MISMATCH'
 
 
+def test_cascade_signature_residual():
+    """D4 级联尾部签名检验：归因成立后尾部出现 symbol/方向断裂 → notes 显性化
+    （第二分歧候选），verdict 仍 KNOWN_DIFF（不阻断）但 order_diffs 留档断裂明细。"""
+    import pandas as pd
+    from finhack.trader.vendor_common.base import VendorResult
+    from finhack.trader.vendor_common.compare import compare_results, CompareOptions
+    from types import SimpleNamespace as NS
+    from datetime import datetime
+    ctx = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-03-01',
+           'end_time': '2024-06-30', 'strategy': 'x', 'cash': 1000000}
+    def od(sym, side, vol, filled=True, status=None, ts='2024-03-01T15:00:00'):
+        return {'order_id': f'o_{sym}_{side}', 'symbol': sym, 'side': side, 'volume': vol,
+                'filled_volume': vol if filled else 0,
+                'avg_fill_price': 10.5 if filled else 0.0,
+                'status': 'FILLED' if filled else 'DENIED', 'submit_ts': ts}
+    # 首日 native 全成 5 单、vendor 拒 4 成 1（冷启动级联根因）+ 尾部第2笔 symbol 断裂
+    subs = [('000001.SZ', 18800), ('000858.SZ', 1400), ('600036.SH', 6200),
+            ('600519.SH', 100), ('601318.SH', 4600)]
+    native = VendorResult(
+        orders_df=pd.DataFrame(
+            [od(s, 'BUY', v) for s, v in subs] +
+            [od('000001.SZ', 'SELL', 18800, ts='2024-03-20T15:00:00'),
+             od('000858.SZ', 'BUY', 1200, ts='2024-04-01T15:00:00')]),
+        meta={'ctx': ctx, 'order_log': (
+            [{'symbol': s, 'side': 'BUY', 'volume': v} for s, v in subs] +
+            [{'symbol': '000001.SZ', 'side': 'SELL', 'volume': 18800},
+             {'symbol': '000858.SZ', 'side': 'BUY', 'volume': 1200}])},
+        summary={'final_equity': 990000.0})
+    vendor = VendorResult(
+        orders_df=pd.DataFrame(
+            [od('000001.SZ', 'BUY', 18800, filled=False),
+             od('000858.SZ', 'BUY', 1400, filled=False),
+             od('600036.SH', 'BUY', 6200, filled=False),
+             od('600519.SH', 'BUY', 100),
+             od('601318.SH', 'BUY', 4600, filled=False),
+             # 尾部：第 6 笔位置 native 是 000858 BUY，vendor 是 600036 SELL —— symbol+side 双断裂
+             od('600036.SH', 'SELL', 3000, ts='2024-04-01T15:00:00')]),
+        meta={'ctx': ctx, 'order_log': (
+            [{'symbol': s, 'side': 'BUY', 'volume': v} for s, v in subs] +
+            [{'symbol': '600036.SH', 'side': 'SELL', 'volume': 3000}])},
+        summary={'final_equity': 992000.0})
+    rep = compare_results(native, vendor, 'native', 'vendor', opts=CompareOptions())
+    assert rep.cascade_root and 'DENIED' in rep.cascade_root  # 冷启动级联归因成立
+    assert rep.verdict == 'KNOWN_DIFF'                        # 不阻断
+    assert any('签名断裂' in n for n in rep.notes)            # D4 显性化
+    assert any('symbol' in str(d) or 'side' in str(d) for d in rep.order_diffs)
+
+
 def test_compare_schedule_divergence_attribution():
     """调度模型差归因（2026-10-29 fx 实证形态）：base 首笔成交日在 other 无
     equity 点（无调度）之日 → KNOWN_DIFF / branch=schedule_divergence。

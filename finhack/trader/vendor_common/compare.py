@@ -358,6 +358,24 @@ def _attribute_cascade(base: VendorResult, other: VendorResult,
     return None
 
 
+def _cascade_signature_check(fb, fo, start_i, base_name, other_name) -> List[str]:
+    """D4 级联尾部签名检验（2026-10-30 对账优化路线图）：首点根因归因后，
+    被吸收的尾部逐位置分歧仍须满足级联签名——同 symbol、同方向（数量/价格
+    差是级联的自然形态）。签名断裂（位置 i 两侧 symbol 不同或方向不同）=
+    根因解释不了的独立分歧 → 第二 bug 候选，显性化标记不静默吸收。
+    注：尾部长度差（一侧多出的单）不校验——级联可自然产生不同次数的调仓
+    （fx 实证 9 vs 13 笔）；只校验两侧共有的逐位置对齐段。
+    """
+    breaks = []
+    for i in range(max(start_i, 0), min(len(fb), len(fo))):
+        a, b = fb[i], fo[i]
+        if a[0] != b[0]:      # symbol 不同——级联改数量不改标的
+            breaks.append(f"#{i}: symbol {base_name}={a[0]} vs {other_name}={b[0]}")
+        elif a[1] != b[1]:    # 方向翻转——同标的反方向非数量级联形态
+            breaks.append(f"#{i}: {a[0]} side {base_name}={a[1]} vs {other_name}={b[1]}")
+    return breaks[:10]
+
+
 def compare_results(base: VendorResult, other: VendorResult,
                     base_name: str = 'native', other_name: str = 'vendor',
                     opts: Optional[CompareOptions] = None) -> CompareReport:
@@ -434,6 +452,21 @@ def compare_results(base: VendorResult, other: VendorResult,
                     rep.cascade_root = root
                     rep.notes.append(f"首分歧点 #{first_i} 归因: {root}；"
                                      f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
+        # D4 级联尾部签名检验：归因成立 ≠ 尾部全部可信——逐位置校验被吸收
+        # 尾部的级联签名（同 symbol 同方向），断裂处=根因解释不了的独立分歧
+        # （第二 bug 候选），显性化标记（unexplained_residual）不阻断：历史级联
+        # 形态中调仓序列 symbol/side 应完全同构，仅数量随基数发散。
+        if rep.cascade_root:
+            n2 = min(len(fb), len(fo))
+            first2 = next((i for i in range(n2) if fb[i] != fo[i]), n2)
+            breaks = _cascade_signature_check(fb, fo, first2, base_name, other_name)
+            if breaks:
+                rep.notes.append(
+                    f"级联尾部签名断裂 {len(breaks)} 处（第二分歧候选，建议人工"
+                    f"复核）：" + "; ".join(breaks[:5]))
+                # residual 进 notes + order_diffs 留档（branch 由 verdict 段
+                # 统一定，保持 KNOWN_DIFF 语义——residual 是显性化不阻断）
+                rep.order_diffs = (rep.order_diffs or []) + breaks
 
     # ---- 2. 成交价格（成交流一致时逐笔比）----
     if rep.same_filled and fillb:
