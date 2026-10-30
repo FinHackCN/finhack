@@ -552,6 +552,18 @@ def compare_results(base: VendorResult, other: VendorResult,
         rep.verdict = 'KNOWN_DIFF'
         rep.branch = ('schedule_divergence' if rep.schedule_divergence
                       else 'cascade_attributed')
+        # 2026-10-30 宽幅闸门（用户质疑「尾部认级联会否藏第二分歧」触发）：
+        # 级联形态下权益差超容差是合法的（两套基数各自演化，不加硬闸）——
+        # 但超宽 gap（>1000bp）时尾部藏着级联之外第二独立分歧的概率上升，
+        # 不得无声放行：branch 加 wide_gap 标记 + notes 强制提示人工复核
+        # （镜像拒单分支的权益闸是 S3 加的；本分支此前完全无权益检查——
+        # 首个被吸收尾部的显性化通道）。
+        if not rep.same_final_equity and abs(rep.equity_gap_bp or 0) > 1000:
+            rep.branch += '_wide_gap'
+            rep.notes.append(
+                f"级联归因下期末权益差 {rep.equity_gap_bp}bp 超宽（>1000bp）："
+                f"级联形态本身合法，但尾部可能藏有级联之外的第二独立分歧——"
+                f"建议人工复核被吸收的尾部成交明细（order_diffs 全量已留档）")
     else:
         rep.verdict = 'MISMATCH'
         rep.branch = 'unexplained'

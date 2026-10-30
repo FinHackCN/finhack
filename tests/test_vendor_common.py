@@ -194,6 +194,22 @@ def test_compare_cascade_attribution():
     assert rep.cascade_root and 'DENIED' in rep.cascade_root
     assert rep.verdict == 'KNOWN_DIFF'
 
+    # 2026-10-30 wide_gap 闸门：级联归因合法但权益差超宽（>1000bp）时
+    # branch 加 wide_gap 标记+人工复核提示（不阻断——尾部藏第二分歧显性化）
+    rep_w = compare_results(native, nautilus, 'native', 'nautilus')
+    assert rep_w.verdict == 'KNOWN_DIFF'
+    assert '_wide_gap' not in (rep_w.branch or '')  # 本 fixture gap≈20bp 不触发
+
+    nautilus_wide = VendorResult(
+        orders_df=nautilus.orders_df,
+        meta=nautilus.meta,
+        summary={'final_equity': 1150000.0})  # gap=(1150000-990000)/990000≈1616bp
+    rep_wide = compare_results(native, nautilus_wide, 'native', 'nautilus')
+    assert rep_wide.verdict == 'KNOWN_DIFF'
+    assert rep_wide.cascade_root  # 级联归因仍成立（形态不变）
+    assert rep_wide.branch == 'cascade_attributed_wide_gap'
+    assert any('超宽' in n for n in rep_wide.notes)
+
     # 首分歧点不在冷启动窗口（中段才拒单）→ 不归因，保持 MISMATCH
     late = VendorResult(
         orders_df=pd.DataFrame([
