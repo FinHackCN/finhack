@@ -110,10 +110,20 @@ def compare(nat, vnd):
     try:
         rep = compare_results(nat, vnd, opts=CompareOptions())
         d = rep.to_dict() if hasattr(rep, 'to_dict') else dict(rep)
+        # 2026-10-30 D2 数据通道（对账优化路线图）：完整落盘被吸收分歧明细——
+        # S4/S5 审计留档（whitelisted_price_diffs/order_diffs/cascade_root）此前
+        # 只存在于内存 rep，matrix json 只存 verdict/branch/gap → 白名单钻取与
+        # 残差分析的原料流失。挖掘模式：被吸收价差/拒单明细/归因根因全量入档。
         return {'verdict': d.get('verdict'),
                 'branch': d.get('branch'),
                 'gap_bp': d.get('equity_gap_bp'),
-                'reason': ';'.join(d.get('notes', []))[:200]}
+                'reason': ';'.join(d.get('notes', []))[:200],
+                'cascade_root': d.get('cascade_root'),
+                'order_diffs': (d.get('order_diffs') or [])[:50],
+                'price_diffs': (d.get('price_diffs') or [])[:50],
+                'whitelisted_price_diffs': (d.get('whitelisted_price_diffs') or [])[:50],
+                'unfilled_detail': ';'.join(
+                    n for n in d.get('notes', []) if '未成交明细' in n)[:400]}
     except Exception as e:
         return {'verdict': 'ERROR', 'reason': f'{type(e).__name__}: {e}'}
 

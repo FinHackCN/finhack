@@ -102,7 +102,11 @@ def _equity_df(daily_history: List[Dict[str, Any]],
         rows.append({
             'date': str(d.get('date')),
             'cash': float(d.get('cash_available', d.get('cash', 0)) or 0),
-            'market_value': float(d.get('market_value', 0) or 0),
+            # 2026-10-30 修复（不变量检查器 I1 抓获）：daily_record 的键是
+            # positions_value（backtest_engine L1740），原联 'market_value' 键
+            # 不存在→恒 0——equity_df 持仓期间 market_value 列恒 0 而 total 含
+            # 市值，三列不自洽（现金+市值≠总资产），外部消费者无法对账。
+            'market_value': float(d.get('positions_value', d.get('market_value', 0)) or 0),
             'total': total,
             'returns': (total / prev - 1) if prev else 0.0,
         })
@@ -143,8 +147,27 @@ def assemble_result(bt, ctx_meta: Optional[Dict[str, Any]] = None) -> VendorResu
         res.trades_df = trades[trades['filled_volume'] > 0][
             ['order_id', 'symbol', 'side', 'avg_fill_price', 'filled_volume']].rename(
             columns={'avg_fill_price': 'price', 'filled_volume': 'volume'})
-        res.trades_df = res.trades_df.assign(commission=0.0, tax=0.0,
-                                             ts=trades.loc[res.trades_df.index, 'submit_ts'])
+        # 2026-10-30 修复（不变量检查器 I2 抓获）：费用列原硬编码 0——引擎
+        # 实际扣费（资金守恒链实证佣金 5 元/笔+印花税）但 Trade.commission/tax
+        # 未被投影，成交表费用列失真（外部对账/用户分析会误判零费率）。
+        # 按 order_id 聚合 tc.trades 真费用，无匹配兑底 0（兼容无费用场景）。
+        _fee = {}
+        try:
+            _trs = getattr(tc, 'trades', None) or []
+            if hasattr(_trs, 'values'):
+                _trs = list(_trs.values())   # dict 形态（engine 绩效段用法）
+            for t in _trs:                    # list 形态（get_trades_sync 用法）
+                oid = getattr(t, 'order_id', None)
+                if oid:
+                    c, x = _fee.get(oid, (0.0, 0.0))
+                    _fee[oid] = (c + float(getattr(t, 'commission', 0) or 0),
+                                 x + float(getattr(t, 'tax', 0) or 0))
+        except Exception:
+            _fee = {}
+        res.trades_df = res.trades_df.assign(
+            commission=res.trades_df['order_id'].map(lambda o: _fee.get(o, (0.0, 0.0))[0]),
+            tax=res.trades_df['order_id'].map(lambda o: _fee.get(o, (0.0, 0.0))[1]),
+            ts=trades.loc[res.trades_df.index, 'submit_ts'])
     res.summary = compute_summary(res.equity_df, res.trades_df)
     res.summary['orders_submitted'] = int(len(res.orders_df))
     res.meta = {
