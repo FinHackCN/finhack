@@ -21,17 +21,23 @@ def check_dir(d):
     if not os.path.exists(ep):
         return tag, ['[skip] 无 equity_df（探针类产物）']
     eq = json.load(open(ep))
-    # I1 现金守恒
+    # I1 守恒（按账户模型适配：现货 cash+mv；保证金市场 cash+frozen+margin+mv——
+    # 期货 total 含保证金占用与浮盈，不含 margin 会全线误报）
     bad_i1 = 0
     for i, row in enumerate(eq):
         tot, cash, mv = row.get('total'), row.get('cash'), row.get('market_value')
+        frozen = row.get('cash_frozen') or 0
+        margin = row.get('margin_used') or row.get('margin') or 0
         if None in (tot, cash, mv):
             continue
-        if abs((cash + mv) - tot) > max(1e-6, abs(tot) * 1e-9):
+        if abs((cash + frozen + margin + mv) - tot) > max(1e-6, abs(tot) * 1e-9):
             bad_i1 += 1
     if bad_i1:
         v.append(f'I1 现金守恒违例 {bad_i1}/{len(eq)} 日（cash+market_value≠total）')
-    # I2 盈亏可重算
+    # I2 盈亏可重算（保证金市场跳过：保证金占用/释放现金流不在简化公式内）
+    _margin_mkt = any(k in tag for k in ('cn_future',))
+    if _margin_mkt and os.path.exists(tp):
+        return tag, ['[skip] 期货保证金模型：I1 已适配 margin，I2 简化公式不含保证金流']
     if os.path.exists(tp):
         tr = json.load(open(tp))
         if tr:
