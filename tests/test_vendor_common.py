@@ -579,3 +579,112 @@ def test_compare_schedule_divergence_attribution():
              ['2018-03-01', '2018-03-05'])
     rep3 = compare_results(native, bt3, 'native', 'backtrader')
     assert rep3.schedule_divergence is False
+
+
+# ============================================================
+# (symbol,side,vol) 按成交日桶集合对齐（2026-10-30 D4 首战缺口修复）
+# 场景：buyhold_top 多标的组合卖出顺序两侧不同（native get_positions 序
+# vs bt 提交序）→ 逐位置比对天然断裂，但两流是同一批成交的排列。
+# ============================================================
+
+def _sa_row(sym, side, vol, px, ts):
+    return {'symbol': sym, 'side': side, 'volume': vol, 'filled_volume': vol,
+            'avg_fill_price': px, 'status': 'FILLED',
+            'submit_ts': ts, 'fill_ts': ts}
+
+
+_SA_CTX = {'market': 'cn_stock', 'freq': '1d', 'start_time': '2024-02-01',
+           'end_time': '2024-05-31', 'strategy': 'buyhold_top', 'cash': 1000000}
+
+
+def _sa_mk(rows, final=1000000.0):
+    return VendorResult(orders_df=pd.DataFrame(rows), meta={'ctx': dict(_SA_CTX)},
+                        summary={'final_equity': final})
+
+
+def test_compare_set_aligned_multi_symbol():
+    """多标的顺序差 → 集合对齐成立 → KNOWN_DIFF / set_aligned_order（非 MISMATCH）。"""
+    buys = [_sa_row(s, 'BUY', v, 10.0, '2024-02-05T15:00:00') for s, v in
+            [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    sells = [_sa_row(s, 'SELL', v, 10.2, '2024-03-08T15:00:00') for s, v in
+             [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    sells_reorder = [sells[2], sells[0], sells[1]]   # bt 提交序（顺序差）
+    native = _sa_mk(buys + sells)
+    bt = _sa_mk(buys + sells_reorder, final=1000100.0)   # 10bp 内
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert not rep.same_filled            # 逐位置断裂（顺序差）
+    assert rep.same_filled_set            # 集合对齐成立
+    assert rep.set_aligned_swaps == 3     # 3 处卖出顺序差
+    assert rep.verdict == 'KNOWN_DIFF'
+    assert rep.branch == 'set_aligned_order'
+    assert any('集合对齐成立' in n for n in rep.notes)
+    assert not rep.price_diffs            # 配对比价（同 key 同价）无超差
+
+
+def test_compare_set_align_rejects_content_diff():
+    """桶内集合差（一侧少一标的）不吸收——集合对齐不是内容差吸尘器。"""
+    buys = [_sa_row(s, 'BUY', v, 10.0, '2024-02-05T15:00:00') for s, v in
+            [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    sells = [_sa_row(s, 'SELL', v, 10.2, '2024-03-08T15:00:00') for s, v in
+             [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    sells_missing = [sells[1], sells[2]]   # bt 侧少 600519 一笔卖出
+    native = _sa_mk(buys + sells)
+    bt = _sa_mk(buys + sells_missing, final=1000100.0)
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert not rep.same_filled_set
+    assert any('集合对齐不成立' in n for n in rep.notes)
+    assert rep.verdict == 'MISMATCH'       # 无级联/调度根因 → 不放行
+
+
+def test_compare_set_align_rejects_cross_day():
+    """跨日内容差不吸收（fx 调度差形态防护）：同批卖出顺延到另一日 +
+    顺序差 → 桶集合不同 → 对齐失败（调度差语义走专门归因，不被顺序白名单吞）。"""
+    buys = [_sa_row(s, 'BUY', v, 10.0, '2024-02-05T15:00:00') for s, v in
+            [('600519.SH', 100), ('000858.SZ', 200)]]
+    sells = [_sa_row(s, 'SELL', v, 10.2, '2024-03-08T15:00:00') for s, v in
+             [('600519.SH', 100), ('000858.SZ', 200)]]
+    sells_nextday = [_sa_row('000858.SZ', 'SELL', 200, 10.2, '2024-03-11T15:00:00'),
+                     _sa_row('600519.SH', 'SELL', 100, 10.2, '2024-03-11T15:00:00')]
+    native = _sa_mk(buys + sells)
+    bt = _sa_mk(buys + sells_nextday, final=1000100.0)
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert not rep.same_filled_set
+    assert any('成交日桶集合不同' in n for n in rep.notes)
+
+
+def test_compare_set_align_price_check():
+    """集合对齐后仍过配对比价关：桶内配对价差超容差 → price_diffs → MISMATCH
+    （顺序差白名单不豁免价格分歧）。"""
+    buys = [_sa_row(s, 'BUY', v, 10.0, '2024-02-05T15:00:00') for s, v in
+            [('600519.SH', 100), ('000858.SZ', 200)]]
+    sells_b = [_sa_row('600519.SH', 'SELL', 100, 10.2, '2024-03-08T15:00:00'),
+               _sa_row('000858.SZ', 'SELL', 200, 20.4, '2024-03-08T15:00:00')]
+    # bt：顺序差 + 000858 卖价 24.5（+20% > 1% 容差；两 vendor 价基准能力同 → 白名单不吸收）
+    sells_o = [_sa_row('000858.SZ', 'SELL', 200, 24.5, '2024-03-08T15:00:00'),
+               _sa_row('600519.SH', 'SELL', 100, 10.2, '2024-03-08T15:00:00')]
+    native = _sa_mk(buys + sells_b)
+    bt = _sa_mk(buys + sells_o, final=1000100.0)
+    rep = compare_results(native, bt, 'native', 'rqalpha')
+    assert rep.same_filled_set                 # 集合对齐仍成立（内容一致）
+    assert rep.price_diffs                     # 但配对比价抓到超差
+    assert rep.verdict == 'MISMATCH'
+    assert any('000858' in d for d in rep.price_diffs)
+
+
+def test_compare_set_align_skips_signature_check():
+    """D4 交互：集合对齐成立 + 级联归因成立时签名检验跳过（顺序表象非第二分歧）。"""
+    # native：买入 3 标的 + 首日 1 笔拒单（冷启动形态，暖机 7 天内）+ 卖出顺序 A
+    buys = [_sa_row(s, 'BUY', v, 10.0, '2024-02-05T15:00:00') for s, v in
+            [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    rejected = {'symbol': '000001.SZ', 'side': 'BUY', 'volume': 100,
+                'filled_volume': 0, 'avg_fill_price': 0.0, 'status': 'REJECTED',
+                'submit_ts': '2024-02-05T15:00:00', 'fill_ts': None}
+    sells = [_sa_row(s, 'SELL', v, 10.2, '2024-03-08T15:00:00') for s, v in
+             [('600519.SH', 100), ('000858.SZ', 200), ('601318.SH', 300)]]
+    native = _sa_mk(buys + [rejected] + sells)
+    bt = _sa_mk(buys + [sells[2], sells[0], sells[1]], final=1000100.0)
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert rep.same_filled_set
+    if rep.cascade_root:   # 冷启动归因成立时
+        assert any('签名检验跳过' in n for n in rep.notes)
+        assert not any('签名断裂' in n for n in rep.notes)

@@ -44,7 +44,9 @@ class CompareOptions:
 @dataclass
 class CompareReport:
     same_orders: bool = False            # 提交流一致
-    same_filled: bool = False            # 成交流一致
+    same_filled: bool = False            # 成交流一致（逐位置）
+    same_filled_set: bool = False        # 成交流集合一致（按日桶 (sym,side,vol)——顺序差白名单）
+    set_aligned_swaps: int = 0           # 集合对齐成立时的逐位置顺序差处数（审计留档）
     same_final_equity: bool = False
     cascade_root: Optional[str] = None   # 首分歧点归因（冷启动语义级联时非空）
     schedule_divergence: bool = False    # 调度模型差归因（日历驱动 vs 数据驱动，fx 实证 2026-10-29）
@@ -62,6 +64,8 @@ class CompareReport:
         return {
             'same_orders': self.same_orders,
             'same_filled': self.same_filled,
+            'same_filled_set': self.same_filled_set,
+            'set_aligned_swaps': self.set_aligned_swaps,
             'same_final_equity': self.same_final_equity,
             'cascade_root': self.cascade_root,
             'schedule_divergence': self.schedule_divergence,
@@ -119,13 +123,24 @@ def _orders_flow(res: VendorResult) -> List[Tuple[str, str, int]]:
     return rows
 
 
-def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
+def _filled_flow(res: VendorResult, with_date: bool = False):
     """已成交单的 (symbol, side, volume, avg_fill_price) 序列（提交顺序）。
+
+    with_date=True 时返回 (date, symbol, side, volume, avg_fill_price) 5 元组
+    ——集合对齐（_set_align_fills）的按日分桶原料；date 取 fill_ts 优先
+    （_row_fill_date），解析失败 ''（未知日桶）。
 
     判定优先级：status 含 FILL > filled_volume>0 > trades_df 投影退化。
     拒单/未成交单被排除——它们是"提交流差异的合法解释"（白名单第一关）。
     """
-    out: List[Tuple[str, str, int, float]] = []
+    out: List[tuple] = []
+
+    def _emit(row, sym, side, vol, px):
+        if with_date:
+            out.append((_row_fill_date(row), sym, side, vol, px))
+        else:
+            out.append((sym, side, vol, px))
+
     df = res.orders_df
     if df is not None and not df.empty:
         sym_col = _pick(df, ('symbol', 'instrument_id', 'order_book_id'))
@@ -148,7 +163,7 @@ def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
                 # 注：round 而非 int——引擎内部浮点尾差（0.99999999）被
                 # int() 截成 0 会造成伪流差异（cryptoswap 实测）
                 px = float(r[px_col]) if px_col else 0.0
-                out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]), vol, px))
+                _emit(r, str(r[sym_col]).split('.')[0], _norm_side(r[side_col]), vol, px)
             except Exception:
                 continue
         return out
@@ -166,11 +181,74 @@ def _filled_flow(res: VendorResult) -> List[Tuple[str, str, int, float]]:
         try:
             # round 与 orders_df 路径一致（引擎浮点尾差 0.99999999 被 int()
             # 截 0 的伪流差异，两路径须同规则）
-            out.append((str(r[sym_col]).split('.')[0], _norm_side(r[side_col]),
-                        round(float(r[vol_col])), float(r[px_col]) if px_col else 0.0))
+            _emit(r, str(r[sym_col]).split('.')[0], _norm_side(r[side_col]),
+                  round(float(r[vol_col])), float(r[px_col]) if px_col else 0.0)
         except Exception:
             continue
     return out
+
+
+def _set_align_fills(db, do, base_name: str, other_name: str):
+    """(symbol, side, volume) 按成交日桶多重集合对齐（多标的组合适配）。
+
+    D4 首战缺口（2026-10-30 多标的矩阵实证）：buyhold_top 组合的卖出顺序两侧
+    不同（native 按 get_positions 序、bt 按提交序）→ 逐位置比对天然断裂，但
+    两流是同一批成交的排列。按成交日分桶、桶内 (symbol,side,vol) 多重集合
+    完全相等 → 判「内容一致仅顺序差」；否则不吸收（见边界）。
+
+    防滥用边界（方法学）——集合对齐是顺序差白名单，不是内容差吸尘器：
+      1. 成交日桶集合须相同——跨日内容差不吸收（fx 调度差形态 native 3-02
+         vs bt 3-03 的同内容不同日会被桶集合差挡下）；
+      2. 桶内多重集合须完全相等——缺标的/多标的/数量差不吸收（级联/拒单
+         差异走原路径，vol 跟 symbol 绑定故数量级联不进白名单）；
+      3. 对齐后仍须过桶内配对比价（§2）与期末权益两关——顺序差不豁免价差。
+
+    返回 (aligned, swaps, pairs, mismatch_notes)：
+      aligned  集合对齐是否成立；
+      swaps    逐位置顺序差处数（审计留档）；
+      pairs    桶内按 (symbol,side,vol) 配对的 (a,b) 列表（比价原料）；
+      notes    对齐不成立的桶差明细（前 10 条）。
+    """
+    from collections import Counter
+
+    def _bucket(flow):
+        b: Dict[str, list] = {}
+        for x in flow:
+            b.setdefault(x[0], []).append(x)
+        return b
+
+    bb, bo = _bucket(db), _bucket(do)
+    notes: List[str] = []
+    if set(bb) != set(bo):
+        ob_ = sorted(set(bb) - set(bo))[:5]
+        oo_ = sorted(set(bo) - set(bb))[:5]
+        notes.append(f"成交日桶集合不同: {base_name} 独有 {ob_} / {other_name} 独有 {oo_}")
+        return False, 0, None, notes
+    pairs, mism, swaps = [], [], 0
+    for day in sorted(bb):
+        lb, lo = bb[day], bo[day]
+        cb = Counter((x[1], x[2], x[3]) for x in lb)
+        co = Counter((x[1], x[2], x[3]) for x in lo)
+        if cb != co:
+            kb, ko = dict(cb - co), dict(co - cb)
+            mism.append(f"[{day or '未知日'}] {base_name} 独有 {kb} / {other_name} 独有 {ko}")
+            continue
+        for a, b_ in zip(lb, lo):
+            if a[1:4] != b_[1:4]:
+                swaps += 1
+        gb, go = {}, {}
+        for x in lb:
+            gb.setdefault((x[1], x[2], x[3]), []).append(x)
+        for x in lo:
+            go.setdefault((x[1], x[2], x[3]), []).append(x)
+        for k in sorted(gb):
+            # pairs 产 4 元组 (sym,side,vol,px)——与 §2 比价循环的索引语义
+            # 对齐（a[3]=px）；剥掉桶日期，防 5 元组错位取 vol 当价（首跑单测
+            # 即抓：配对成功但 gap 恒 0 的静默假象）
+            pairs.extend(zip((x[1:] for x in gb[k]), (y[1:] for y in go[k])))
+    if mism:
+        return False, swaps, None, mism[:10]
+    return True, swaps, pairs, notes
 
 
 def _row_unfilled(row: Optional[pd.Series]) -> bool:
@@ -182,27 +260,49 @@ def _row_unfilled(row: Optional[pd.Series]) -> bool:
     return bool(fv is not None and float(fv or 0) == 0)
 
 
+def _parse_ts(v) -> Optional[pd.Timestamp]:
+    """时间列值归一解析（iso 串 / datetime / int64 纳秒——nautilus orders 报表
+    时间列是 int64 ns，>1e17 按 epoch ns 解）。失败返回 None。"""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    try:
+        fv = float(v)   # np.int64/np.float64 统一（isinstance 不过 numpy 标量）
+    except (TypeError, ValueError):
+        fv = None       # 字符串/时间戳对象 → 走 pd.Timestamp 解析
+    try:
+        return pd.Timestamp(int(fv), unit='ns') if (fv is not None and abs(fv) > 1e17) \
+            else pd.Timestamp(str(v))
+    except Exception:
+        return None
+
+
 def _row_near_start(row: Optional[pd.Series], start: str, warmup_days: int) -> bool:
     if row is None or not start:
         return False
     for c in ('submit_ts', 'ts_init', 'ts_last', 'ts', 'created_time'):
         if c not in row.index:
             continue
-        v = row[c]
-        if v is None or (isinstance(v, float) and pd.isna(v)):
-            continue
-        try:
-            fv = float(v)   # np.int64/np.float64 统一（isinstance 不过 numpy 标量）
-        except (TypeError, ValueError):
-            fv = None       # 字符串/时间戳对象 → 走 pd.Timestamp 解析
-        try:
-            # nautilus orders 报表时间列是 int64 纳秒（>1e17）——按 ns epoch 解析
-            ts = pd.Timestamp(int(fv), unit='ns') if (fv is not None and abs(fv) > 1e17) \
-                else pd.Timestamp(str(v))
+        ts = _parse_ts(row[c])
+        if ts is not None:
             return (ts - pd.Timestamp(start)).days <= warmup_days
-        except Exception:
-            continue
     return False
+
+
+_DATE_COLS = ('fill_ts', 'submit_ts', 'ts_init', 'ts_last', 'ts',
+              'created_time', 'trade_at', 'created_at')
+
+
+def _row_fill_date(row: Optional[pd.Series]) -> str:
+    """行成交日期 YYYY-MM-DD（fill_ts 优先，提交时间回退；解析失败 ''）。"""
+    if row is None:
+        return ''
+    for c in _DATE_COLS:
+        if c not in row.index:
+            continue
+        ts = _parse_ts(row[c])
+        if ts is not None:
+            return str(ts)[:10]
+    return ''
 
 
 def _row_fill_px(row: Optional[pd.Series]) -> Optional[float]:
@@ -425,6 +525,27 @@ def compare_results(base: VendorResult, other: VendorResult,
                 f"提交流一致而成交流不一致：一侧存在拒单/未成交（{base_name} 未成交 "
                 f"{ub} 笔、{other_name} 未成交 {uo} 笔）→ 拒单语义白名单")
 
+    # ---- 1b'. (symbol,side,vol) 按成交日桶集合对齐（多标的组合适配）----
+    # D4 首战缺口（2026-10-30 多标的矩阵实证）：buyhold_top 组合卖出顺序两侧
+    # 不同（native get_positions 序 vs bt 提交序）→ 逐位置比对天然断裂，但
+    # 两流是同一批成交的排列。集合对齐成立 → set_aligned_order 白名单；
+    # 边界（防吸尘器化）：跨日内容差/桶内集合差不吸收，对齐后仍过比价+权益两关。
+    set_pairs = None
+    if not rep.same_filled and fillb and fillo:
+        db, do = _filled_flow(base, with_date=True), _filled_flow(other, with_date=True)
+        aligned, swaps, set_pairs, set_mism = _set_align_fills(db, do, base_name, other_name)
+        if aligned:
+            rep.same_filled_set = True
+            rep.set_aligned_swaps = swaps
+            rep.notes.append(
+                f"成交流集合对齐成立（按成交日桶 (symbol,side,vol) 多重集合完全"
+                f"一致，{len(fillb)} 笔，逐位置顺序差 {swaps} 处）：多标的组合"
+                f"调仓顺序跨引擎不保证一致（native 持仓序 vs {other_name} 提交序）"
+                f"→ 顺序语义白名单（非引擎 bug）")
+        else:
+            rep.notes.append("集合对齐不成立（保持逐位置分歧路径）: "
+                             + "; ".join(set_mism[:3]))
+
     # ---- 1c. 首分歧点归因（冷启动语义级联）----
     # 场景：首日/暖机窗口内一侧拒单（如 nautilus MARKET_PRICE_UNAVAILABLE）而
     # 另一侧成交（native 允许首日收盘撮合），此后每次调仓数量因现金/持仓基数
@@ -456,7 +577,12 @@ def compare_results(base: VendorResult, other: VendorResult,
         # 尾部的级联签名（同 symbol 同方向），断裂处=根因解释不了的独立分歧
         # （第二 bug 候选），显性化标记（unexplained_residual）不阻断：历史级联
         # 形态中调仓序列 symbol/side 应完全同构，仅数量随基数发散。
-        if rep.cascade_root:
+        # 集合对齐成立时跳过：两侧已是同批成交的排列（集合相等），逐位置断裂
+        # 是顺序表象——排序后逐位置必然一致，检验无信息量（防误导性断裂报告）。
+        if rep.cascade_root and rep.same_filled_set:
+            rep.notes.append("级联尾部签名检验跳过：集合对齐已确认两侧为同批成交"
+                             "的排列，逐位置断裂为顺序差表象而非第二分歧候选")
+        elif rep.cascade_root:
             n2 = min(len(fb), len(fo))
             first2 = next((i for i in range(n2) if fb[i] != fo[i]), n2)
             breaks = _cascade_signature_check(fb, fo, first2, base_name, other_name)
@@ -468,9 +594,15 @@ def compare_results(base: VendorResult, other: VendorResult,
                 # 统一定，保持 KNOWN_DIFF 语义——residual 是显性化不阻断）
                 rep.order_diffs = (rep.order_diffs or []) + breaks
 
-    # ---- 2. 成交价格（成交流一致时逐笔比）----
+    # ---- 2. 成交价格（逐位置一致时按序比；集合对齐时按桶内 key 配对比）----
     if rep.same_filled and fillb:
-        for i, (a, b) in enumerate(zip(fillb, fillo)):
+        price_pairs = list(zip(fillb, fillo))
+    elif rep.same_filled_set and set_pairs:
+        price_pairs = set_pairs
+    else:
+        price_pairs = []
+    if price_pairs:
+        for i, (a, b) in enumerate(price_pairs):
             pa, pb = a[3], b[3]
             if pa > 0 and pb > 0:
                 gap = abs(pb - pa) / pa
@@ -560,13 +692,16 @@ def compare_results(base: VendorResult, other: VendorResult,
             and not rep.price_basis_whitelisted:
         rep.verdict = 'MATCH'
         rep.branch = 'strict_match'
-    elif ((rep.same_orders and rep.same_filled) or (rep.same_filled and fillb)) \
-            and not rep.price_diffs and (rep.same_final_equity or equity_unknown):
-        # 订单/成交流一致 + 价格无超差 + 权益在容差内（或无权益数据可核验）
-        # → 差异归入语义白名单
+    elif (((rep.same_orders and rep.same_filled) or (rep.same_filled and fillb)
+           or (rep.same_filled_set and fillb))
+            and not rep.price_diffs and (rep.same_final_equity or equity_unknown)):
+        # 订单/成交流一致（含集合对齐形态）+ 价格无超差 + 权益在容差内
+        # （或无权益数据可核验）→ 差异归入语义白名单
         rep.verdict = 'KNOWN_DIFF'
         if rep.price_basis_whitelisted:
             rep.branch = 'price_basis_whitelist'
+        elif rep.same_filled_set and not rep.same_filled:
+            rep.branch = 'set_aligned_order'
         elif rep.same_filled and fillb and not rep.same_orders:
             rep.branch = 'rejected_orders_whitelist'
         else:
