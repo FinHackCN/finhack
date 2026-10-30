@@ -62,16 +62,8 @@ ACCT = {'cn_future': 'futures'}
 # 已实现 _attribute_schedule_divergence 自动归因（2026-10-29，branch=
 # schedule_divergence），真实 fx 数据离线验证通过，不再需要预声明。
 EXPECTED_DIFF = {
-    # G6 cn_option 1d 补格首跑实证（2026-10-30）：native validate 的标的合法性
-    # 校验走 get_quotes——对 timebased-only 标的（10008793.SHO 不在 codebased
-    # parquet，1d 日文件在货）返回空 → 误拒「无行情数据」；bt 侧无此校验成交
-    # 2 笔（gap 0.0bp/收益相同）。策略视角 get_klines 正常可见 5 根——get_quotes
-    # 标的覆盖与 get_klines 不一致（engine-gaps #13），修复后回收本预声明。
-    ('cn_option', 'buyhold', '1d'):
-        '引擎缺口 engine-gaps #13：get_quotes 对 timebased-only 标的覆盖不及 '
-        'get_klines（策略可见 5 根但 _get_last_price 空）→ native 误拒 vs bt 成交；'
-        '日志实证 05-07 09:35「订单被拒绝: 10008793.SHO 无行情数据」（T-1 05-06 '
-        '日文件在货已排除数据缺失）',
+    # cn_option/buyhold/1d 预声明已回收（2026-10-30 #13 完整修复后 MATCH 0.1bp
+    # ——get_klines timebased 日文件回退落地，预声明过渡形态使命完成）
     ('us_stock', 'donchian_cross_1m', '1m'):
         '1m 当根可见性语义差（非引擎 bug）：native get_klines end=strict< 当前分钟'
         '（09:35 调度只见 09:34 bar）vs bt 含已收盘当根（见 09:35 bar）——donchian1m_probe '

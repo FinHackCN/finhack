@@ -2400,6 +2400,72 @@ class DataCenter:
         except Exception as e:
             logger.debug(f"[缓存回写] 写回缓存失败（不影响正常流程）: {e}")
 
+    _TB_CSV_COLS = ['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']
+
+    def _klines_from_timebased_files(self, codes, market, freq, start_time, end_time, fields=None):
+        """#13：timebased 日目录直读（data_interface 空时的回退）。
+
+        日历日遍历 {project}/data/market/kline/timebased/{market}/{freq}/年/月/日/，
+        只读存在目录；表头嗅探（iquant 源带表头 vs tushare 源无）；文件名
+        {market}_kline_merged.csv → glob 任意 {market}_kline_*.csv 多形态。
+        返回 MultiIndex(time,code) DataFrame；无数据返回 None。
+        """
+        import glob as _glob
+        try:
+            base = os.path.join(self.project_path, 'data', 'market', 'kline',
+                                'timebased', market, freq)
+            if not os.path.isdir(base):
+                return None
+            s0 = pd.Timestamp(start_time) if start_time else None
+            e1 = pd.Timestamp(end_time) if end_time else None
+            if s0 is None or e1 is None:
+                return None
+            cl = [codes] if isinstance(codes, str) else list(codes or [])
+            frames = []
+            d = s0.normalize()
+            end_n = e1.normalize() + pd.Timedelta(days=1)
+            while d <= end_n:
+                dp = os.path.join(base, f"{d.year}", f"{d.month:02d}", f"{d.day:02d}")
+                if os.path.isdir(dp):
+                    mp = os.path.join(dp, f"{market}_kline_merged.csv")
+                    if not os.path.exists(mp):
+                        cands = sorted(_glob.glob(
+                            os.path.join(dp, f"{market}_kline_*.csv")))
+                        mp = cands[0] if cands else None
+                    if mp and os.path.exists(mp):
+                        try:
+                            with open(mp) as fh:
+                                head = fh.readline().lower()
+                            has_header = ('time' in head) or ('code' in head)
+                            m_df = pd.read_csv(
+                                mp, names=self._TB_CSV_COLS,
+                                header=0 if has_header else None)
+                            if cl:
+                                m_df = m_df[m_df['code'].isin(cl)]
+                            if not m_df.empty:
+                                m_df['time'] = pd.to_datetime(
+                                    m_df['time']).dt.tz_localize(None)
+                                frames.append(m_df)
+                        except Exception:
+                            pass
+                d += pd.Timedelta(days=1)
+            if not frames:
+                return None
+            df = pd.concat(frames, ignore_index=True)
+            df = df[(df['time'] >= s0) & (df['time'] <= e1)]
+            if df.empty:
+                return None
+            # fields 过滤须始终保留 time/code（真凶实证：默认五字段不含它们，
+            # df[avail] 丢列后 set_index KeyError 被 except 吞成静默 None）
+            keep = [f for f in (fields or self._TB_CSV_COLS) if f in df.columns]
+            for k in ('time', 'code'):
+                if k in df.columns and k not in keep:
+                    keep.append(k)
+            return df[keep].set_index(['time', 'code']).sort_index()
+        except Exception as e:
+            logger.debug(f"[get_klines] #13 timebased 回退失败: {e}")
+            return None
+
     def get_klines(self, codes: Union[str, List[str]], freq: str = '1d',
                   start_time: Union[str, datetime] = None, end_time: Union[str, datetime] = None,
                   fields: List[str] = None, adj_type: str = 'none') -> pd.DataFrame:
@@ -2575,10 +2641,37 @@ class DataCenter:
         logger.debug(f"[DataCenter] get_klines返回: shape={result.shape if not result.empty else 'empty'}, "
                    f"empty={result.empty}")
 
-        if result.empty:
+        # 目标 codes 覆盖判定（#13）：空结果，或返回了数据但请求 codes 全部
+        # 缺失（data_interface 可能返回全市场 df 非空但无目标 code——cn_option
+        # 实证形态，空分支判断会漏掉）都视为未命中。
+        _cl = [query_codes] if isinstance(query_codes, str) else list(query_codes or [])
+        _have = set()
+        if not result.empty:
+            try:
+                _names = getattr(result.index, 'names', None) or []
+                if 'code' in _names:
+                    _have = set(result.index.get_level_values('code').unique())
+                elif 'code' in getattr(result, 'columns', []):
+                    _have = set(result['code'].unique())
+            except Exception:
+                pass
+        if result.empty or (_cl and not (set(_cl) & _have)):
             display_codes = query_codes[:3] if isinstance(query_codes, list) else query_codes
             logger.debug(f"[DataCenter] ⚠️ 返回空DataFrame！参数: codes={display_codes}, "
                          f"start={start_time}, end={end_time}")
+            # 【engine-gaps #13 完整修复 2026-10-30】timebased 日文件回退：data_interface
+            # 路径（codebased parquet 优先）对 timebased-only 标的（cn_option
+            # 10008793.SHO 实证：parquet 无、日文件在货 136 日）返回空——直读
+            # timebased 日目录（逻辑与 bt host _load_klines_timebased 对齐：表头
+            # 嗅探[iquart 带表头 vs tushare 无] + 文件名 merged→glob 多形态）。
+            # 只在空结果时触发，正常标的不进此路径；结果写回月缓存后续零成本。
+            tb = self._klines_from_timebased_files(
+                query_codes, market, freq, start_time, end_time, fields)
+            if tb is not None and not tb.empty:
+                logger.info(f"[get_klines] #13 timebased 日文件回退命中: "
+                            f"{len(tb)} 行 codes={display_codes}")
+                result = tb
+                self._write_back_to_cache(result, market, freq, requested_codes=query_codes)
 
         # 【O1优化】将加载的数据写回月度缓存，避免后续重复从磁盘加载
         # 注意：使用未过滤的result，因为缓存应包含完整月份数据
