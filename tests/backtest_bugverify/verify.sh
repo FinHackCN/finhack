@@ -53,8 +53,11 @@ else
   grep -q "\[VERIFY-v16-noon\] OK" "$LOGDIR/all.out" || { echo "v16 午休边界失效（A2 freq 默认）"; FAIL=1; }
   grep -q "\[VERIFY-v16-close\] OK" "$LOGDIR/all.out" || { echo "v16 收盘边界失效"; FAIL=1; }
   # v18 高频强度（G2）：单日 9 笔交替全成交 + 期末费率扣量持仓 + 现金守恒带
+  # 注：[HFT] 逐笔行在 runner LOGDIR 的 v18.log（run() 只把 [VERIFY- 行打进
+  # all.out——第二条断言曾错引 all.out 恒空，2026-11-01 full 首跑暴露后改锚
+  # final 行的 trades 计数）
   grep -q "VERIFY-v18-final] pos_vol=0.009" "$LOGDIR/all.out" || { echo "v18 高频探针失效（G2）"; FAIL=1; }
-  grep -acE "\[HFT\].*BUY #" "$LOGDIR/all.out" | grep -q "[5-9]" || { echo "v18 高频买入笔数不足"; FAIL=1; }
+  grep -qE "VERIFY-v18-final] pos_vol=0\.009[0-9]* trades=(9|1[0-9]|2[0-4]) " "$LOGDIR/all.out" || { echo "v18 高频成交笔数不足"; FAIL=1; }
   # v2b 涨停对称（缺口#4）：涨停日买入被拒（对照日成交+持仓保持 100）
   grep -q "\[VERIFY-V2b-protect\] OK pos_vol=100" "$LOGDIR/all.out" || { echo "v2b 涨停拒买失效（对称性）"; FAIL=1; }
   # v19 强平链路（缺口#1）：3-24 强平清零+残值未穿仓+强平成交入 trades（两 bug 修复锚）
