@@ -21,17 +21,22 @@ class GlobalCryptoSpotMarketAdapter(BaseMarket):
     支持7x24小时交易的加密货币现货市场
     """
     
-    def __init__(self, config: Dict[str, Any] = None):
+    def __init__(self, config: Dict[str, Any] = None, market_name: str = 'global_cryptospot'):
         """初始化全球加密货币现货市场适配器
         
         Args:
             config: 市场配置，如果为空则加载默认配置
+            market_name: 市场名（子类覆写用——cryptoswap/forex 继承本类，
+                须传各自市场名才能从 MARKET_CONFIG 拿对配置。v19b 探针
+                实证修复 2026-11-01：此前子类单参转发使 swap/fx 全套配置
+                落 'global_cryptospot' 现货档——is_derivatives=False →
+                cryptoswap 做空被拒+买入无保证金语义、fx 费率/时区全错）
         """
         # 如果没有提供配置，使用默认配置
         if not config:
             config = self._get_default_config()
             
-        super().__init__('global_cryptospot', config)
+        super().__init__(market_name, config)
         
         # 加密货币市场特有配置
         self.t_plus_zero = config.get('t_plus_zero', True)  # T+0制度

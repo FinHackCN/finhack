@@ -42,6 +42,7 @@ case "${1:-all}" in
   v11d) run v11d market=cn_stock start_time=2024-06-11 end_time=2024-06-17 freq=1d strategy=v11d_order cash=100000 ;;
   v12) run v12 market=cn_future start_time=2026-02-02 end_time=2026-02-09 freq=1d strategy=v12_future_api cash=200000 account_type=futures ;;
   v19) run v19 market=cn_future start_time=2026-03-23 end_time=2026-03-31 freq=1d strategy=v19_liquidation cash=200000 account_type=futures ;;
+  v19b) run v19b market=global_cryptoswap start_time=2024-02-27 end_time=2024-03-05 freq=1d strategy=v19b_short_liquidation cash=100000 account_type=futures ;;
   all)
     run v1 market=cn_stock start_time=2024-06-11 end_time=2024-06-14 freq=1d strategy=v1_lookahead cash=100000
     run v2 market=cn_stock start_time=2024-02-01 end_time=2024-02-07 freq=1d strategy=v2_limitdown cash=100000
@@ -61,6 +62,7 @@ case "${1:-all}" in
     run v2b market=cn_stock start_time=2024-02-19 end_time=2024-02-23 freq=1d strategy=v2b_limitup cash=100000
     run v19 market=cn_future start_time=2026-03-23 end_time=2026-03-31 freq=1d strategy=v19_liquidation cash=200000 account_type=futures
     run v18 market=global_cryptospot start_time=2024-04-01 end_time=2024-04-03 freq=1m strategy=v18_hft_probe cash=100000
+    run v19b market=global_cryptoswap start_time=2024-02-27 end_time=2024-03-05 freq=1d strategy=v19b_short_liquidation cash=100000 account_type=futures
     run v13a market=cn_stock start_time=2024-06-03 end_time=2024-06-05 freq=1m strategy=v13a_1m_visibility cash=100000
     run v13b market=cn_stock start_time=2024-07-01 end_time=2024-07-20 freq=1d strategy=v13b_dividend cash=100000
     run v14 market=cn_stock start_time=2024-01-10 end_time=2024-02-05 freq=1d strategy=v14_suspend cash=100000

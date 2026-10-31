@@ -1369,6 +1369,19 @@ class TradeCenter:
                                 del self.active_orders[order.order_id]
                             return
 
+            elif order.side == Side.SHORT_OPEN:
+                # 【v19b 探针实证修复 2026-11-01】直接下单的 SHORT_OPEN 成交解冻：
+                # 下单时 validate 已 freeze_cash(margin+费用)，原 fill handler 只有
+                # BUY/SELL 两分支——SHORT_OPEN 掉空不解冻，_update_account_sync 的
+                # L1660 段再扣 margin+费用 → 现金双扣。期货 1 手量级潜伏（cash 少一份
+                # 保证金、frozen 列残留补偿权益，v12 实测 frozen=2634 残留）；永续大
+                # 仓位爆形（cash=-80,674 → 触发账户资金检查主动平仓）。修复=成交时
+                # 先解冻（与 BUY 分支同构），结算扣款即单扣。
+                frozen_amount_short = getattr(order, '_frozen_amount', 0)
+                if frozen_amount_short > 0:
+                    self.account.unfreeze_cash(frozen_amount_short)
+                    order._frozen_amount = 0
+
             # 生成成交ID
             trade_id = f"trade_{self.trade_id_counter:06d}"
             self.trade_id_counter += 1

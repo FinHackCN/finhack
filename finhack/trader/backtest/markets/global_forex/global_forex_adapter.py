@@ -38,7 +38,9 @@ class GlobalForexMarketAdapter(GlobalCryptoSpotMarketAdapter):
             'min_commission': 0.0
         }
         
-        super().__init__(config)
+        # 【同族修复 2026-11-01】父类 SpotAdapter 单参签名，原转发使 fx 全套
+        # 配置（fees/tz/日历）落 'global_cryptospot' 档——经 market_name 参数修正。
+        super().__init__(config, market_name='global_forex')
         
         # 外汇特有属性
         self.market_name = 'global_forex'

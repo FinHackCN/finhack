@@ -28,8 +28,12 @@ class GlobalCryptoSwapMarketAdapter(GlobalCryptoSpotMarketAdapter):
         if not config:
             config = self._get_default_config()
 
-        # 传入 'global_cryptospot' 让父类初始化通过，然后覆写
-        super().__init__(config)
+        # 【v19b 探针实证修复 2026-11-01】父类 SpotAdapter 单参签名，原
+        # super().__init__(config) 转发后 BaseMarket 拿到的是 'global_cryptospot'
+        # 现货档配置——is_derivatives=False → 永续做空被拒+买入无保证金语义
+        # （而 engine 侧强平/funding 按永续跑，同一市场两套判定）。
+        # 修复=SpotAdapter.__init__ 增 market_name 参数（本类传 'global_cryptoswap'）。
+        super().__init__(config, market_name='global_cryptoswap')
 
         # 覆写市场名称
         self.market_name = 'global_cryptoswap'

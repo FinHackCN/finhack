@@ -64,6 +64,10 @@ else
   grep -q "\[VERIFY-v19-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19 强平未清零"; FAIL=1; }
   grep -q "\[VERIFY-v19-residual\] OK total=39504.80" "$LOGDIR/all.out" || { echo "v19 强平残值漂移（权益口径）"; FAIL=1; }
   grep -q "\[VERIFY-v19-trades\] OK entry=35手@5577 → 强平 2026-03-24@5119" "$LOGDIR/all.out" || { echo "v19 强平成交不可见/价格漂移"; FAIL=1; }
+  # v19b crypto 空头强平（缺口#1 另一半）：02-28 强平@61000（强平价 57866=entry×1.095 价格模型）
+  grep -q "\[VERIFY-v19b-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19b 空头强平未清零"; FAIL=1; }
+  grep -q "\[VERIFY-v19b-residual\] OK total=53710.13" "$LOGDIR/all.out" || { echo "v19b 空头强平残值漂移"; FAIL=1; }
+  grep -q "\[VERIFY-v19b-trades\] OK entry=5.674@52846 → 强平 2024-02-28@61000.0" "$LOGDIR/all.out" || { echo "v19b 强平成交不可见/价格漂移"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"
