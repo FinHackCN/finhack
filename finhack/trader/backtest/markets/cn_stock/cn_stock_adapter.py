@@ -62,6 +62,11 @@ class CnStockMarketAdapter(BaseMarket):
                 return 10
             if suffix in ('SHO', 'SZO'):
                 return 1
+            # 科创板（688 开头）：200 股起买、以 1 股为单位递增（2026-11-01
+            # comprehensive 语义定案实现）——lot=1 而非 200：250 股等非整百
+            # 量合法勿截整；起买量 200 在 place_order_sync 拒单校验。
+            if suffix == 'SH' and code.startswith('688'):
+                return 1
         except Exception:
             pass
         return self.trading_limits.get('lot_size', 100)

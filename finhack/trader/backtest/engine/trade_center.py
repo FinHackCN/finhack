@@ -471,6 +471,17 @@ class TradeCenter:
                 Log.logger.warning(f"[{time_str}] 订单数量无效({volume})，已拒绝: {symbol}")
                 return None
 
+            # 科创板 200 股起买（comprehensive 语义定案 2026-11-01 实现）：
+            # 688 开头买入不足 200 股拒单（真实规则：200 股起买、以 1 股为单位
+            # 递增——故 get_lot_size 对 688 返回 1 而非 200，250 股合法勿截整；
+            # 卖出不受起买量约束）。
+            if side == Side.BUY and str(symbol).startswith('688') and volume < 200:
+                bt_time = self.context.get('current_dt')
+                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                Log.logger.warning(
+                    f"[{time_str}] 科创板 200 股起买: {symbol} 买入{volume}股被拒绝")
+                return None
+
             # T+1检查：仅在T+1市场中，卖出时验证可用持仓是否充足
             if side == Side.SELL and self._is_t_plus_one():
                 position = self.positions.get(symbol)

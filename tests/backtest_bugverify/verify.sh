@@ -68,6 +68,9 @@ else
   grep -q "\[VERIFY-v19b-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19b 空头强平未清零"; FAIL=1; }
   grep -q "\[VERIFY-v19b-residual\] OK total=53710.13" "$LOGDIR/all.out" || { echo "v19b 空头强平残值漂移"; FAIL=1; }
   grep -q "\[VERIFY-v19b-trades\] OK entry=5.674@52846 → 强平 2024-02-28@61000.0" "$LOGDIR/all.out" || { echo "v19b 强平成交不可见/价格漂移"; FAIL=1; }
+  # v20 科创板 200 股起买（comprehensive 语义定案实现）：100 拒/200/250 成/450 无截整
+  grep -q "\[VERIFY-v20-final\] OK pos_vol=450.0" "$LOGDIR/all.out" || { echo "v20 科创板起买/递增失效"; FAIL=1; }
+  grep -q "\[VERIFY-v20-reject100\] OK" "$LOGDIR/all.out" || { echo "v20 科创板 100 股未拒"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"
