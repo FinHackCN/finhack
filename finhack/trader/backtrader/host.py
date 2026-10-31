@@ -456,6 +456,13 @@ class BacktraderHost:
         return self._bt_submit(symbol, getattr(side, 'value', side), int(volume), price)
 
     def order_buy(self, context, symbol, volume, price=None, **kw):
+        # 科创板 200 股起买（与 native place_order_sync 同款，2026-11-01 规则
+        # 同步：native 实现后 bt 桥未跟——top10_cn_stock 新基线首跑实锤分叉
+        # 「vendor 独有 ('688981','BUY',100)」→ 18 vs 20 笔级联 MISMATCH。
+        # lot=1 股递增（250 合法勿截整），与 cn_stock_adapter.get_lot_size 一致。
+        if str(symbol).startswith('688') and float(volume) < 200:
+            print(f"[bt-host] 科创板 200 股起买拒单: {symbol} BUY {volume}", flush=True)
+            return None
         return self._bt_submit(symbol, 'BUY', self._norm_vol(volume), price)
 
     def order_sell(self, context, symbol, volume, price=None, **kw):
