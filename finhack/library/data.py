@@ -382,15 +382,24 @@ class DataInterface:
             start_date = start_date.strftime('%Y-%m-%d %H:%M:%S')
         elif start_date is None:
             start_date = '2024-01-01 00:00:00'
+        elif len(start_date) == 8 and start_date.replace('-', '').isdigit():
+            # 【修复】8 位紧凑 YYYYMMDD（factorManager/indicatorEngine 等全链标准约定）：
+            # 原实现直接拼 ' 00:00:00' 成 '20251206 00:00:00'，下游 csv 路径按
+            # start_date[5:7] 切月份得到 '20' → month must be in 1..12 崩、数据静默丢失
+            _s = start_date.replace('-', '')
+            start_date = f"{_s[:4]}-{_s[4:6]}-{_s[6:8]} 00:00:00"
         elif ' ' not in start_date:
             # 如果只有日期没有时间，添加时间
             start_date = start_date + ' 00:00:00'
-            
+
         if isinstance(end_date, datetime):
             # 如果是datetime对象，保留完整时间信息
             end_date = end_date.strftime('%Y-%m-%d %H:%M:%S')
         elif end_date is None:
             end_date = datetime.now().strftime('%Y-%m-%d 23:59:59')
+        elif len(end_date) == 8 and end_date.replace('-', '').isdigit():
+            _e = end_date.replace('-', '')
+            end_date = f"{_e[:4]}-{_e[4:6]}-{_e[6:8]} 23:59:59"
         elif ' ' not in end_date:
             # 如果只有日期没有时间，添加时间
             end_date = end_date + ' 23:59:59'
@@ -461,6 +470,13 @@ class DataInterface:
                     data = self._load_timebased_klines(codes, market, freq, start_date, end_date, fields)
                     if not data.empty:
                         logger.info(f"[DataInterface] Timebased回退成功: {len(data)}条记录")
+
+            # 【P0-B1 时区归一】tz-aware 数据(如 flat parquet 的 Asia/Shanghai 戳)必须在复权/缓存前
+            # 统一为"市场本地钟面 naive"。否则: ①复权 merge_asof 对 naive/tz 混比抛错，被
+            # _apply_adjustment 整体 except 吞掉 → parquet 主路径静默失去复权;
+            # ②CSV 路径(slice 保当地钟面)与 parquet 路径(上海钟面)产出两套时间戳，
+            # 横截面算子 groupby('time') 分裂(如 us_stock 夏令时 21:30/22:30 双戳)。
+            data = self._normalize_kline_time(data, market)
 
             # 应用复权
             if adj_type != 'none' and market in ['cn_stock', 'cn_fund']:
@@ -911,7 +927,10 @@ class DataInterface:
             # flat parquet 是完整源(DB 直生), 优先用它(不再限制单年/>100 代码)。
             # 原来 single-code/跨年 走 per-code CSV, 而 CSV 可能部分缺失(如 2026 只有1-3月),
             # 导致查 4-6 月拿到不完整数据。改用 parquet 为主路径可避免。
-            use_parquet = PARQUET_AVAILABLE
+            # 【1m 性能修复】少量码(≤50)恢复 CSV 优先：parquet 按日排序写入、row group 统计
+            # 无法跳过无关行组，2 码查询也要全读(cn 1m 3.9GB/年 → 按需冷启动 12 分钟)；
+            # CSV 逐票文件天然精准(秒级)，且 CSV 缺时间覆盖时下方已有 flat parquet 兜底。
+            use_parquet = PARQUET_AVAILABLE and (codes is None or len(codes) > 50)
 
             logger.debug(f"[CodeBased] use_parquet={use_parquet}, 年份={years}, 代码数={len(codes)}")
 
@@ -2375,6 +2394,44 @@ class DataInterface:
         price_fields = {'open', 'high', 'low', 'close'}
         return bool(set(fields) & price_fields)
     
+    def _normalize_kline_time(self, df: pd.DataFrame, market: str) -> pd.DataFrame:
+        """K线时间戳归一：tz-aware → 市场本地时区钟面 → 剥 tz(naive)。【P0-B1】
+
+        - MultiIndex(time,code) 与普通 'time' 列两种形态均处理；
+        - naive 输入直接返回(零开销)——cn/hk 的 CSV 路径已是本地钟面 naive；
+        - 市场时区取 market_context.MARKET_CONFIG[market]['tz']，未知市场按 UTC。
+        """
+        if df is None or df.empty:
+            return df
+        from finhack.library.market_context import MARKET_CONFIG
+        tz_str = MARKET_CONFIG.get(market, {}).get('tz', 'UTC')
+        try:
+            if isinstance(df.index, pd.MultiIndex) and 'time' in (df.index.names or []):
+                t = df.index.get_level_values('time')
+            elif 'time' in df.columns:
+                t = df['time']
+            else:
+                return df
+            if not isinstance(getattr(t, 'dtype', None), pd.DatetimeTZDtype):
+                return df  # naive 已是本地钟面，无需处理
+            if isinstance(t, pd.Index):
+                t = t.to_series()
+            converted = t.dt.tz_convert(tz_str).dt.tz_localize(None)
+            df = df.copy()
+            if isinstance(df.index, pd.MultiIndex) and 'time' in (df.index.names or []):
+                # set_levels 要求"去重后的 level 值"，与逐行值不等长——必须整索引重建
+                arrays = [converted.values if name == 'time'
+                          else df.index.get_level_values(name)
+                          for name in df.index.names]
+                df.index = pd.MultiIndex.from_arrays(arrays, names=df.index.names)
+            else:
+                df['time'] = converted.values
+            logger.debug(f"[tz-normalize] {market}: tz-aware → {tz_str} 钟面 naive")
+            return df
+        except Exception as e:
+            logger.warning(f"[tz-normalize] {market} 时间戳归一失败(返回原数据): {e}")
+            return df
+
     def _normalize_adj_type(self, adj_type: str) -> str:
         """标准化复权类型参数"""
         adj_type_mapping = {
@@ -2425,8 +2482,8 @@ class DataInterface:
             
             result_df = df.copy()
             
-            # 价格字段
-            price_fields = ['open', 'high', 'low', 'close']
+            # 价格字段(vwap 随价格同口径复权：amount/volume 口径不含复权信息，需与 OHLC 一致缩放)【P0-B2 配套】
+            price_fields = ['open', 'high', 'low', 'close', 'vwap']
             available_price_fields = [field for field in price_fields if field in result_df.columns]
             
             if not available_price_fields:
