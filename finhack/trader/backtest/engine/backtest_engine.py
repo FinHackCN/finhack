@@ -1983,14 +1983,17 @@ class BacktestEngine:
             position_signed = position.volume if position.is_long else -position.volume
 
             try:
-                # 使用 cash_available 作为账户余额
-                # check_margin_call 内部计算: current_equity = account_balance + unrealized_pnl
-                # 即: current_equity = cash_available + unrealized_pnl
-                # 这等价于交易所的"可用余额 + 浮动盈亏"概念，是正确且稳健的做法
-                # 注：不能用 cash_available + margin_used(重算后) 或 total_assets，
-                # 因为 Issue 1 的 margin_used 实时重算会导致 cash_available + margin_used ≠ total_cash，
-                # 引入 error = unrealized_pnl × margin_ratio，对亏损仓位造成级联强平
-                account_balance = self.trade_center.account.cash_available
+                # 强平权益口径（v19 探针实证修复 2026-11-01）：
+                # 客户权益 = 可用现金 + 保证金占用 + 浮动盈亏（交易所「静态权益+动态权益」）。
+                # 原实现只传 cash_available（已扣保证金）→ 漏算 margin_used，
+                # 开仓当日即「权益<维持保证金」误触发强平（EG2605 35 手全仓实证：
+                # cash 63168 + pnl 0 < 维持 97597 → 开仓日强平 @开仓价）。
+                # 原注释顾虑的「margin_used 实时重算」已在 v7 修复（61e0947 定格
+                # 开仓价）后失效：cash+margin_used 恒=total_cash，浮盈亏走 pnl 通道。
+                account_balance = (
+                    float(getattr(self.trade_center.account, 'cash_available', 0) or 0)
+                    + float(getattr(self.trade_center.account, 'margin_used', 0) or 0)
+                )
 
                 margin_result = FutureMarginCalculator.check_margin_call(
                     symbol=symbol,
@@ -2135,6 +2138,13 @@ class BacktestEngine:
         total_cost = 0.0
         sell_cost_price = self.trade_center._update_position_sync(trade, total_cost)
         self.trade_center._update_account_sync(trade, total_cost, sell_cost_price)
+        # 强平成交入 trades 容器（v19 实证修复 2026-11-01）：原实现只更新
+        # 持仓/账户，漏 append trade_center.trades → 强平成交从策略 get_trades/
+        # trades_df 报表/invariant 对账全部不可见（显示层族 bug，同 3eb2e59）。
+        try:
+            self.trade_center.trades.append(trade)
+        except Exception:
+            pass
 
         if pos_key in self.trade_center.positions:
             del self.trade_center.positions[pos_key]

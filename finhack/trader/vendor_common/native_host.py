@@ -93,7 +93,7 @@ def _equity_df(daily_history: List[Dict[str, Any]],
     prev = None
     if initial_cash:
         rows.append({'date': str(init_date or '1970-01-01'),
-                     'cash': float(initial_cash),
+                     'cash': float(initial_cash), 'cash_frozen': 0.0,
                      'market_value': 0.0, 'total': float(initial_cash),
                      'returns': 0.0})
         prev = float(initial_cash)
@@ -102,6 +102,12 @@ def _equity_df(daily_history: List[Dict[str, Any]],
         rows.append({
             'date': str(d.get('date')),
             'cash': float(d.get('cash_available', d.get('cash', 0)) or 0),
+            # 2026-11-01 修复（limit_buy_fill 跨日限价冻结×I1 抓获）：daily_record
+            # 有 cash_frozen 键（engine L1738）但原投影丢弃 → 跨日冻结期
+            # cash 已扣而 frozen 列恒 0，I1 守恒（cash+frozen+margin+mv=total）
+            # 误报违例（cancel_probe 同日冻结同日释放从未暴露；跨日挂单首次
+            # 显形）。同 2026-10-30 market_value 键错位一族（第三次投影缺失）。
+            'cash_frozen': float(d.get('cash_frozen', 0) or 0),
             # 2026-10-30 修复（不变量检查器 I1 抓获）：daily_record 的键是
             # positions_value（backtest_engine L1740），原联 'market_value' 键
             # 不存在→恒 0——equity_df 持仓期间 market_value 列恒 0 而 total 含
