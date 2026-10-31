@@ -60,6 +60,16 @@ CASES = [
     # cn_future 清明+五一窗（2026-10-31 核实补入：此前「合约约束」记档针对 2025-09 国庆窗，
     # 2026-04~05 实证 39 交易日满货 A.DCE 全程——约束假设证伪，最后一格节假日补齐）
     ('holiday_cnfuture_1d',   'cn_future', '1d', 'buyhold', '2026-04-01', '2026-05-10', 'futures', 1_000_000),
+    # ---- 反思缺口 #2/#6 补强（2026-11-01）：限价成交方向对账 + 高频跨引擎对账。----
+    # 限价买单挂单→close 穿透→成交（首例 MATCH strict_match 0.0bp @10.58；
+    # 窗口考古 close 穿透标准——1d 撮合只看 close 不看 low，02-26 close 10.53≤10.54）
+    ('limitbuy_cn_stock_1d',  'cn_stock', '1d', 'limit_buy_fill', '2024-02-23', '2024-02-29', 'stock', 1_000_000),
+    # 限价卖单挂单→close 穿透→成交（native close 穿透成交 vs bt 逐 bar low 检查未成交
+    # → KNOWN_DIFF mirror_rejected −0.07bp：限价撮合粒度语义差首次在成交方向捕获归因）
+    ('limitsell_cn_stock_1d', 'cn_stock', '1d', 'limit_sell_fill', '2024-03-14', '2024-03-19', 'stock', 1_000_000),
+    # v18 高频探针跨引擎（G2 跨引擎形态 0→1：此前 native-only；bt host 分钟频率
+    # run_daily 语义修复后直接可跑——MATCH strict_match −2.26bp，9↔9 时槽全对齐）
+    ('hft_cryptospot_1m',     'global_cryptospot', '1m', 'v18_hft_probe', '2024-04-01', '2024-04-03', 'stock', 100000),
 ]
 
 

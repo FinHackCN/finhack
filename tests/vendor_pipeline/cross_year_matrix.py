@@ -39,18 +39,38 @@ YEAR_CROSS_CASES = [
     ('global_fx', '2017-11-01', '2018-02-28', 'buyhold'),
 ]
 
+# 1m 跨年档（反思缺口 #7：1m 年文件切换零覆盖——10 用例全 1d；1m 的
+# datetime 归一/tz 剥离混合[bt host 曾实锤 Mixed timezones]从未在跨年
+# 场景执行）。数据考古（timebased 1m）：cn 系 2023-12-29→2024-01-02 连续
+# （跨元旦休市）；crypto 12-31→01-01 7×24 连续。cn_future 合约取跨年两日
+# merged 文件交集（SI2405.GFEX——LC 系在 2023-12 段数据价格为 50 网格而 tick 表=20[广期所后续修订值]，封板校验误拒实证，故选 SI[tick=5 网格稳定]）；cn_stock 1m 全市场
+# 预载分钟级不可行（续五十一工程发现②）不选；策略：crypto/cn_fund 用
+# buyhold.py（回退机制同 cross_matrix），cn_future 用专用 buyhold_yr_1m。
+YEAR_CROSS_1M_CASES = [
+    ('global_cryptospot', '2023-12-29', '2024-01-03', 'buyhold', 1),
+    ('global_cryptoswap', '2023-12-29', '2024-01-03', 'buyhold', 1),
+    ('cn_fund', '2023-12-26', '2024-01-05', 'buyhold', 100),
+    ('cn_future', '2023-12-27', '2024-01-04', 'buyhold_yr_1m', 2),
+]
 
-def main() -> int:
-    out = '/tmp/cross_year'
-    os.makedirs(out, exist_ok=True)
+
+def run_cases(cases, freq, out, label):
     fails, no_data = [], []
-    for mkt, start, end, strat in YEAR_CROSS_CASES:
-        tag = f'{mkt}/{strat}/{start}~{end}'
-        print(f'\n===== [跨年] {tag} =====', flush=True)
-        keep = os.path.join(out, mkt)
+    total = 0
+    for case in cases:
+        if len(case) == 5:
+            mkt, start, end, strat, qty = case
+            cash = 1_000_000
+        else:
+            mkt, start, end, strat = case
+            qty, cash = None, 1_000_000
+        total += 1
+        tag = f'{mkt}/{strat}/{freq}/{start}~{end}'
+        print(f'\n===== [{label}] {tag} =====', flush=True)
+        keep = os.path.join(out, mkt + '_' + freq)
         os.makedirs(keep, exist_ok=True)
         try:
-            nat = run_native(mkt, strat, '1d', start, end, 1_000_000, keep)
+            nat = run_native(mkt, strat, freq, start, end, cash, keep)
             sn = nat.summary or {}
             eq = nat.equity_df
             # 跨年数据连续性核验：native 权益曲线日期须横跨年界（12月与1月都有行）
@@ -69,7 +89,7 @@ def main() -> int:
             print(f'  [FAIL-native] {str(e)[:150]}')
             continue
         try:
-            vnd = run_bt(mkt, strat, '1d', start, end, 1_000_000)
+            vnd = run_bt(mkt, strat, freq, start, end, cash)
             sv = vnd.summary or {}
             cmp = compare(nat, vnd)
             gap = None
@@ -90,8 +110,16 @@ def main() -> int:
             else:
                 fails.append(tag + '/bt-error')
                 print(f'  [bt-error→FAIL] {msg[:150]}')
-    print(f'\n===== 跨年矩阵: {len(YEAR_CROSS_CASES) - len(fails)}/{len(YEAR_CROSS_CASES)} '
+    print(f'\n===== {label}: {total - len(fails)}/{total} '
           f'pass | fails={fails or "无"} | bt无数据能力边界={no_data or "无"} =====')
+    return fails
+
+
+def main() -> int:
+    out = '/tmp/cross_year'
+    os.makedirs(out, exist_ok=True)
+    fails = run_cases(YEAR_CROSS_CASES, '1d', out, '跨年')
+    fails += run_cases(YEAR_CROSS_1M_CASES, '1m', out, '跨年1m')
     return 1 if fails else 0
 
 

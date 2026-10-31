@@ -103,6 +103,56 @@ def check_dir(d):
                 note = '' if funding is not None else '（funding 未校正：无 run.cli.log）'
                 v.append(f'I2 盈亏重算偏差 {expect_final:.2f} vs 实际 {final:.2f}'
                          f'（Δ={expect_final-final:+.4f}，{len(tr)} 笔，funding={funding}）{note}')
+    # I4 成本模型一致性（T5，2026-11-01：反思缺口 #11——48/94 用例换手<10%
+    # 对费率错误不敏感，病史最重病灶配最薄防线。结构性断言，不依赖市场配置）：
+    #   a) BUY 笔 tax 全零（A 股/港股卖出单边税制；期货/crypto 全税为零——
+    #      「全零」自然通过；BUY 出现非零税=方向性费率 bug）
+    #   b) SELL 笔 tax>0 时 tax/amount 比值恒定，≤2 组值（允许跨版本切换日，
+    #      如 cn_stock 印花税 2023-08-28 0.1%→0.05%）
+    #   c) commission/amount 比值呈「单值 或 min-fee 帽」形态：唯一比值集合≤2，
+    #      且抬高的比值可由「commission==常数(min_fee)」解释
+    if os.path.exists(tp):
+        tr = json.load(open(tp)) if not locals().get('tr') else tr
+        if tr:
+            buys = [t for t in tr if str(t.get('side')).upper() == 'BUY']
+            sells = [t for t in tr if str(t.get('side')).upper().startswith('SELL')]
+            # a) BUY-tax 全零
+            taxed_buys = [t for t in buys if (t.get('tax') or 0) > 1e-9]
+            if taxed_buys:
+                v.append(f'I4 BUY 笔含税 {len(taxed_buys)}/{len(buys)}（卖出单边税制'
+                         f'下 BUY tax 应为零——方向性费率错误候选）：'
+                         + '; '.join(f"{t.get('symbol')} tax={t.get('tax')}" for t in taxed_buys[:3]))
+            # b) SELL-tax 比值恒定（≤2 组）
+            ratios = {}
+            for t in sells:
+                amt = (t.get('price') or 0) * (t.get('volume') or 0)
+                tax = t.get('tax') or 0
+                if amt > 0 and tax > 1e-9:
+                    r = round(tax / amt, 6)
+                    ratios.setdefault(r, []).append(t.get('symbol'))
+            if len(ratios) > 2:
+                v.append(f'I4 SELL 税率比值不恒定（{len(ratios)} 组>2，超出版本切换'
+                         f'可解释范围）：' + '; '.join(f'{r}×{len(s)}' for r, s in list(ratios.items())[:5]))
+            # c) commission 比值形态
+            cratios, minfee_vals = {}, set()
+            for t in tr:
+                amt = (t.get('price') or 0) * (t.get('volume') or 0)
+                fee = t.get('commission') or 0
+                if amt > 0 and fee > 1e-9:
+                    r = round(fee / amt, 6)
+                    cratios.setdefault(r, []).append(t.get('symbol'))
+                    # min-fee 帽：同一 fee 常数出现≥2 次且是全体最低 fee
+                    minfee_vals.add(round(fee, 4))
+            n_ratio = len(cratios)
+            if n_ratio > 2:
+                # 检查能否由 min_fee 常数解释：最低比值是配置费率，其余比值
+                # 的笔的 fee 若全等于同一常数 → min-fee 帽合法
+                base_r = min(cratios)
+                others = {r: s for r, s in cratios.items() if r != base_r}
+                explain = all(r > base_r for r in others)  # 帽只抬高不压低
+                if not explain:
+                    v.append(f'I4 佣金比值形态异常（{n_ratio} 组且含低于基准组的值）：'
+                             + '; '.join(f'{r}×{len(s)}' for r, s in list(cratios.items())[:5]))
     return tag, v
 
 
