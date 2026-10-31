@@ -55,6 +55,12 @@ else
   # v18 高频强度（G2）：单日 9 笔交替全成交 + 期末费率扣量持仓 + 现金守恒带
   grep -q "VERIFY-v18-final] pos_vol=0.009" "$LOGDIR/all.out" || { echo "v18 高频探针失效（G2）"; FAIL=1; }
   grep -acE "\[HFT\].*BUY #" "$LOGDIR/all.out" | grep -q "[5-9]" || { echo "v18 高频买入笔数不足"; FAIL=1; }
+  # v2b 涨停对称（缺口#4）：涨停日买入被拒（对照日成交+持仓保持 100）
+  grep -q "\[VERIFY-V2b-protect\] OK pos_vol=100" "$LOGDIR/all.out" || { echo "v2b 涨停拒买失效（对称性）"; FAIL=1; }
+  # v19 强平链路（缺口#1）：3-24 强平清零+残值未穿仓+强平成交入 trades（两 bug 修复锚）
+  grep -q "\[VERIFY-v19-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19 强平未清零"; FAIL=1; }
+  grep -q "\[VERIFY-v19-residual\] OK total=39504.80" "$LOGDIR/all.out" || { echo "v19 强平残值漂移（权益口径）"; FAIL=1; }
+  grep -q "\[VERIFY-v19-trades\] OK entry=35手@5577 → 强平 2026-03-24@5119" "$LOGDIR/all.out" || { echo "v19 强平成交不可见/价格漂移"; FAIL=1; }
 fi
 
 step "ma_cross 确定性基线"
