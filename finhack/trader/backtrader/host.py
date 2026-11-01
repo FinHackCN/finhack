@@ -102,6 +102,16 @@ class BacktraderHost:
         warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
         df = None
         try:
+            # runtime 包在 {project}/data/cache（demo_project 运行时目录）——
+            # 矩阵主进程 cwd=finhack 仓不含它，DataCenter import 链
+            # （library.data → from runtime.constant import *）会 ModuleNotFoundError
+            # → 回退 parquet 全市场直读（cn_stock 1m 33GB/25 分钟性能坑，
+            # 2026-11-01 新基线实证）。补 path 后 DataCenter 可用（native 子进程
+            # cwd=demo_project 天然可见，本处与其对齐）。
+            import sys as _sys
+            _rp = os.path.join(str(ctx.project_path), 'data', 'cache')
+            if os.path.isdir(_rp) and _rp not in _sys.path:
+                _sys.path.insert(0, _rp)
             from finhack.trader.backtest.core.data_center import DataCenter
             dc = DataCenter(project_path=ctx.project_path, market=ctx.market, freq=ctx.freq)
             self._dc = dc
