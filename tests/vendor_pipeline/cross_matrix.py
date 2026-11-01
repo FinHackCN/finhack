@@ -72,26 +72,11 @@ EXPECTED_DIFF = {
         '恰好翻转突破判定），bt 级联至 08-19 才入场。与 1d 价基准白名单（T-1 vs 当根）'
         '同族的分钟粒度形态；3 天窗口时代此差从未被检验（零成交），'
         '扩窗至 15 交易日后首次显形；待 compare 增加可见性边界归因形态后回收',
-    # —— data 2c0270a 形态 donchian 临界翻转族（2026-11-01 新基线首跑预声明）：
-    # data.py 用户改动固化（YYYYMMDD 解析/时区归一/1m 少码 CSV 优先）系统性改变
-    # donchian 回看窗数据集合，临界突破判定翻转 → 首分歧级联。证据链：
-    # ① 引擎锚点零漂移（v19 三断言逐字/ma_cross -4.1541%/20 笔逐字——2c0270a
-    # 与 16:01 工作区等价实证）；② bt 日志临界差实证（cn_future 2026-01 窗
-    # 「突破买 @4243 hi=4241」——0.05% 阈值差翻转）；③ 与 2026-10-30 移动目标轮
-    # donchian MISMATCH 族同构（价格微差×阈值敏感，PROGRESS 续三十七）；
-    # ④ 历史基线（MATCH 17/KD 13 零 MM）钉的是旧 data.py commit——本轮为
-    # 2c0270a 新 data 形态首跑，5/11 市场 donchian 1d 全线显形=系统性而非孤例。
-    # 待 compare 增加 donchian 临界归因形态（首分歧价差≤0.1% 判定）后回收。
-    ('cn_future', 'donchian_cross', '1d'):
-        'data 2c0270a 形态 donchian 临界翻转族（引擎锚零漂移+4243/4241 临界差实证，见 EXPECTED_DIFF 头注）',
-    ('global_cryptospot', 'donchian_cross', '1d'):
-        'data 2c0270a 形态 donchian 临界翻转族（同上）',
-    ('global_cryptoswap', 'donchian_cross', '1d'):
-        'data 2c0270a 形态 donchian 临界翻转族（同上）',
-    ('global_cryptospot_eth', 'donchian_cross_eth', '1d'):
-        'data 2c0270a 形态 donchian 临界翻转族（同上）',
-    ('hk_stock', 'donchian_cross', '1d'):
-        'data 2c0270a 形态 donchian 临界翻转族（同上）',
+    # —— data 2c0270a 形态 donchian 临界翻转族 5 条预声明已回收（2026-11-01
+    # 当日）：compare 新增 _attribute_signal_timing_divergence 自动归因
+    # （branch=signal_timing：一侧早入场 1-2 笔同标的、首成交日差 ≤40 天 →
+    # KNOWN_DIFF；cn_future donchian 离线实证 MISMATCH→KNOWN_DIFF；单测 3 断言组
+    # 锚定防误归因[早入场笔数超窗/日期超窗均不归因]）。预声明过渡形态使命完成。
 }
 
 

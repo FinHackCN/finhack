@@ -703,3 +703,61 @@ def test_norm_side_short_semantics():
     assert _norm_side('BUY') == 'BUY'
     assert _norm_side('SELL') == 'SELL'
     assert _norm_side('buy') == 'BUY'
+
+
+def test_compare_signal_timing_attribution():
+    """信号触发时点差归因（2026-11-01 data 2c0270a donchian 族实证形态）：
+    一侧早入场 1-2 笔（同标的、首成交日差 ≤40 天）→ KNOWN_DIFF /
+    branch=signal_timing。判据：早入场笔数≤2 + symbol ⊆ 对侧成交集 + 日期窗。"""
+    def mk(trades_rows, final=1000000.0):
+        orders = pd.DataFrame([{'symbol': r['symbol'], 'side': r['side'],
+                                'volume': r['volume'], 'filled_volume': r['volume'],
+                                'avg_fill_price': r['price'], 'status': 'FILLED'}
+                               for r in trades_rows])
+        trades = pd.DataFrame(trades_rows)
+        eq = pd.DataFrame({'date': ['2026-01-05', '2026-03-31'],
+                           'total': [1000000.0, final]})
+        return VendorResult(orders_df=orders, trades_df=trades, equity_df=eq,
+                            meta={'ctx': {'market': 'cn_future', 'freq': '1d',
+                                          'start_time': '2026-01-01',
+                                          'end_time': '2026-03-31',
+                                          'strategy': 'x', 'cash': 1000000}},
+                            summary={'final_equity': final})
+
+    # cn_future donchian 真实形态：bt 早入场 2 笔（01-06 买/01-15 卖），
+    # native 首笔 01-27（同一突破信号、触发时点差 21 天）
+    native = mk([{'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4367.0,
+                  'ts': '2026-01-27 09:35:00'},
+                 {'symbol': 'A.DCE', 'side': 'SELL', 'volume': 2, 'price': 4690.0,
+                  'ts': '2026-03-04 09:35:00'}])
+    bt = mk([{'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4276.0,
+              'ts': '2026-01-06 09:30:00'},
+             {'symbol': 'A.DCE', 'side': 'SELL', 'volume': 2, 'price': 4333.0,
+              'ts': '2026-01-15 09:30:00'},
+             {'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4364.0,
+              'ts': '2026-01-27 09:30:00'}], final=1008000.0)
+    rep = compare_results(native, bt, 'native', 'backtrader')
+    assert rep.verdict == 'KNOWN_DIFF'
+    assert rep.branch == 'signal_timing'
+    assert rep.signal_timing is True
+    assert rep.cascade_root and '信号触发时点差' in rep.cascade_root
+
+    # 防误归因 1：早入场笔数 3（超窗）→ 不归因（保持 MISMATCH 语义）
+    bt2 = mk([{'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4276.0,
+               'ts': '2026-01-06 09:30:00'},
+              {'symbol': 'A.DCE', 'side': 'SELL', 'volume': 2, 'price': 4333.0,
+               'ts': '2026-01-10 09:30:00'},
+              {'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4290.0,
+               'ts': '2026-01-15 09:30:00'},
+              {'symbol': 'A.DCE', 'side': 'SELL', 'volume': 2, 'price': 4310.0,
+               'ts': '2026-01-20 09:30:00'}], final=1010000.0)
+    rep2 = compare_results(native, bt2, 'native', 'backtrader')
+    assert rep2.signal_timing is False
+
+    # 防误归因 2：日期差 45 天（超 40 窗）→ 不归因
+    native3 = mk([{'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4367.0,
+                   'ts': '2026-03-20 09:35:00'}])
+    bt3 = mk([{'symbol': 'A.DCE', 'side': 'BUY', 'volume': 2, 'price': 4276.0,
+               'ts': '2026-02-02 09:30:00'}], final=1002000.0)
+    rep3 = compare_results(native3, bt3, 'native', 'backtrader')
+    assert rep3.signal_timing is False

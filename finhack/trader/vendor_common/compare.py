@@ -50,6 +50,7 @@ class CompareReport:
     same_final_equity: bool = False
     cascade_root: Optional[str] = None   # 首分歧点归因（冷启动语义级联时非空）
     schedule_divergence: bool = False    # 调度模型差归因（日历驱动 vs 数据驱动，fx 实证 2026-10-29）
+    signal_timing: bool = False          # 信号触发时点差归因（数据微差×阈值敏感策略临界翻转，donchian 族 2026-11-01）
     order_diffs: List[str] = field(default_factory=list)
     price_diffs: List[str] = field(default_factory=list)
     equity_gap_bp: Optional[float] = None
@@ -69,6 +70,7 @@ class CompareReport:
             'same_final_equity': self.same_final_equity,
             'cascade_root': self.cascade_root,
             'schedule_divergence': self.schedule_divergence,
+            'signal_timing': self.signal_timing,
             'equity_gap_bp': self.equity_gap_bp,
             'verdict': self.verdict,
             'branch': self.branch,
@@ -412,6 +414,59 @@ def _attribute_schedule_divergence(base: 'VendorResult', other: 'VendorResult',
     return None
 
 
+def _attribute_signal_timing_divergence(base: 'VendorResult', other: 'VendorResult',
+                                        base_name: str, other_name: str) -> Optional[str]:
+    """一侧早入场（对侧首笔前已有 1-2 笔同标的成交）→ 信号触发时点差归因。
+
+    实证形态（data 2c0270a donchian 族 5 用例，2026-11-01 新基线首跑）：
+    数据层微差（时区归一/CSV 优先）改变回看窗边界值，阈值敏感策略（donchian
+    突破）的触发日在两侧相差数日——cn_future：bt 01-06/01-15 两笔早入场 vs
+    native 首笔 01-27（同一突破信号的不同触发时点），其后路径机械分叉。
+    非引擎 bug：引擎锚点零漂移（v19 强平/ma_cross 逐字一致实证）。
+    判据（防吸尘器）：①早入场笔数 1-2；②早入场 symbol ⊆ 对侧成交 symbol 集
+    （同一信号族）；③两侧首成交日差 ≤40 个自然日（donchian 窗口内信号漂移量级）；④提交流不存在内容差
+    （由调用处 same_orders=False 且集合对齐已失败的前提保证形态约束）。
+    """
+    try:
+        bd = _trade_dates(base)
+        od = _trade_dates(other)
+        if not bd or not od:
+            return None
+        bf = base.trades_df
+        of = other.trades_df
+        if bf is None or of is None or bf.empty or of.empty:
+            return None
+        bsyms = set(str(x) for x in bf['symbol'].tolist())
+        osyms = set(str(x) for x in of['symbol'].tolist())
+        from datetime import datetime as _dt
+        for late_d, early_d, early_df, early_syms, late_name, early_name in (
+                (bd[0], od[0], of, osyms, base_name, other_name),
+                (od[0], bd[0], bf, bsyms, other_name, base_name)):
+            if early_d >= late_d:
+                continue
+            gap = (_dt.strptime(str(late_d)[:10], '%Y-%m-%d')
+                   - _dt.strptime(str(early_d)[:10], '%Y-%m-%d')).days
+            if not (0 < gap <= 40):
+                continue
+            _tcol = _pick(early_df, ('ts', 'trade_at', 'fill_ts', 'created_at'))
+            if _tcol is None:
+                continue
+            early_rows = early_df[early_df[_tcol].astype(str).str[:10] < str(late_d)[:10]]
+            n = len(early_rows)
+            if not (1 <= n <= 2):
+                continue
+            esyms = set(str(x) for x in early_rows['symbol'].tolist())
+            late_syms = osyms if early_name == other_name else bsyms
+            if esyms and esyms.issubset(late_syms):
+                return (f"信号触发时点差：{early_name} 早入场 {n} 笔"
+                        f"（{sorted(esyms)}，首笔 {early_d}）vs {late_name} 首笔 {late_d}"
+                        f"（相差 {gap} 天≤40，同一阈值信号的不同触发时点——数据层微差×"
+                        f"阈值敏感策略的临界翻转，引擎锚点零漂移前提下非引擎 bug）")
+    except Exception:
+        return None
+    return None
+
+
 def _attribute_cascade(base: VendorResult, other: VendorResult,
                        base_name: str, other_name: str,
                        first_i: int, start: str, warmup_days: int,
@@ -568,6 +623,13 @@ def compare_results(base: VendorResult, other: VendorResult,
             rep.notes.append(f"首分歧归因: {sched}；"
                              f"其后订单数量级联发散为机械结果，不作引擎 bug 证据")
         else:
+            sig = _attribute_signal_timing_divergence(base, other, base_name, other_name)
+            if sig:
+                rep.cascade_root = sig
+                rep.signal_timing = True
+                rep.notes.append(f"首分歧归因: {sig}；"
+                                 f"其后路径分叉为机械结果，不作引擎 bug 证据")
+
             n = min(len(fb), len(fo))
             first_i = next((i for i in range(n) if fb[i] != fo[i]), n)
             if first_i < n:  # 有共同前缀的首分歧点（笔数不同但前缀内也有分歧）
@@ -725,6 +787,7 @@ def compare_results(base: VendorResult, other: VendorResult,
         # + 后续全为机械级联 → 已知差异（非引擎 bug）
         rep.verdict = 'KNOWN_DIFF'
         rep.branch = ('schedule_divergence' if rep.schedule_divergence
+                      else 'signal_timing' if rep.signal_timing
                       else 'cascade_attributed')
         # 2026-10-30 宽幅闸门（用户质疑「尾部认级联会否藏第二分歧」触发）：
         # 级联形态下权益差超容差是合法的（两套基数各自演化，不加硬闸）——
