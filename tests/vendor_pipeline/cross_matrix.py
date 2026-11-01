@@ -72,6 +72,11 @@ EXPECTED_DIFF = {
         '恰好翻转突破判定），bt 级联至 08-19 才入场。与 1d 价基准白名单（T-1 vs 当根）'
         '同族的分钟粒度形态；3 天窗口时代此差从未被检验（零成交），'
         '扩窗至 15 交易日后首次显形；待 compare 增加可见性边界归因形态后回收',
+    ('global_cryptoswap', 'buyhold', '1m'):
+        '跨引擎保证金语义差（2026-11-01 adapter 继承错位修复后显形）：native '
+        'cryptoswap 买入按 10% 保证金=10 倍杠杆（权益波动放大，3 笔/-0.54%）vs '
+        'bt 全款现货模型（2 笔/+0.0003%）——de618d3 修复前两侧都是全款假象巧合'
+        '一致；bt 桥无保证金模型为能力边界，待 bt 桥保证金模型立项后回收',
     # —— data 2c0270a 形态 donchian 临界翻转族 5 条预声明已回收（2026-11-01
     # 当日）：compare 新增 _attribute_signal_timing_divergence 自动归因
     # （branch=signal_timing：一侧早入场 1-2 笔同标的、首成交日差 ≤40 天 →
@@ -94,7 +99,9 @@ def run_native(market, strategy, freq, start, end, cash, keep):
         cash=cash, account_type=ACCT.get(market, 'stock'),
         project_path='/mnt/ssd2/finhack-dev/demo_project',
         benchmark=None, universe=None)
-    return run_native(args, timeout=900, keep_dir=keep,
+    # timeout 2400：cn_stock 1m 预载在 data 2c0270a「CSV 优先」下 25 分钟级
+    # （2026-11-01 donchian_1m native 900s 超时实证），40 分钟窗防误杀。
+    return run_native(args, timeout=2400, keep_dir=keep,
                       python_exe=os.environ.get('FINHACK_DEV_PY'))
 
 
