@@ -2784,6 +2784,21 @@ class DataCenter:
         
         return df_agg
     
+    def save_factors(self, df_factors, factor_list, market=None, freq='1d',
+                      factor_type='matrix', **kwargs) -> bool:
+        """保存因子数据到磁盘（转发 DataInterface.save_factors——策略「本地缺失→
+        实时计算→回写复用」闭环的写侧；v21 探针实证原策略 API 无此绑定，
+        因子管线只读不写。market 缺省取当前回测市场。）"""
+        if market is None:
+            market = self._get_market_from_context()
+        try:
+            return bool(self.data_interface.save_factors(
+                df_factors, factor_list, market, freq, factor_type))
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f'save_factors 失败: {e}')
+            return False
+
     def get_factors(self, factor_names: Union[str, List[str]] = None, codes: Union[str, List[str]] = None,
                    freq: str = '1d', start_date: Union[str, datetime] = None,
                    end_date: Union[str, datetime] = None,

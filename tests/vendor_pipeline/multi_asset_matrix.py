@@ -70,6 +70,14 @@ CASES = [
     # v18 高频探针跨引擎（G2 跨引擎形态 0→1：此前 native-only；bt host 分钟频率
     # run_daily 语义修复后直接可跑——MATCH strict_match −2.26bp，9↔9 时槽全对齐）
     ('hft_cryptospot_1m',     'global_cryptospot', '1m', 'v18_hft_probe', '2024-04-01', '2024-04-03', 'stock', 100000),
+    # ---- 回测×因子引擎结合（2026-11-01）：三格交叉（技术/实时计算/alpha×1d/1m×双引擎）。----
+    # cn_stock 1d 本地技术因子（RSI_0 盘载命中）信号→交易：MATCH strict_match 0.27bp
+    ('factorrsi_cn_stock_1d', 'cn_stock', '1d', 'factor_rsi_probe', '2024-06-03', '2024-06-14', 'stock', 1_000_000),
+    # cn_future 1d 实时计算因子（本地无技术指标→get_klines 自算 RSI6+save_factors 回写）
+    # →KNOWN_DIFF 价基准白名单 −119.8bp（2↔2 流同构，期货 T-1滑点 vs 当根撮合价）
+    ('factorrt_cn_future_1d', 'cn_future', '1d', 'factor_rt_future', '2026-03-02', '2026-03-20', 'futures', 200000),
+    # cryptospot 1m 本地 alpha 因子（alpha191_001）信号：MATCH strict_match 0.09bp
+    ('factoralpha_crypto_1m', 'global_cryptospot', '1m', 'factor_alpha_crypto', '2023-01-05', '2023-01-15', 'stock', 100000),
 ]
 
 

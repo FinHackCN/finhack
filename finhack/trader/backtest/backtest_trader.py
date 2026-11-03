@@ -662,6 +662,9 @@ class PriceRelatedSlippage:
         self.strategy.get_quotes = self.data_center.get_quotes
         self.strategy.get_klines = self.data_center.get_klines
         self.strategy.get_factors = self.data_center.get_factors
+        # v21 因子闭环（2026-11-01）：本地缺失→实时计算→save_factors 回写→复用
+        if hasattr(self.data_center, 'save_factors'):
+            self.strategy.save_factors = self.data_center.save_factors
         
         # 参考数据获取方法（新增）
         self.strategy.get_stock_list = self.get_stock_list_sync

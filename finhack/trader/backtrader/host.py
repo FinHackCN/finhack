@@ -399,8 +399,58 @@ class BacktraderHost:
         df = self._kline_view(codes, None, time)
         return df[fields] if fields and not df.empty else df
 
-    def get_factors(self, names, codes, start_time=None, end_time=None, freq=None):
-        raise NotImplementedError("[bt-host] factors 未接入（v2 计划）")
+    def get_factors(self, names=None, codes=None, start_time=None, end_time=None,
+                    freq=None, factor_names=None, factor_list=None,
+                    start_date=None, end_date=None, **kw):
+        # 参数名兼容（native DataCenter 风格：factor_names/start_date/end_date；
+        # 历史桥签名：names/start_time/end_time）——因子管线跨引擎签名统一，
+        # v21/factor_rsi 探针连环实证三处关键字坑（names→factor_names 后
+        # start_date 进 **kw 被丢 → DC 全量/空查询）。
+        names = factor_names or factor_list or names
+        start_time = start_date or start_time
+        end_time = end_date or end_time
+        """因子数据接入（2026-11-01，回测×因子引擎结合任务）：优先 DataCenter
+        （runtime path 补齐后可用，与 native 同源同缓存）；无 _dc 时 NotImplemented
+        语义保留。写侧 save_factors 同款转发——跨引擎因子管线对称。"""
+        dc = getattr(self, '_dc', None)
+        if dc is not None and hasattr(dc, 'get_factors'):
+            try:
+                _df = dc.get_factors(factor_names=names, codes=codes,
+                                     freq=freq or self.ctx.freq,
+                                     start_date=start_time, end_date=end_time)
+                # 防未来（与 native DC._filter_future_data 对齐，2026-11-01）：
+                # bt DC 无 backtest context → 返回全量含未来——factor_rsi 探针
+                # 实证 bt 恒取末日值（50.55 不变）vs native 逐日更新（53.24→53.0）。
+                # 按 bt 当前时间过滤 time < current_dt（因子 time=09:30 生成、
+                # 09:35 调度可见——与 native 可见性语义一致）。
+                if _df is not None and not _df.empty and self._current_dt is not None:
+                    try:
+                        names_lv = _df.index.names
+                        tlv = 'time' if 'time' in (names_lv or []) else None
+                        if tlv:
+                            tidx = _df.index.get_level_values(tlv)
+                            _df = _df[tidx < pd.Timestamp(self._current_dt)]
+                    except Exception:
+                        pass
+                return _df
+            except Exception as e:
+                print(f"[bt-host] get_factors 转发失败（{type(e).__name__}: {e})", flush=True)
+                return None
+        raise NotImplementedError("[bt-host] factors 未接入（DataCenter 不可用）")
+
+    def save_factors(self, df_factors, factor_list, market=None, freq="1d",
+                     factor_type="matrix", **kw):
+        dc = getattr(self, "_dc", None)
+        if dc is not None and hasattr(dc, "save_factors"):
+            try:
+                return dc.save_factors(df_factors, factor_list,
+                                       market=market or self.ctx.market,
+                                       freq=freq or self.ctx.freq,
+                                       factor_type=factor_type)
+            except Exception as e:
+                print(f"[bt-host] save_factors 转发失败（{type(e).__name__}: {e})", flush=True)
+                return False
+        raise NotImplementedError("[bt-host] save_factors 未接入（DataCenter 不可用）")
 
     def get_stock_list(self, market=None, use_cache=True):
         try:
