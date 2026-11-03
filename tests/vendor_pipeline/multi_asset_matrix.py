@@ -78,6 +78,23 @@ CASES = [
     ('factorrt_cn_future_1d', 'cn_future', '1d', 'factor_rt_future', '2026-03-02', '2026-03-20', 'futures', 200000),
     # cryptospot 1m 本地 alpha 因子（alpha191_001）信号：MATCH strict_match 0.09bp
     ('factoralpha_crypto_1m', 'global_cryptospot', '1m', 'factor_alpha_crypto', '2023-01-05', '2023-01-15', 'stock', 100000),
+    # ---- 因子交叉完整矩阵（2026-11-04 收编 14 新格；编排权威=
+    #      factor_cross_matrix.py[断点续跑/锚点提取]，此处收编进常态化回归；
+    #      探针由 work/gen_fcm_strategies.py 生成，阈值经盘存分布考古）----
+    ('factorpe_cn_stock_1d',     'cn_stock', '1d', 'factor_pe_probe', '2024-06-03', '2024-06-14', 'stock', 1_000_000),
+    ('factorpred_cn_stock_1d',   'cn_stock', '1d', 'factor_pred_probe', '2024-06-03', '2024-06-14', 'stock', 1_000_000),
+    ('factorvwap_cn_stock_1d',   'cn_stock', '1d', 'factor_vwap_probe', '2024-06-03', '2024-06-14', 'stock', 1_000_000),
+    ('factora101_cn_fund_1d',    'cn_fund', '1d', 'factor_a101_probe', '2024-02-01', '2024-04-30', 'stock', 1_000_000),
+    ('factorvwapf_cn_future_1d', 'cn_future', '1d', 'factor_vwapf_probe', '2026-02-02', '2026-03-20', 'futures', 200000),
+    ('factorpredhk_hk_1d',       'hk_stock', '1d', 'factor_predhk_probe', '2024-02-01', '2024-04-30', 'stock', 1_000_000),
+    ('factorrsius_us_1d',        'us_stock', '1d', 'factor_rsi_us_probe', '2026-02-02', '2026-04-30', 'stock', 100000),
+    ('factora191_crypto_1d',     'global_cryptospot', '1d', 'factor_a191_probe', '2024-04-01', '2024-06-30', 'stock', 100000),
+    ('factortest_cn_stock_1m',   'cn_stock', '1m', 'factor_test1m_probe', '2023-01-03', '2023-01-10', 'stock', 1_000_000),
+    ('factorrt_cn_stock_1d',     'cn_stock', '1d', 'factor_rt_stock', '2024-06-03', '2024-06-14', 'stock', 1_000_000),
+    ('factorrt_cn_fund_1d',      'cn_fund', '1d', 'factor_rt_fund', '2024-02-01', '2024-02-29', 'stock', 1_000_000),
+    ('factorrt_hk_1d',           'hk_stock', '1d', 'factor_rt_hk', '2024-02-01', '2024-02-29', 'stock', 1_000_000),
+    ('factorrt_us_1d',           'us_stock', '1d', 'factor_rt_us', '2026-02-02', '2026-02-28', 'stock', 100000),
+    ('factorrt_crypto_1d',       'global_cryptospot', '1d', 'factor_rt_crypto', '2024-04-01', '2024-04-20', 'stock', 100000),
 ]
 
 
