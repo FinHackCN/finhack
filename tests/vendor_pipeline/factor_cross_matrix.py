@@ -45,6 +45,16 @@ CASES = [
     ('factorrt_hk_1d',           'hk_stock', '1d', 'factor_rt_hk',     '2024-02-01', '2024-02-29', 1_000_000, '技术', 'rt'),
     ('factorrt_us_1d',           'us_stock', '1d', 'factor_rt_us',     '2026-02-02', '2026-02-28', 100_000, '技术', 'rt'),
     ('factorrt_crypto_1d',       'global_cryptospot', '1d', 'factor_rt_crypto', '2024-04-01', '2024-04-20', 100_000, '技术', 'rt'),
+    # ---- 1m 实时计算格（2026-11-04 用户质疑「只有 1d」补强：实时路径不依赖
+    #      因子盘存，1m K 线在货市场全可自算）----
+    ('factorrt_cn_future_1m',    'cn_future', '1m', 'factor_rt_future1m', '2026-01-05', '2026-01-09', 200_000, '技术', 'rt'),
+    ('factorrt_hk_1m',           'hk_stock', '1m', 'factor_rt_hk1m', '2026-09-09', '2026-09-15', 1_000_000, '技术', 'rt'),
+    ('factorrt_us_1m',           'us_stock', '1m', 'factor_rt_us1m', '2026-08-10', '2026-08-14', 100_000, '技术', 'rt'),
+    ('factorrt_swap_1m',         'global_cryptoswap', '1m', 'factor_rt_swap1m', '2024-04-29', '2024-05-02', 100_000, '技术', 'rt'),
+    # ---- 多轮信号格（2026-11-04 用户质疑「成交都是 2 笔」补强：单买卖对因子
+    #      逐日变化驱动多轮进出的检验力为零——低买高卖循环多轮进出）----
+    ('factormulti_cn_stock_1d',  'cn_stock', '1d', 'factor_multi_rsi', '2024-01-02', '2024-06-30', 1_000_000, '技术', 'multi'),
+    ('factormulti_crypto_1m',   'global_cryptospot', '1m', 'factor_multi_a191', '2023-01-05', '2023-01-31', 100_000, 'alpha191', 'multi'),
 ]
 
 # 用例 tag → 探针日志锚点 tag（提取因子命中断言）
@@ -58,6 +68,9 @@ ANCHOR_TAG = {
     'factorrt_cn_stock_1d': 'FACTRTS', 'factorrt_cn_fund_1d': 'FACTRTF',
     'factorrt_hk_1d': 'FACTRTH', 'factorrt_us_1d': 'FACTRTU',
     'factorrt_crypto_1d': 'FACTRTC',
+    'factorrt_cn_future_1m': 'FACTRF1', 'factorrt_hk_1m': 'FACTRH1',
+    'factorrt_us_1m': 'FACTRU1', 'factorrt_swap_1m': 'FACTRS1',
+    'factormulti_cn_stock_1d': 'FACTM1', 'factormulti_crypto_1m': 'FACTM2',
 }
 
 
