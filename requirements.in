@@ -12,8 +12,10 @@ filelock
 gplearn
 grpcio
 loguru
+# trainer/lightgbm 的顶层 import（核心训练路径）；MySQL 访问只用 PyMySQL，
+# mysql-connector / mysql-connector-python / mysql_connector_repackaged 全仓无人 import，已移除
+lightgbm
 matplotlib
-mysql_connector_repackaged
 numpy
 objgraph
 openai
@@ -26,9 +28,7 @@ redis
 scipy
 setuptools
 tabulate
-mysql-connector
 tushare
 pyarrow
 TA-Lib
-mysql-connector-python
 duckdb

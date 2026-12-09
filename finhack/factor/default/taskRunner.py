@@ -1,4 +1,6 @@
 import os
+import re
+import sys
 import time
 import datetime as _dt
 import pandas as pd
@@ -8,6 +10,7 @@ from finhack.library.config import Config
 # from finhack.factor.default.preCheck import preCheck
 from finhack.factor.default.indicatorEngine import indicatorEngine
 from finhack.factor.default.alphaEngine import alphaEngine
+from finhack.factor.default.factorManager import factorManager   # 前置检查用 inspectFactor（B06）
 import finhack.library.log as Log
 
 
@@ -27,21 +30,29 @@ class factorTiming:
 
     DIR_ENV = 'FACTOR_TIMING_DIR'
     FULL_REBUILD_ENV = 'FACTOR_TIMING_FULL_REBUILD'
-    _FALLBACK_DIR = '/mnt/ssd2/finhack-dev/demo_project/data/logs/factor_timing'
+    _warned_fallback = False
 
     @staticmethod
     def dir():
-        """记录目录：env FACTOR_TIMING_DIR > runtime LOGS_DIR/factor_timing > 兜底路径。"""
+        """记录目录：env FACTOR_TIMING_DIR > runtime LOGS_DIR/factor_timing > 系统临时目录。
+
+        【2026-12-09 开箱即用修复】兜底位置原来硬编码成生产 demo_project 的日志目录（B07 同类）：
+        在别的机器上不存在，在仓库旁边的项目里则会把记录写进别人的目录。"""
         d = os.environ.get(factorTiming.DIR_ENV, '').strip()
         if d:
             return d
         try:
-            base = LOGS_DIR  # runtime.constant（demo_project/data/logs/）
+            base = LOGS_DIR  # runtime.constant（<项目>/data/logs/）
             if base and os.path.isabs(base):
                 return os.path.join(base.rstrip('/'), 'factor_timing')
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
-        return factorTiming._FALLBACK_DIR
+        import tempfile
+        d = os.path.join(tempfile.gettempdir(), 'finhack_factor_timing')
+        if not factorTiming._warned_fallback:
+            factorTiming._warned_fallback = True
+            print(f"[factorTiming] 不在项目目录下，因子耗时记录写到临时目录 {d}", file=sys.stderr, flush=True)
+        return d
 
     @staticmethod
     def record(factor, market, year, seconds, status='ok', full_rebuild=False,
@@ -173,18 +184,133 @@ def _timed_computeIndicator(market, freq, indicator_list, process_num="auto",
 # ============ M4-3 因子层耗时监控 end ============
 
 
+# ============ 因子计算的前置检查（2026-12-09 开箱即用修复，B06） ============
+# 公式类因子（alpha）的数据来源是「行情 → 基础字段入库」生成的 pkl（open/high/low/close/volume…）。
+# 原实现：基础字段一个都没有时，每个因子都记一句「所有区间均无有效结果」，进程仍然 exit 0——
+# 新用户以为算完了，其实什么都没产出。现在在开算之前先查一次，缺了就说明怎么做并非零退出。
+BASE_FIELDS = ('open', 'high', 'low', 'close', 'volume')
+
+
+def normalize_date_arg(value):
+    """factor 模块内部按 YYYYMMDD 解析日期（factorManager.timeSplit 等），而 trader 模块的写法是
+    'YYYY-MM-DD'。新用户照着 trader 的写法给 factor 传 '2024-01-01'，会得到一串
+    "time data '2024-01-01' does not match format '%Y%m%d'" 的 traceback。
+    这里在入口统一成 YYYYMMDD；'now'/空/None 原样返回。【2026-12-09 开箱即用修复】"""
+    s = str(value or '').strip()
+    if not s or s.lower() == 'now':
+        return value
+    m = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$', s)
+    if m:
+        return f"{m.group(1)}{int(m.group(2)):02d}{int(m.group(3)):02d}"
+    return value
+
+
+def missing_base_fields(market, freq='1d', start_date='', end_date='', fields=BASE_FIELDS):
+    """返回在 market/freq 下完全没有 pkl 的基础字段名（任一标的的 pkl 存在即算有）。
+
+    start_date / end_date 可为空、'now'、'YYYYMMDD' 或 'YYYY-MM-DD'（只用到年份；
+    两边都给才按年份目录找，否则看全部年份）。"""
+    y1 = str(start_date or '')[:4]
+    y2 = str(end_date or '')[:4] if str(end_date or '').lower() != 'now' else ''
+    sd = y1 if y1.isdigit() else None
+    ed = y2 if y2.isdigit() else None
+    if not (sd and ed):
+        sd = ed = None
+    missing = []
+    for f in fields:
+        info = None
+        try:
+            info = factorManager.inspectFactor(f, market=market, freq=freq,
+                                               start_date=sd, end_date=ed, only_exists=True)
+        except Exception as e:  # noqa: BLE001 —— 检查本身出错按「没有」处理，不影响后面给出指引
+            print(f"[factor] 检查基础字段 {f} 出错: {type(e).__name__}: {e}", file=sys.stderr)
+        if not (info or {}).get('exists'):
+            missing.append(f)
+    return missing
+
+
+def base_fields_hint(market, freq, missing):
+    return (
+        f"【finhack】因子计算中止（退出码 2）：{market}/{freq} 下没有行情基础字段数据"
+        f"（缺：{', '.join(missing)}）。\n"
+        "公式类因子（alpha）依赖行情的 open/high/low/close/volume 等基础字段 pkl，"
+        "请先完成「行情 → 基础字段入库」：\n"
+        f"    finhack factor init market={market} freq={freq}\n"
+        "（前提是行情已经在 data/market/kline/ 下：用 finhack collector run --vendor=tushare 采集，"
+        "或拷入现成的行情文件）")
+
+
+# ============ 因子计算的前置检查 end ============
+
+
+def _list_dir_names(market, kind):
+    """factorlist/{kind}/{market}/ 下（含 x{freq} 子目录）所有清单文件名。"""
+    names = set()
+    base = os.path.join(CONFIG_DIR, 'factorlist', kind, market)
+    for dp, _dns, fns in os.walk(base):
+        if '__pycache__' in dp:
+            continue
+        names.update(f for f in fns if not f.endswith(('.pyc', '.py')) and f != '__init__.py')
+    return names
+
+
+def task_lists_found(market, freq, task_list):
+    """task_list（逗号分隔的清单名）里，在 alphalist/indicatorlist 目录中确实存在的那些。"""
+    names = [t.strip() for t in str(task_list or '').split(',') if t.strip()]
+    have = _list_dir_names(market, 'alphalist') | _list_dir_names(market, 'indicatorlist')
+    return [n for n in names if n in have]
+
+
+def task_list_hint(market, freq, task_list):
+    have = sorted(_list_dir_names(market, 'alphalist') | _list_dir_names(market, 'indicatorlist'))
+    where = os.path.join(CONFIG_DIR, 'factorlist')
+    return (
+        f"【finhack】因子计算中止（退出码 2）：{market} 下找不到清单 {task_list!r}。\n"
+        f"task_list 要填 data/config/factorlist/alphalist/{market}/… 里的清单文件名（多个用逗号分隔）；"
+        f"当前可用的清单有：{', '.join(have) if have else '（一个都没有）'}。\n"
+        f"清单里每行一个公式，例如 alpha101 的写法；目录：{where}")
+
+
 class taskRunner:
     @staticmethod
     def runTask(args):
         print(args)
         print("running task...")
+        # 【2026-12-09 开箱即用修复】原来直接读 args.task_list：模板 args.conf 的 [factor] 节没有这个键，
+        # 不带 task_list 执行会 AttributeError；清单名写错则「什么都不算、exit 0」。
+        task_list = getattr(args, 'task_list', '') or ''
+        args.task_list = task_list
+        if not task_list:
+            print(f"【finhack】因子计算中止（退出码 2）：没有指定 task_list（要算哪张清单）。\n"
+                  f"{task_list_hint(args.market if hasattr(args, 'market') else 'cn_stock', getattr(args, 'freq', '1d'), '')}",
+                  file=sys.stderr, flush=True)
+            sys.exit(2)
+        if not task_lists_found(args.market, args.freq, task_list):
+            print(task_list_hint(args.market, args.freq, task_list), file=sys.stderr, flush=True)
+            sys.exit(2)
+        # 日期写法归一化（见 normalize_date_arg）：带横线的 'YYYY-MM-DD' → 'YYYYMMDD'
+        args.start_date = normalize_date_arg(getattr(args, 'start_date', ''))
+        args.end_date = normalize_date_arg(getattr(args, 'end_date', ''))
         # M4-3: 安装每因子耗时计时（结构化日志见 factorTiming.dir()）
         factorTiming.install(
             getattr(args, 'market', 'cn_stock'), getattr(args, 'freq', '1d'),
             start_date=getattr(args, 'start_date', '') or '',
             end_date=getattr(args, 'end_date', '') or 'now',
             source='taskRunner')
-        indicator_list = indicatorEngine.getIndicatorList(args.market,args.freq,args.task_list)
-        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=args.process_num)
-        alpha_list = alphaEngine.get_alpha_list(args.market,args.freq,args.task_list)
-        alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=args.process_num)
+        indicator_list = indicatorEngine.getIndicatorList(args.market,args.freq,task_list)
+        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        alpha_list = alphaEngine.get_alpha_list(args.market,args.freq,task_list)
+        if alpha_list:
+            # B06：开算前先确认基础字段在。一个都没有（新项目还没做「行情 → 基础字段入库」的典型
+            # 状态）→ 给出指引并非零退出，而不是逐因子记一句日志后 exit 0；只是部分缺失 → 告警后继续
+            # （多数公式只用 close，不因个别字段缺失拦住整批计算）。
+            _missing = missing_base_fields(args.market, args.freq,
+                                           getattr(args, 'start_date', ''), getattr(args, 'end_date', ''))
+            if len(_missing) == len(BASE_FIELDS):
+                print(base_fields_hint(args.market, args.freq, _missing), file=sys.stderr, flush=True)
+                sys.exit(2)
+            if _missing:
+                _msg = (f"【finhack】提示：{args.market}/{args.freq} 的基础字段缺少 {', '.join(_missing)}，"
+                        "用到这些字段的因子会计算失败（可用 finhack factor init 补齐）。")
+                print(_msg, file=sys.stderr, flush=True)
+        alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))

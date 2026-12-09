@@ -1,0 +1,174 @@
+"""行情 → 基础字段入库（`finhack factor init`）。
+
+公式类因子（alpha）依赖 open/high/low/close/volume/amount/vwap/returns 这些「基础字段」的
+matrix pkl。这一步原来只存在于框架仓外的脚本里（生产日更链 update_all.sh 第 6 步调用
+finhack-dev/test/setup_factors_parallel.py，项目路径写死），新项目按文档走到
+`finhack factor run` 时会「全空且 exit 0」（B06）。本模块把同一件事纳入框架。
+
+产物布局与仓外脚本逐字段一致：
+    {factors}/matrix/{market}/{freq}/{year}/{code}/{field}.pkl
+    每个 pkl 是一条 pd.Series（index=time）。A 股另存后复权列 *_hfq。
+
+用法（在项目目录下）：
+    finhack factor init                                   # 默认 market=cn_stock freq=1d，全部历史
+    finhack factor init market=global_cryptospot          # 其它市场
+    finhack factor init start_date=2024-01-01 end_date=2024-03-31    # 只算一个窗口
+    finhack factor init codes=600036.SH,000001.SZ         # 只算指定标的（小范围验证用）
+"""
+import multiprocessing as mp
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+try:
+    from runtime.constant import *      # BASE_DIR 等项目内路径
+except ImportError:                     # 单测/仓外脚本：需要显式传 project_path
+    BASE_DIR = None
+
+FIELDS = ['open', 'high', 'low', 'close', 'volume', 'amount', 'vwap', 'returns']
+HFQ_FIELDS = ['open_hfq', 'high_hfq', 'low_hfq', 'close_hfq', 'vwap_hfq']
+ADJ = 'front'                           # 与仓外脚本一致：基础字段按前复权入库，另存 *_hfq（后复权）
+# A 股行情的量以「手」为单位、金额为元：金额/量 得到的是每手均价，×10 才是每股 vwap
+VWAP_SCALE = {'cn_stock': 10.0, 'cn_fund': 10.0}
+TIME_COLS = ['time', 'datetime', 'date', 'trade_time']
+KEEP_COLS = ['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']
+
+_state = {}
+
+
+def default_process_num(process_num='auto'):
+    """auto = min(8, max(2, 核数-2))：全量入库是 IO 型任务，不必打满整机（B23 的教训）。"""
+    if str(process_num) == 'auto':
+        return min(8, max(2, (os.cpu_count() or 4) - 2))
+    return max(1, int(process_num))
+
+
+def build_base_fields(di, code, market, freq, start_date, end_date):
+    """单只标的：取行情 → 算 vwap/复权/returns → 返回 (code, status, rows)。
+
+    status: 'ok' | 'empty' | 'err:<类型>:<信息>'。任何异常都转成状态串，不让一个标的拖垮整批。
+    """
+    try:
+        kl = di.get_klines(codes=code, market=market, freq=freq,
+                           start_date=start_date, end_date=end_date)
+        if kl is None or kl.empty:
+            return (code, 'empty')
+        if not isinstance(kl.index, pd.RangeIndex):
+            kl = kl.reset_index()
+        else:
+            kl = kl.copy()
+        tcol = next((c for c in TIME_COLS if c in kl.columns), None)
+        if tcol is None and 'index' in kl.columns:
+            tcol = 'index'
+        if tcol is None:
+            kl = kl.reset_index(names='time')
+            tcol = 'time'
+        kl = kl.rename(columns={tcol: 'time'})
+        kl['time'] = pd.to_datetime(kl['time'])
+        kl['code'] = code
+        keep = [c for c in KEEP_COLS if c in kl.columns]
+        df = kl[keep].set_index(['time', 'code']).sort_index().astype(float)
+        if df.index.duplicated().any():
+            df = df[~df.index.duplicated(keep='last')]
+        if 'amount' in df.columns and 'volume' in df.columns:
+            df['vwap'] = df['amount'] / df['volume'].replace(0, np.nan) * VWAP_SCALE.get(market, 1.0)
+        if ADJ != 'none' and 'close' in df.columns:
+            raw = df.copy()
+            df = di._apply_adjustment(df, market, ADJ)
+            if market in ('cn_stock', 'cn_fund'):
+                hfq = di._apply_adjustment(raw, market, 'back')
+                for c in ('open', 'high', 'low', 'close', 'vwap'):
+                    if c in hfq.columns:
+                        df[f'{c}_hfq'] = hfq[c]
+        if 'close' in df.columns:
+            df['returns'] = df.groupby('code')['close'].pct_change()
+        cols = [c for c in FIELDS + HFQ_FIELDS if c in df.columns]
+        di.save_factors(df[cols], cols, market=market, freq=freq, factor_type='matrix')
+        return (code, 'ok', len(df))
+    except Exception as e:  # noqa: BLE001
+        return (code, f'err:{type(e).__name__}:{e}')
+
+
+def _init_worker(project_path, market, freq, start_date, end_date):
+    from finhack.library.data import DataInterface
+    _state['di'] = DataInterface(project_path=project_path)
+    _state['ctx'] = (market, freq, start_date, end_date)
+
+
+def _process_worker(code):
+    di = _state['di']
+    market, freq, start_date, end_date = _state['ctx']
+    return build_base_fields(di, code, market, freq, start_date, end_date)
+
+
+def init_base_fields(market, freq='1d', start_date=None, end_date=None, code_list=None,
+                     process_num='auto', project_path=None, log=print):
+    """把一个市场（或指定标的）的行情转成基础字段 pkl。
+
+    返回 {'ok','empty','err','rows','seconds','errors'(前 20 条),'codes'(处理的标的数),'processes'}。
+    标的列表为空时直接返回（ok=0），由调用方决定退出码。
+    """
+    project_path = project_path or BASE_DIR
+    if not project_path:
+        raise ValueError("未指定 project_path 且当前不在项目目录下（runtime 不可用）")
+    project_path = os.path.realpath(project_path)
+    from finhack.library.data import DataInterface
+
+    di0 = DataInterface(project_path=project_path)
+    bad = [name for name in ('project_path', 'data_dir', 'market_data_dir', 'factors_data_dir')
+           if not str(getattr(di0, name, '')).startswith(project_path)]
+    if bad:
+        raise ValueError(f"数据目录不在项目内（{bad}），已中止以免写到别处")
+    if code_list:
+        codes = [str(c) for c in code_list]
+    else:
+        lst = di0.get_stock_list(market=market, use_cache=False)
+        if lst is None or lst.empty:
+            log(f"【finhack】取不到 {market} 的标的列表：请先采集/拷入行情到 data/market/kline/，"
+                f"并确认 data/market/list/ 下有该市场的标的清单")
+            return {'ok': 0, 'empty': 0, 'err': 0, 'rows': 0, 'seconds': 0.0, 'errors': [],
+                    'codes': 0, 'processes': 0}
+        codes = lst['code'].tolist()
+
+    nproc = default_process_num(process_num)
+    log(f"[factor init] project={project_path}")
+    log(f"[factor init] {market}/{freq}: {len(codes)} 个标的, "
+        f"start_date={start_date or '不限'} end_date={end_date or '不限'}, {nproc} 进程")
+    t0 = time.time()
+    ok = empty = err = rows = 0
+    errors = []
+    ctx = mp.get_context('spawn')
+    with ctx.Pool(nproc, initializer=_init_worker,
+                  initargs=(project_path, market, freq, start_date, end_date),
+                  maxtasksperchild=50) as pool:
+        for i, r in enumerate(pool.imap_unordered(_process_worker, codes, chunksize=8)):
+            code, st = r[0], r[1]
+            if st == 'ok':
+                ok += 1
+                rows += r[2] if len(r) > 2 else 0
+            elif st == 'empty':
+                empty += 1
+            else:
+                err += 1
+                errors.append((code, st))
+            if (i + 1) % 100 == 0:
+                log(f"  进度 {i + 1}/{len(codes)} ok={ok} err={err} empty={empty} ({time.time() - t0:.0f}s)")
+    secs = time.time() - t0
+    log(f"[factor init] 完成: {market}/{freq} ok={ok} err={err} empty={empty} rows={rows} 耗时 {secs:.0f}s")
+    for c, s in errors[:20]:
+        log(f"  ERR {c}: {s}")
+    return {'ok': ok, 'empty': empty, 'err': err, 'rows': rows, 'seconds': secs,
+            'errors': errors, 'codes': len(codes), 'processes': nproc}
+
+
+if __name__ == '__main__':
+    # python -m finhack.factor.default.baseFields <market> [freq] [start_date] [end_date]
+    argv = sys.argv[1:]
+    res = init_base_fields(*(argv[:1] or ['cn_stock']), **(
+        {'freq': argv[1]} if len(argv) > 1 else {}),
+        **({'start_date': argv[2]} if len(argv) > 2 else {}),
+        **({'end_date': argv[3]} if len(argv) > 3 else {}))
+    sys.exit(0 if res['err'] == 0 and res['ok'] > 0 else (3 if res['ok'] == 0 else 1))

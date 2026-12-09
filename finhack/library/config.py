@@ -1,41 +1,63 @@
 import configparser
 import os
+import sys
 
-# 尝试从正确位置导入常量，如果失败则使用默认路径
-try:
-    from runtime.constant import CONFIG_DIR
-except ImportError:
+# 【2026-12-09 开箱即用修复（B07）】原实现在 import 时确定配置目录：runtime 模块不可用时，
+# 一路兜底到「仓库上级目录的 demo_project/data/config」——全新机器上这个目录不存在（配置全空、
+# 后续报错不知所云），而源码恰好放在 finhack-dev 下时会读到生产项目的配置，还把那个目录
+# 塞进了 sys.path。现在：
+#   1. 环境变量 FINHACK_CONFIG_DIR —— 脚本/单测显式指定；
+#   2. 当前项目的 runtime.constant.CONFIG_DIR —— 在项目目录下运行 finhack 命令时的正常路径；
+#   3. 都没有：首次读取时告警一次，并按「无配置」返回空（保持原来「读不到返回空 dict」的形态）。
+# 每次调用重新求值：runtime 模块晚于本模块进入 sys.path 的场景（先 import、后切到项目）也能生效。
+_ENV = 'FINHACK_CONFIG_DIR'
+_warned = False
+
+
+def _with_slash(d):
+    d = str(d)
+    return d if d.endswith(('/', os.sep)) else d + '/'
+
+
+def _resolve_config_dir():
+    d = (os.environ.get(_ENV) or '').strip()
+    if d:
+        return _with_slash(os.path.abspath(os.path.expanduser(d)))
     try:
-        # 尝试从demo_project导入
-        import sys
-        sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../demo_project/data/cache')))
         from runtime.constant import CONFIG_DIR
     except ImportError:
-        # 如果都失败，使用默认路径
-        CONFIG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../demo_project/data/config/'))
-        if not CONFIG_DIR.endswith('/'):
-            CONFIG_DIR += '/'
+        return None
+    return _with_slash(CONFIG_DIR) if CONFIG_DIR else None
+
+
+def config_dir():
+    """返回配置目录（以 / 结尾）；找不到时告警一次并返回空串。"""
+    global _warned
+    d = _resolve_config_dir()
+    if d is None and not _warned:
+        _warned = True
+        print("【finhack】未找到项目配置目录（data/config）：请在项目目录下运行 finhack 命令，"
+              f"或设置环境变量 {_ENV}=<项目>/data/config。本次按「无配置」处理（配置项为空）。",
+              file=sys.stderr, flush=True)
+    return d or ''
+
+
+def _read(config_name):
+    path = os.path.join(config_dir(), config_name + '.conf')
+    parser = configparser.ConfigParser()
+    if path and os.path.isfile(path):
+        parser.read(path)
+    return parser
+
 
 class Config:
     @staticmethod
     def get_config(config_name, section='default'):
-        file_name = config_name + ".conf"
-        file_path = CONFIG_DIR + file_name 
-        config = configparser.ConfigParser()
-        config.read(file_path)
-
-        section_list = Config.get_section_list(config_name)
-        if section not in section_list:
+        config = _read(config_name)
+        if section not in config.sections():
             return {}
+        return {key: value for key, value in config.items(section)}
 
-        config_items = config.items(section)
-        config_dict = {key: value for key, value in config_items}
-        return config_dict
-        
     @staticmethod
     def get_section_list(config_name):
-        file_name = config_name + ".conf"
-        file_path = CONFIG_DIR + file_name 
-        config = configparser.ConfigParser()
-        config.read(file_path)
-        return config.sections()
+        return _read(config_name).sections()

@@ -1,4 +1,5 @@
 import random
+import sys
 from runtime.constant import *
 from finhack.library.config import Config
 # 单股因子计算(compute)待迁移：indicatorEngine 仅提供批量接口 computeIndicator，详见 compute()
@@ -18,6 +19,28 @@ class DefaultFactor:
 
     def run(self):
         taskRunner.runTask(self.args)
+
+    def init(self):
+        """行情 → 基础字段入库（`finhack factor init`）——`factor run` 的前置步骤。
+
+        可选参数：market(默认 cn_stock) freq(默认 1d) start_date end_date codes(逗号分隔) process_num。
+        退出码：0 全部成功；1 有失败的标的；3 没有任何产出（行情/标的清单缺失）。
+        """
+        from finhack.factor.default.baseFields import init_base_fields
+        market = getattr(self.args, 'market', None) or 'cn_stock'
+        freq = getattr(self.args, 'freq', None) or '1d'
+        codes = [c for c in str(getattr(self.args, 'codes', '') or '').replace(',', ' ').split() if c]
+        res = init_base_fields(
+            market, freq=freq,
+            start_date=(getattr(self.args, 'start_date', '') or None),
+            end_date=(getattr(self.args, 'end_date', '') or None),
+            code_list=codes or None,
+            process_num=getattr(self.args, 'process_num', 'auto'))
+        if res['ok'] > 0:
+            print(f"基础字段已入库：{market}/{freq} 成功 {res['ok']} 个标的"
+                  f"（空行情 {res['empty']}，失败 {res['err']}），用时 {res['seconds']:.0f}s。"
+                  f"\n接下来可以计算因子了：finhack factor run market={market} freq={freq} task_list=<清单名>")
+        sys.exit(0 if res['err'] == 0 and res['ok'] > 0 else (3 if res['ok'] == 0 else 1))
 
     def test(self):
         print(self.args)

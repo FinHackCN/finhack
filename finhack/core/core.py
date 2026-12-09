@@ -141,6 +141,24 @@ def build_namespace(parser, argv, cfg_items):
     return args, cmdline_args
 
 
+# 【2026-12-09 开箱即用修复】project create 之后的下一步指引（原来创建完只打一行「创建完毕」，
+# 新用户不知道还要配数据库、采行情）。纯文本，便于单测与维护。
+PROJECT_NEXT_STEPS = """接下来：
+  1. cd {p}          # 框架命令都要在项目目录下执行（或用 -p 指定路径）
+  2. 数据库与缓存：data/config/db.conf 默认对应仓库 script/docker.sh 创建的容器
+     （MySQL 127.0.0.1:3307、Redis 6380，口令 finhack）；没有的话先在仓库根目录运行: bash script/docker.sh
+     用自建 MySQL/Redis，就把 db.conf 里的端口和口令改成你自己的
+  3. 采集行情（需要 tushare token，填在 data/config/ts.conf）: finhack collector run --vendor=tushare
+  4. 行情 -> 基础字段入库: finhack factor init
+  5. 计算因子: finhack factor run
+  6. 回测: finhack trader run --vendor=backtest
+更多命令: finhack -h"""
+
+
+def project_next_steps(project_path):
+    return PROJECT_NEXT_STEPS.format(p=project_path)
+
+
 class Core:
     def __init__(self,project_path='',args=True):
         self.project_path=project_path
@@ -286,18 +304,33 @@ class Core:
         action=args.action
         if module=="project":
             project_path=args.project_path
+            # 裸 project_path=x 写法同样生效（与 --project_path=x / -p x 一致）
+            project_path=split_bare_kv(sys.argv[1:])[0].get('project_path') or project_path
             if project_path==None:
                 project_path=os.getcwd()+"/project_"+str(int(time.time()))
                 self.project_path=project_path
 
             template_path=Utils.get_template_path()
             if action=="create":
-                shutil.copytree(template_path, project_path)
+                project_path=project_path.replace('//','/')
+                # 【2026-12-09 开箱即用修复】目录已存在时原来直接抛 FileExistsError（traceback）；
+                # 模板目录里的 __pycache__/*.pyc 原来会被原样复制进新项目。
                 if os.path.exists(project_path):
-                    print("创建完毕！项目路径为 %s 请切换到该目录或使用-p参数指定目录并执行相应操作！" % (project_path).replace('//','/'))
-                else:
-                    print("创建失败！")
-                exit()
+                    print(f"创建失败！目录已存在：{project_path}\n"
+                          "请换一个路径（-p /path/to/project），或先删除/改名已有目录。")
+                    sys.exit(1)
+                try:
+                    shutil.copytree(template_path, project_path,
+                                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+                except Exception as e:
+                    print(f"创建失败！{type(e).__name__}: {e}")
+                    sys.exit(1)
+                if not os.path.exists(project_path+"/.proj"):
+                    print(f"创建失败！模板不完整：{template_path}（缺 .proj）")
+                    sys.exit(1)
+                print(f"创建完毕！项目路径为 {project_path}")
+                print(project_next_steps(project_path))
+                sys.exit(0)
             elif action=="renew":
                 #todo
                 pass
@@ -315,7 +348,7 @@ class Core:
         project_file=project_path+"/.proj"
         if not os.path.exists(project_file):
             print("当前目录非项目目录，请切换到项目目录下执行命令，或使用-p参数指定项目路径，若未创建项目，请使用create命令创建项目！\n")
-            exit()
+            sys.exit(1)
         self.project_path=project_path
     
     
@@ -335,9 +368,12 @@ class Core:
         parser.add_argument('module', help='需要调用的模块')
         parser.add_argument('action', nargs='?', default='run', help='需要执行的动作（默认: run）')
         parser.add_argument("--background",  default=False, action='store_true', help="是否在后台运行")
-        parser.add_argument('--project_path',metavar='', help='项目路径')
+        parser.add_argument('-p', '--project_path', metavar='', help='项目路径')
         parser.add_argument("--vendor",  metavar='',  help="模块的供给侧")
         parser.add_argument("--section",  metavar='',  help="配置文件section")
+        # 【2026-12-09 开箱即用修复】原来 finhack --version 不被识别，报的是「缺少 module 参数」
+        parser.add_argument('--version', action='version', version=f'finhack {get_version()}',
+                            help='显示版本号并退出')
 
         # 解析参数
         args, unknown = parser.parse_known_args()
@@ -368,14 +404,17 @@ FinHack 量化框架 - 完整命令帮助
 全局参数:
   --vendor={vendor}      模块的供给侧（如 tushare / default / backtest / unitrader）
   --background           后台运行
-  --project_path={path}  项目路径
+  -p / --project_path    项目路径（三种写法等价: -p /path  --project_path=/path  project_path=/path）
   --section={section}    配置文件section
   --log_level={level}    日志级别 (DEBUG/INFO/WARNING/ERROR)
+  --version              显示版本号并退出
 
 ================================
 项目模块 (project)
 ================================
-finhack project create --project_path={project_path}    # 创建新项目（模板自带 strategies/cn_stock/buyhold.py 冒烟策略）
+finhack project create -p {project_path}            # 创建新项目（目标目录必须不存在；模板自带 strategies/cn_stock/buyhold.py 冒烟策略）
+finhack project create                              # 不指定路径: 在当前目录下建 project_<时间戳>
+finhack project renew                               # 未实现
 
 ================================
 数据采集模块 (collector)
@@ -404,7 +443,9 @@ finhack kline stop                                      # 停止任务
 ================================
 因子模块 (factor)
 ================================
-finhack factor run                                      # 计算因子（task_list 为 alphalist 文件名；需先有基础字段数据）
+finhack factor init market=cn_stock                     # 行情 → 基础字段入库（factor run 的前置步骤）
+finhack factor init market=global_cryptospot            #   可选: start_date/end_date/codes/process_num
+finhack factor run task_list=alpha101                   # 计算因子（task_list 为 alphalist 文件名；先跑 factor init）
 finhack factor list                                     # 查看可用因子列表
 finhack factor show --factor=pe_0                       # 查看因子信息
 finhack factor analys --factor=pe_0                     # 分析因子
@@ -438,7 +479,12 @@ finhack trader auto                                    # 自动交易(多进程)
 ================================
 finhack trainer auto --vendor=lightgbm                  # 自动训练lightgbm
 finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \\
-  start_date=20200101 valid_date=20210101 end_date=20220101
+  start_date=20200101 valid_date=20210101 end_date=20220101 \\
+  matrix_list=alpha101_001,alpha101_002 loss=l2 device=cpu
+#   matrix_list = 用作特征的因子名（必填，逗号分隔；先 finhack factor run 算出来）
+#   三个日期把数据切成 训练[start,valid) / 验证[valid,end) / 预测[end 之后]——end_date 是验证集终点，
+#   预测段从 end_date 起往后取，所以 end_date 之后要有数据，否则「模型有了、预测没有」
+#   无 GPU 的机器加 device=cpu（模板 args.conf 默认 device=gpu）
 
 ================================
 Web 服务模块 (server)
@@ -451,7 +497,8 @@ finhack server run port=5055                           # 启动 Flask server + d
 ================================
 finhack collector run --vendor=tushare                 # 数据采集
 finhack check --target=data                            # 数据检查
-finhack factor run                                     # 因子计算
+finhack factor init                                    # 行情 → 基础字段入库
+finhack factor run task_list=alpha101                  # 因子计算
 finhack trainer auto --vendor=lightgbm                 # 训练
 finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
 

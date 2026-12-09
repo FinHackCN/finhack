@@ -64,7 +64,15 @@ class ClassLoader:
                 return module
             except ModuleNotFoundError as e:
                 if logger:
-                    logger.critical(f"模块不存在: 用户路径={user_module_path}, 系统路径={module_path}")
+                    # 【2026-12-09 开箱即用修复】区分「模块本身不存在」与「模块在、但它 import 的包没装」
+                    # （原来一律报「模块不存在」，把缺依赖的用户引向错误方向）
+                    missing = getattr(e, 'name', None) or ''
+                    if missing and module_path and missing.split('.')[0] != module_path.split('.')[0]:
+                        logger.critical(
+                            f"模块 {module_path} 存在，但它依赖的包 '{missing}' 没有安装："
+                            f"pip install {missing}（本项目的可选依赖见 setup.py 的 extras_require）")
+                    else:
+                        logger.critical(f"模块不存在: 用户路径={user_module_path}, 系统路径={module_path}")
                 traceback.print_exc()
                 raise
 

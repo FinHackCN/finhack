@@ -1,8 +1,19 @@
+import os
+
 import finhack.library.log as Log
 from finhack.library.config import Config
 from finhack.library.db_adpter.mysql_adapter import MySQLAdapter
 from finhack.library.db_adpter.duckdb_adapter import DuckDBAdapter
 from finhack.library.db_adpter.sqlite_adapter import SQLiteAdapter
+
+# 【2026-12-09 开箱即用修复】配置缺键/类型未知/构造异常时，原来静默回退到「内存 SQLite」——
+# 入库、训练、查询全部"成功"但进程一退出数据就没了（全新环境没装 MySQL 时正是这种情况）。
+# 现在默认报错并说明怎么修；确实需要旧行为时设 FINHACK_DB_FALLBACK_SQLITE=1。
+_FALLBACK_ENV = 'FINHACK_DB_FALLBACK_SQLITE'
+
+
+def _fallback_enabled():
+    return os.environ.get(_FALLBACK_ENV, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 class _MissingDbTypeError(Exception):
@@ -48,6 +59,7 @@ class DbAdapterFactory:
         if connection_name in DbAdapterFactory._adapters:
             return DbAdapterFactory._adapters[connection_name]
         
+        db_type = None   # 异常信息里要用；赋值前就出错时保持 None
         try:
             # 读取数据库配置
             dbcfg = Config.get_config('db', connection_name)
@@ -63,7 +75,6 @@ class DbAdapterFactory:
             db_type = dbcfg['type'].lower()
             
             # 根据数据库类型创建适配器
-            adapter = None
             if db_type == 'duckdb':
                 adapter = DuckDBAdapter(dbcfg)
                 Log.logger.debug(f"创建DuckDB适配器，连接：{connection_name}")
@@ -73,19 +84,26 @@ class DbAdapterFactory:
             elif db_type == 'mysql':
                 # 确保MySQL所需配置都存在
                 required_keys = ['host', 'port', 'user', 'password', 'db', 'charset']
-                if all(key in dbcfg for key in required_keys):
+                missing_keys = [key for key in required_keys if key not in dbcfg]
+                if missing_keys:
+                    reason = (f"数据库配置 [{connection_name}] type=mysql 但缺少: {missing_keys}"
+                              f"（请在 data/config/db.conf 补齐）")
+                    if _fallback_enabled():
+                        Log.logger.warning(f"{reason}；{_FALLBACK_ENV}=1 已开启，回退到内存 SQLite（数据不会持久化）")
+                        adapter = SQLiteAdapter({'path': ':memory:'})
+                    else:
+                        raise ValueError(reason)
+                else:
                     adapter = MySQLAdapter(dbcfg)
                     Log.logger.debug(f"创建MySQL适配器，连接：{connection_name}")
-                else:
-                    missing_keys = [key for key in required_keys if key not in dbcfg]
-                    Log.logger.error(f"MySQL适配器创建失败，缺少配置: {missing_keys}")
-                    # 回退到SQLite以避免程序崩溃
-                    adapter = SQLiteAdapter({'path': ':memory:'})
-                    Log.logger.debug(f"回退到内存SQLite适配器")
             else:
-                # 未知类型，默认使用SQLite
-                Log.logger.warning(f"未知数据库类型: {db_type}，默认使用SQLite")
-                adapter = SQLiteAdapter({'path': ':memory:'})
+                reason = (f"数据库配置 [{connection_name}] 的 type={db_type!r} 无法识别"
+                          f"（支持 mysql / sqlite / duckdb）")
+                if _fallback_enabled():
+                    Log.logger.warning(f"{reason}；{_FALLBACK_ENV}=1 已开启，回退到内存 SQLite（数据不会持久化）")
+                    adapter = SQLiteAdapter({'path': ':memory:'})
+                else:
+                    raise ValueError(reason)
                 
             # 缓存适配器实例
             DbAdapterFactory._adapters[connection_name] = adapter
@@ -93,9 +111,17 @@ class DbAdapterFactory:
         except _MissingDbTypeError as e:
             Log.logger.error(str(e))
             raise ValueError(str(e)) from None
+        except ValueError:
+            # 上面主动抛出的配置错误：原样抛给调用方
+            raise
         except Exception as e:
-            Log.logger.error(f"创建数据库适配器异常: {str(e)}")
-            # 返回内存SQLite适配器作为回退选项
-            adapter = SQLiteAdapter({'path': ':memory:'})
-            Log.logger.debug(f"异常回退到内存SQLite适配器")
-            return adapter 
+            Log.logger.error(f"创建数据库适配器异常（{connection_name}）: {type(e).__name__}: {e}")
+            if _fallback_enabled():
+                # 旧行为：返回内存SQLite适配器作为回退选项（不缓存，避免把内存库当成长久连接）
+                Log.logger.debug(f"异常回退到内存SQLite适配器")
+                return SQLiteAdapter({'path': ':memory:'})
+            raise ValueError(
+                f"创建数据库适配器失败（连接 '{connection_name}', type={db_type}）: "
+                f"{type(e).__name__}: {e}\n"
+                f"请检查 data/config/db.conf 的 [{connection_name}] 节与对应服务是否可用；"
+                f"确需忽略请设 {_FALLBACK_ENV}=1（回退到内存 SQLite，数据不会持久化）。") from e

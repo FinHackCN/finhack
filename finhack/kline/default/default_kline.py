@@ -67,8 +67,11 @@ class DefaultKline:
         self.logger.info(f"追加模式: {self.append}")
         
         # 确定要处理的市场列表
+        # 【2026-12-09 开箱即用修复（B10）】缺省 all 时原来读不存在的 MarketConfig.MARKET_FREQ_SUPPORT
+        # → AttributeError。现在按框架的市场配置（market_context.MARKET_CONFIG）取清单，
+        # 并且只处理磁盘上确实有数据目录的市场/频率。
         if self.market == 'all':
-            markets_to_process = list(MarketConfig.MARKET_FREQ_SUPPORT.keys())
+            markets_to_process = self._available_markets()
             self.logger.info(f"将处理所有市场: {markets_to_process}")
         else:
             markets_to_process = [self.market]
@@ -82,7 +85,7 @@ class DefaultKline:
             
             # 确定该市场支持的频率
             if self.freq == 'all':
-                freqs_to_process = MarketConfig.MARKET_FREQ_SUPPORT.get(market, [])
+                freqs_to_process = self._available_freqs(market)
                 self.logger.info(f"将处理所有频率: {freqs_to_process}")
             else:
                 freqs_to_process = [self.freq]
@@ -120,6 +123,34 @@ class DefaultKline:
         self.logger.info(f"K线数据缓存完成，总耗时: {elapsed:.2f}秒")
         self.logger.info("=" * 80)
         
+    def _codebased_dir(self, market, freq):
+        return os.path.join(DATA_DIR, f"market/kline/codebased/{market}/{freq}")
+
+    def _available_markets(self):
+        """market=all：框架已知市场里，磁盘上有 codebased 数据目录的那些（没数据的跳过，不报错）。"""
+        from finhack.library.market_context import MARKET_CONFIG
+        base = os.path.join(DATA_DIR, 'market/kline/codebased')
+        found = []
+        try:
+            on_disk = {d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))}
+        except OSError:
+            on_disk = set()
+        for m in MARKET_CONFIG:
+            if m in on_disk:
+                found.append(m)
+        # 配置里没登记、但磁盘上有的市场也一并处理（用户自定义市场），排在后面
+        return found + sorted(on_disk - set(MARKET_CONFIG))
+
+    def _available_freqs(self, market):
+        """freq=all：该市场支持的频率里，磁盘上有数据目录的那些。"""
+        from finhack.library.market_context import get_market_config
+        base = os.path.join(DATA_DIR, 'market/kline/codebased', market)
+        try:
+            on_disk = {d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))}
+        except OSError:
+            on_disk = set()
+        return [f for f in get_market_config(market).get('freq_support', []) if f in on_disk]
+
     def _get_available_years(self, market=None, freq=None):
         """获取可用的年份数据"""
         if market is None:
@@ -127,7 +158,7 @@ class DefaultKline:
         if freq is None:
             freq = self.freq
             
-        source_dir = os.path.join(DATA_DIR, f"market/kline/codebased/{market}/{freq}")
+        source_dir = self._codebased_dir(market, freq)
         
         if not os.path.exists(source_dir):
             self.logger.debug(f"源数据目录不存在: {source_dir}")

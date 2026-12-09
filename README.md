@@ -27,8 +27,43 @@ FinHack®，一个易于拓展的量化金融框架，它在当前版本中集�
 - 本项目采用GNU通用公共许可证v3.0（GPL-3.0）和商业许可证双重许可。项目的默认公共许可证是GPL-3.0。如果您希望以不兼容GPL-3.0许可证的方式使用本项目，您必须购买商业许可证。
 - 要获取商业许可，请通过微信(woldywei)与我们联系，了解定价和更多信息。
 
+## 安装（从源码）
+
+> PyPI 上的 `finhack` 是 2024-04 的旧版本，请不要 `pip install finhack`，从本仓库源码安装。
+
+**环境要求**：Linux（Ubuntu 实测）、Python ≥ 3.10（实测 3.13；依赖锁文件里的 numpy 2.2 已不支持 3.9）。
+MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（缓存自动降级为文件），一键创建见 `script/docker.sh`。
+
+```bash
+git clone https://github.com/FinHackCN/finhack.git && cd finhack
+
+# 1) 建环境并安装（conda 或 venv 任选其一）
+conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e .                # 依赖按 requirements.txt 的锁定版本安装；可选: pip install -e ".[dev]"
+
+# 2) （可选）一键创建 MySQL(127.0.0.1:3307) / Redis(127.0.0.1:6380) 容器，口令均为 finhack，与新项目默认配置一致
+bash script/docker.sh
+
+# 3) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
+finhack project create -p ~/my_project && cd ~/my_project
+
+# 4) 填 tushare token（采集行情用）：编辑 data/config/ts.conf
+
+# 5) 走流程
+finhack collector run --vendor=tushare                     # 采集行情（需要 tushare token；已有行情文件可直接拷到 data/market/kline/）
+finhack factor init market=cn_stock                       # 行情 → 基础字段入库（factor run 的前置步骤）
+finhack factor run market=cn_stock task_list=alpha101     # 计算因子
+finhack trader run --vendor=backtest                      # 回测（模板自带冒烟策略 buyhold）
+finhack -h                                                # 完整命令列表
+```
+
+**常见问题**
+- `TA-Lib` 用的是 PyPI 的预编译 wheel，不需要另装 C 库。
+- 缺前置数据或服务时命令会明确提示「缺什么、怎么办」并非零退出；MySQL 不可达不再静默回退到内存库（确需旧行为：`FINHACK_DB_FALLBACK_SQLITE=1`）。
+- 想固定用文件缓存：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
+
 ## 使用帮助
-[快速入门](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)
+[快速入门](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)（2023-12 版，其中 Python 3.9 / `pip install finhack` / 手改端口的步骤已过时，以本页为准）
  
 ## 数据采集
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/63870118-f7b0-473b-b8df-8bdbd748c018)

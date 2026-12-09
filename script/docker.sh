@@ -55,24 +55,49 @@ then
     echo "正在创建 MySQL 容器..."
     docker run --name $MYSQL_CONTAINER_NAME \
         -e MYSQL_ROOT_PASSWORD=$MYSQL_ROOT_PASSWORD \
-        -e MYSQL_DATABASE=$MYSQL_DATABASE1 \
         -e MYSQL_DATABASE=$MYSQL_DATABASE2 \
         -p $MYSQL_PORT:3306 \
         -v $MYSQL_DATA_DIR:/var/lib/mysql \
         -d mysql:latest
 
-    # 等待 MySQL 容器完全启动
+    # 等待 MySQL 真正可用：mysql:latest 首次启动要先初始化数据目录再重启一次，
+    # 原来固定 sleep 30 在慢机器上不够（【2026-12-09 开箱即用修复】）
     echo "正在等待 MySQL 初始化..."
-    sleep 30
+    MYSQL_READY=0
+    for i in $(seq 1 90); do
+        if docker exec -i -e MYSQL_PWD=$MYSQL_ROOT_PASSWORD $MYSQL_CONTAINER_NAME \
+                mysqladmin ping -h127.0.0.1 -uroot --silent >/dev/null 2>&1; then
+            MYSQL_READY=1; echo "MySQL 已就绪（第 $i 次探测）"; break
+        fi
+        sleep 2
+    done
+    if [ $MYSQL_READY -ne 1 ]; then
+        echo "MySQL 在 180 秒内未就绪。请稍后重跑本脚本，或查看日志：docker logs $MYSQL_CONTAINER_NAME"
+        exit 1
+    fi
 
-
-    # 创建第1个数据库
-    echo "正在创建数据库 $MYSQL_DATABASE1..."
-    docker exec -i $MYSQL_CONTAINER_NAME mysql -uroot -p$MYSQL_ROOT_PASSWORD -e "CREATE DATABASE IF NOT EXISTS $MYSQL_DATABASE1;"
-
-    # 导入 SQL 文件
-    echo "正在导入数据库 $MYSQL_DATABASE2..."
-    docker exec -i $MYSQL_CONTAINER_NAME mysql -uroot -p$MYSQL_ROOT_PASSWORD $MYSQL_DATABASE2 < "$FINHACK_STRUCTURE_SQL"
+    # 创建数据库并导入表结构（初始化刚结束时连接偶发被拒，失败自动重试）
+    for i in $(seq 1 5); do
+        echo "正在创建数据库 $MYSQL_DATABASE1..."
+        docker exec -i -e MYSQL_PWD=$MYSQL_ROOT_PASSWORD $MYSQL_CONTAINER_NAME \
+            mysql -uroot -e "CREATE DATABASE IF NOT EXISTS $MYSQL_DATABASE1;" >/dev/null 2>&1
+        echo "正在导入表结构到 $MYSQL_DATABASE2..."
+        docker exec -i -e MYSQL_PWD=$MYSQL_ROOT_PASSWORD $MYSQL_CONTAINER_NAME \
+            mysql -uroot $MYSQL_DATABASE2 < "$FINHACK_STRUCTURE_SQL" >/dev/null 2>&1
+        TABLES=$(docker exec -i -e MYSQL_PWD=$MYSQL_ROOT_PASSWORD $MYSQL_CONTAINER_NAME \
+            mysql -uroot -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$MYSQL_DATABASE2';" 2>/dev/null)
+        if [ -n "$TABLES" ] && [ "$TABLES" -gt 0 ] 2>/dev/null; then
+            echo "数据库 $MYSQL_DATABASE2 已导入 $TABLES 张表"
+            break
+        fi
+        if [ $i -lt 5 ]; then
+            echo "尚未导入成功，3 秒后重试（$i/5）..."
+            sleep 3
+        else
+            echo "表结构导入失败，请手动执行："
+            echo "  docker exec -i $MYSQL_CONTAINER_NAME mysql -uroot -p$MYSQL_ROOT_PASSWORD $MYSQL_DATABASE2 < $FINHACK_STRUCTURE_SQL"
+        fi
+    done
 
 
 
@@ -100,6 +125,8 @@ then
         -d redis:latest redis-server --appendonly yes --requirepass $REDIS_PASSWORD
 
     echo "容器已创建并正在运行。"
+    echo "MySQL: 127.0.0.1:$MYSQL_PORT（root / $MYSQL_ROOT_PASSWORD）  Redis: 127.0.0.1:$REDIS_PORT（口令 $REDIS_PASSWORD）"
+    echo "新项目 data/config/db.conf 的默认值与上面一致，无需修改。接下来：finhack project create -p <项目路径>"
 
 else
     # 用户输入不是 'y'，不执行命令

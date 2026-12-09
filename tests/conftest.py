@@ -21,6 +21,15 @@ if _PKG_ROOT not in sys.path:
 # Stub runtime.constant (required by finhack.library.data -> data_center.py)
 if 'runtime' not in sys.modules:
     sys.modules['runtime'] = types.ModuleType('runtime')
+# 让 `import runtime.global_var`（trainer/server 等模块的写法）也能工作：runtime 需要像包一样带 __path__
+if not hasattr(sys.modules['runtime'], '__path__'):
+    sys.modules['runtime'].__path__ = []
+if 'runtime.global_var' not in sys.modules:
+    _gv = types.ModuleType('runtime.global_var')
+    for _attr in ('args', 'hash', 'pid', 'module_name', 'action_name'):
+        setattr(_gv, _attr, None)
+    _gv.g = {}
+    sys.modules['runtime.global_var'] = _gv
 if 'runtime.constant' not in sys.modules:
     _rt = types.ModuleType('runtime.constant')
     for _attr in ['FRAMEWORK_DIR', 'BASE_DIR', 'DATA_DIR', 'CACHE_DIR', 'KLINE_DIR',

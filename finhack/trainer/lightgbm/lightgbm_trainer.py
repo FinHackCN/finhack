@@ -101,7 +101,14 @@ class LightgbmTrainer(Trainer):
             end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
             label=label, shift=shift, filter_name=filter_name)
         if data_train is None:
-            raise ValueError('训练数据为空：检查特征因子名/日期区间/市场数据是否存在')
+            # 【2026-12-09 开箱即用修复】原检查只认 None；特征表「有列无行」时会漏过去，
+            # 到 lightgbm 里才报一句英文 "Input data must be 2 dimensional and non empty."
+            raise ValueError(
+                '训练数据为空：训练/验证区间内没有可用的特征数据。请依次检查：'
+                '① 行情基础字段是否已入库（finhack factor init market=%s freq=%s）；'
+                '② 作为特征的因子是否已计算（finhack factor run）；'
+                '③ start_date/valid_date/end_date 是否落在有数据的区间内。'
+                % (market, freq))
 
         self.train(data_train, data_valid, data_path, md5, loss, param)
         self.pred(df_pred, data_path, md5, market, freq, save=True)
@@ -127,7 +134,9 @@ class LightgbmTrainer(Trainer):
                         end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10, filter_name=''):
         x_train, y_train, x_valid, y_valid, df_pred, data_path = self.getTrainData(
             market, freq, start_date, valid_date, end_date, matrix_list, vector_list, label, shift, filter_name)
-        if x_train is None:
+        # 【2026-12-09 开箱即用修复】训练集/验证集任一为空（None 或 0 行）都视为无数据，
+        # 交给 start_train 抛带指引的中文错误；原来空表会漏到 lightgbm 里报英文错
+        if x_train is None or x_valid is None or len(x_train) == 0 or len(x_valid) == 0:
             return None, None, None, None
         for c in ('code', 'time'):
             if c in x_train.columns:

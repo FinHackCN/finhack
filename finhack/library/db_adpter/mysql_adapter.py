@@ -10,6 +10,31 @@ from finhack.library.db_adpter.base import DbAdapter
 from finhack.library.monitor import dbMonitor
 
 
+# 【2026-12-09 开箱即用修复】连接失败时 pymysql 只给一句英文（如 "Can't connect to MySQL server on
+# '127.0.0.1'"），新用户不知道该去改哪。按错误码附一句中文指引；口令不入日志。
+_CONNECT_HINTS = {
+    2003: ("MySQL 服务不可达：请确认 MySQL 已启动，且 data/config/db.conf 里该连接的 host/port 正确"
+           "（用 script/docker.sh 创建的容器是 127.0.0.1:3307）"),
+    2002: "MySQL 服务不可达（socket 文件不存在）：请确认 MySQL 已启动，或改用 TCP 的 host/port",
+    1045: "认证失败：请检查 data/config/db.conf 里该连接的 user/password",
+    1044: "无权访问该库：请检查 data/config/db.conf 里该连接的 user 与 db，以及 MySQL 里的授权",
+    1049: "数据库不存在：请检查 data/config/db.conf 里该连接的 db，或先导入 database/finhack_structure.sql",
+    1040: "连接数已满：请稍后重试，或调大 MySQL 的 max_connections",
+}
+
+
+def connect_hint(code):
+    """pymysql 错误码 → 中文排查建议（没有对应建议返回 None）。"""
+    return _CONNECT_HINTS.get(code)
+
+
+def describe_connect_error(config, exc):
+    """生成一行不含口令的连接失败说明。"""
+    where = f"{config.get('host')}:{config.get('port')}/{config.get('db')}"
+    hint = connect_hint(exc.args[0] if exc.args else None)
+    return f"连接 MySQL 失败 [{where}]: {exc}" + (f" —— {hint}" if hint else "")
+
+
 class MySQLAdapter(DbAdapter):
     """MySQL数据库适配器实现"""
     
@@ -32,14 +57,20 @@ class MySQLAdapter(DbAdapter):
     @dbMonitor
     def get_connection(self):
         """获取数据库连接"""
-        db = pymysql.connect(
-            host=self.config['host'],
-            port=int(self.config['port']), 
-            user=self.config['user'], 
-            password=self.config['password'], 
-            db=self.config['db'], 
-            charset=self.config['charset'],
-            cursorclass=pymysql.cursors.DictCursor)
+        try:
+            db = pymysql.connect(
+                host=self.config['host'],
+                port=int(self.config['port']), 
+                user=self.config['user'], 
+                password=self.config['password'], 
+                db=self.config['db'], 
+                charset=self.config['charset'],
+                cursorclass=pymysql.cursors.DictCursor)
+        except pymysql.err.OperationalError as e:
+            # dbMonitor 会按「connect」字样重试几次再按方法名给默认值；这里先把中文指引写进日志
+            if connect_hint(e.args[0] if e.args else None):
+                Log.logger.error(describe_connect_error(self.config, e))
+            raise
         return db, db.cursor()
     
     @dbMonitor
