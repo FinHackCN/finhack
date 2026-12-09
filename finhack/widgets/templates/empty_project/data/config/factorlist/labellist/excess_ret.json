@@ -1,0 +1,8 @@
+{
+  "name": "excess_ret",
+  "decision_t": "T",
+  "entry_t": "T+1",
+  "exit_t": "T+shift",
+  "formula": "$exit_close/$entry_open-cs_median($exit_close/$entry_open)",
+  "desc": "未来收益减当日截面中位数（市场中性超额）"
+}

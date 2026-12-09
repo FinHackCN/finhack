@@ -1294,10 +1294,22 @@ class PriceRelatedSlippage:
         # 文件名加 PID：并行批量回测时多个引擎进程可能在同一秒保存，
         # 仅用秒级时间戳会互相覆盖/错拿结果（跨标签污染）。PID 保证唯一。
         instance_id = f"{_dt.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{market}_{strategy}"
+        # 运行时点策略源码快照（Airflow 式 run↔code 绑定：报告页可回看"当时代码"。
+        # cap 256KB 防异常大文件；读取失败不阻断回测（快照为 null 表示无快照））
+        strategy_code = None
+        try:
+            from runtime.constant import BASE_DIR as _BASE
+            _sp = os.path.join(_BASE, 'strategies', str(market), str(strategy) + '.py')
+            if os.path.isfile(_sp) and os.path.getsize(_sp) <= 262144:
+                with open(_sp, 'r', encoding='utf-8', errors='replace') as _sf:
+                    strategy_code = _sf.read()
+        except Exception as _se:
+            Log.logger.warning(f"策略源码快照失败(不影响回测): {_se}")
         result = {
             'instance_id': instance_id,
             'market': market,
             'strategy': strategy,
+            'strategy_code': strategy_code,
             'freq': settings.get('freq', '1d'),
             'start_date': settings.get('start_date', ''),
             'end_date': settings.get('end_date', ''),

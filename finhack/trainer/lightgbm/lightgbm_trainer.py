@@ -81,37 +81,62 @@ class LightgbmTrainer(Trainer):
 
     def start_train(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                     end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
-                    param={}, loss='ds', filter_name='', replace=False):
-        """返回 {'model_id': md5, 'cached': bool}；异常直接上抛（task 层标 error，前端可见）。"""
+                    param={}, loss='ds', filter_name='', replace=False, processors=None, code_list=None):
+        """返回 {'model_id': md5, 'cached': bool, 'run_id': str}；异常直接上抛（task 层标 error，前端可见）。
+        processors（M5-D）：特征预处理链（如 ['cs_mad','cs_zscore']），见 finhack/trainer/processors.py。"""
         print("start train:loss=%s" % loss)
         # hash 用 json.dumps(sort_keys) 保证同参数（不同 dict 键序）同 hash
         param_str = json.dumps(param, sort_keys=True) if isinstance(param, dict) else str(param)
         hashstr = f"{market}-{freq}" + start_date + "-" + valid_date + "-" + end_date + "-" + \
                   ",".join(matrix_list) + ",".join(vector_list) + "," + label + "," + str(shift) + \
                   "," + param_str + "," + str(loss) + filter_name
+        # processors 仅在非空时追加后缀：旧参数（无 processors）hash 保持不变，
+        # 既有 auto_train 缓存命中不受影响；非空时同参数不同 processor = 不同模型。
+        proc_str = json.dumps(processors, sort_keys=True, default=str) if processors else ''
+        if proc_str:
+            hashstr += ",proc:" + proc_str
+        # 抽样调试不入正式 hash 语义：code_list 非空时追加（None 保持旧 hash）
+        if code_list:
+            hashstr += ",cl:%d" % len(set(code_list))
         md5 = hashlib.md5(hashstr.encode('utf-8')).hexdigest()
+
+        # Recorder（M5-C）：每次真实训练开一个 run（命中缓存不开——无新行为）
+        from finhack.trainer import recorder
+        recorder.ensure_tables()
+        run_id = None
 
         has = DB.select_to_df('select * from auto_train where hash="%s"' % md5, 'finhack')
         if has is not None and not has.empty and not replace:
             print(f"命中已有模型 {md5}（参数未变，跳过训练；需重训传 replace=True）")
-            return {'model_id': md5, 'cached': True}
+            return {'model_id': md5, 'cached': True, 'run_id': None}
 
-        data_train, data_valid, df_pred, data_path = self.getLGBTrainData(
-            market=market, freq=freq, start_date=start_date, valid_date=valid_date,
-            end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
-            label=label, shift=shift, filter_name=filter_name)
-        if data_train is None:
-            # 【2026-12-09 开箱即用修复】原检查只认 None；特征表「有列无行」时会漏过去，
-            # 到 lightgbm 里才报一句英文 "Input data must be 2 dimensional and non empty."
-            raise ValueError(
-                '训练数据为空：训练/验证区间内没有可用的特征数据。请依次检查：'
-                '① 行情基础字段是否已入库（finhack factor init market=%s freq=%s）；'
-                '② 作为特征的因子是否已计算（finhack factor run）；'
-                '③ start_date/valid_date/end_date 是否落在有数据的区间内。'
-                % (market, freq))
+        run_cfg = {'market': market, 'freq': freq, 'start_date': start_date, 'valid_date': valid_date,
+                   'end_date': end_date, 'matrix_list': matrix_list, 'vector_list': vector_list,
+                   'label': label, 'shift': shift, 'param': param, 'loss': loss,
+                   'filter_name': filter_name, 'processors': processors, 'algorithm': 'lgb'}
+        run_id = recorder.new_run(run_type='single', model_id=md5, algorithm='lgb',
+                                  market=market, freq=freq, config=run_cfg)
+        try:
+            data_train, data_valid, df_pred, data_path = self.getLGBTrainData(
+                market=market, freq=freq, start_date=start_date, valid_date=valid_date,
+                end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
+                label=label, shift=shift, filter_name=filter_name, processors=processors,
+                code_list=code_list)
+            if data_train is None:
+                # 【2026-12-09 开箱即用修复】原检查只认 None；特征表「有列无行」时会漏过去，
+                # 到 lightgbm 里才报一句英文 "Input data must be 2 dimensional and non empty."
+                raise ValueError(
+                    '训练数据为空：训练/验证区间内没有可用的特征数据。请依次检查：'
+                    '① 行情基础字段是否已入库（finhack factor init market=%s freq=%s）；'
+                    '② 作为特征的因子是否已计算（finhack factor run）；'
+                    '③ start_date/valid_date/end_date 是否落在有数据的区间内。'
+                    % (market, freq))
 
-        self.train(data_train, data_valid, data_path, md5, loss, param)
-        self.pred(df_pred, data_path, md5, market, freq, save=True)
+            self.train(data_train, data_valid, data_path, md5, loss, param)
+            self.pred(df_pred, data_path, md5, market, freq, save=True)
+        except Exception:
+            recorder.finish_run(run_id, status='error')
+            raise
 
         features = ','.join(matrix_list + vector_list)
         insert_sql = ("INSERT INTO auto_train (start_date, valid_date, end_date, features, label, "
@@ -127,13 +152,18 @@ class LightgbmTrainer(Trainer):
                 DB.exec(insert_sql, 'finhack')
         except Exception as ex:
             print("auto_train 入库降级: " + str(ex))
+        cv = recorder.code_version()
+        recorder.sync_model_row(md5, run_id=run_id, config=run_cfg, code_ver=cv)
         self.score(md5, market, freq)
-        return {'model_id': md5, 'cached': False}
+        recorder.finish_run(run_id, status='ok')
+        return {'model_id': md5, 'cached': False, 'run_id': run_id}
 
     def getLGBTrainData(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
-                        end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10, filter_name=''):
+                        end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10, filter_name='',
+                        processors=None, code_list=None):
         x_train, y_train, x_valid, y_valid, df_pred, data_path = self.getTrainData(
-            market, freq, start_date, valid_date, end_date, matrix_list, vector_list, label, shift, filter_name)
+            market, freq, start_date, valid_date, end_date, matrix_list, vector_list, label, shift, filter_name,
+            processors=processors, code_list=code_list)
         # 【2026-12-09 开箱即用修复】训练集/验证集任一为空（None 或 0 行）都视为无数据，
         # 交给 start_train 抛带指引的中文错误；原来空表会漏到 lightgbm 里报英文错
         if x_train is None or x_valid is None or len(x_train) == 0 or len(x_valid) == 0:

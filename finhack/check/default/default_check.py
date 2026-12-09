@@ -673,6 +673,16 @@ class DefaultCheck:
                     'max_date': table_info.get('max_date'),
                     'status': table_info['status']
                 })
+                # 汇总市场级日期范围（原先只初始化从未赋值，市场矩阵“数据起始/结束”恒为空；
+                # 日历/系统表（trade_cal 等）含未来日期，纳入会把“数据结束”顶到明年 → 跳过）
+                _db_ms = self.market_stats[market]['database']
+                _tmin, _tmax = table_info.get('min_date'), table_info.get('max_date')
+                _is_calendar = any(k in table_name.lower() for k in ('trade_cal', 'tradecal', 'calendar'))
+                if not _is_calendar:
+                    if _tmin is not None and (_db_ms['min_date'] is None or str(_tmin) < str(_db_ms['min_date'])):
+                        _db_ms['min_date'] = _tmin
+                    if _tmax is not None and (_db_ms['max_date'] is None or str(_tmax) > str(_db_ms['max_date'])):
+                        _db_ms['max_date'] = _tmax
 
                 # 按分类统计
                 category = table_info.get('category', '其他')
@@ -768,15 +778,26 @@ class DefaultCheck:
             except Exception:
                 info['record_count'] = 0
 
-            # 获取日期范围
+            # 获取日期范围（2026-11-01 优化：先 PRAGMA 探列再查询——
+            # 原实现对不存在的候选列盲发 SQL，每天 5000+ 条 no such column 噪音，
+            # 无日期列的大表(如 astock_other_report_rc)全程无效探测；MIN/MAX 合并单条 SQL）
+            try:
+                cols = DB.select_to_list(f"PRAGMA table_info({table_name})", 'tushare')
+            except Exception:
+                cols = []
+            info['columns'] = len(cols) if cols else 0
+            actual_cols = {c.get('name') for c in (cols or []) if c.get('name')}
             if info['record_count'] > 0:
                 for field in ['trade_date', 'cal_date', 'ann_date', 'end_date', 'suspend_date']:
+                    if field not in actual_cols:
+                        continue
                     try:
-                        min_result = DB.select_one(f"SELECT MIN({field}) as min_date FROM {table_name}", 'tushare')
-                        max_result = DB.select_one(f"SELECT MAX({field}) as max_date FROM {table_name}", 'tushare')
-                        if min_result and max_result and min_result.get('min_date'):
-                            info['min_date'] = min_result.get('min_date')
-                            info['max_date'] = max_result.get('max_date')
+                        rng = DB.select_one(
+                            f"SELECT MIN({field}) as min_date, MAX({field}) as max_date FROM {table_name}",
+                            'tushare')
+                        if rng and rng.get('min_date'):
+                            info['min_date'] = rng.get('min_date')
+                            info['max_date'] = rng.get('max_date')
                             info['date_field'] = field
                             break
                     except Exception:
@@ -789,13 +810,6 @@ class DefaultCheck:
                         info['data_freshness_days'] = (datetime.datetime.now() - max_dt).days
                     except Exception:
                         pass
-
-            # 获取列数
-            try:
-                cols = DB.select_to_list(f"PRAGMA table_info({table_name})", 'tushare')
-                info['columns'] = len(cols) if cols else 0
-            except Exception:
-                pass
 
             # 评估状态
             if info['record_count'] == 0:
@@ -895,8 +909,9 @@ class DefaultCheck:
                     'size_mb': info.get('total_size_mb', 0)
                 }
 
-                # 更新市场统计
-                if market in self.market_stats:
+                # 更新市场统计（market_stats 是 defaultdict：已知市场即使无 DB 表也建条目，
+                # 否则 crypto 等纯文件市场的缓存统计会在 _check_file_data 发现市场前被丢弃）
+                if market in self.MARKETS or market in self.market_stats:
                     for freq, freq_info in info.get('frequencies', {}).items():
                         if freq in self.market_stats[market]['cache']:
                             self.market_stats[market]['cache'][freq]['files'] = freq_info.get('file_count', 0)
@@ -1093,8 +1108,8 @@ class DefaultCheck:
                 factors_report['by_market'][market]['files'] += market_info.get('total_files', 0)
                 factors_report['by_market'][market]['size_mb'] += market_info.get('total_size_mb', 0)
 
-                # 更新市场统计
-                if market in self.market_stats:
+                # 更新市场统计（同 _check_cache：无 DB 表的已知市场也要建条目，防止因子统计被丢）
+                if market in self.MARKETS or market in self.market_stats:
                     self.market_stats[market]['factors']['total']['files'] += market_info.get('total_files', 0)
                     self.market_stats[market]['factors']['total']['size_mb'] += market_info.get('total_size_mb', 0)
                     for freq, freq_info in market_info.get('frequencies', {}).items():

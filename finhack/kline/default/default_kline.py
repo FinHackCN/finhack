@@ -380,8 +380,23 @@ class DefaultKline:
                 # 合并批次数据
                 batch_df = pd.concat(dfs, ignore_index=True)
                 
-                # 转换时间戳
-                batch_df['time'] = pd.to_datetime(batch_df['time'])
+                # 转换时间戳（utc=True：批内若跨冬夏令时切换日，字符串带不同偏移，
+                # 不加 utc 会解析成 object 列且抛 mixed time zones 警告）
+                batch_df['time'] = pd.to_datetime(batch_df['time'], utc=True)
+                # 【写入端时区归一】同一年份跨冬夏令时会出现 tz=-04:00/-05:00 两种固定偏移，
+                # pyarrow 同列不允许混合时区类型：首批定下 writer schema，换季后的批次写入即失败。
+                # 2026-11-01 美股进入冬令时起，us 1m 当年 parquet 重建每日静默失败(文件不生成但 rc=0)。
+                # 统一转市场命名时区：类型批间一致、钟面保持市场本地；映射与读端
+                # data.py::_normalize_kline_time 同源(MARKET_CONFIG)，naive/UTC/任意偏移读端均可归一。
+                try:
+                    from finhack.library.market_context import MARKET_CONFIG
+                    _mkt = self.market
+                    if '/codebased/' in source_dir:
+                        _mkt = source_dir.split('/codebased/')[-1].split('/')[0] or _mkt
+                    _tz = MARKET_CONFIG.get(_mkt, {}).get('tz', 'UTC')
+                    batch_df['time'] = batch_df['time'].dt.tz_convert(_tz)
+                except Exception as e:
+                    self.logger.warning(f"time 时区归一失败(保留 UTC): {e}")
                 
                 # 转换volume列为int64（处理可能的float值和NaN）
                 if 'volume' in batch_df.columns:

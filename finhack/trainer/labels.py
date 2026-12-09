@@ -21,6 +21,9 @@
 import os
 import traceback
 
+import numpy as np
+import pandas as pd
+
 
 _LABEL_REGISTRY = {}
 
@@ -102,21 +105,28 @@ def _label_mv(df, shift, market, freq):
 def _label_rank_ret(df, shift, market, freq):
     raw = df.groupby('code', group_keys=False).apply(
         lambda x: x['close'].shift(-1 * shift) / x['open'].shift(-1))
-    return raw.groupby(df['time']).rank(pct=True)
+    # 对齐无关化（全市场 597 万行实锤炸点）：apply 输出按 code 重排——先 reindex 回
+    # df 行序，再用 ndarray key 分组（纯位置、零隐式对齐），返回显式 df.index——
+    # 规避 pandas 2.x groupby(Series) 在大数据路径下的索引对齐副作用
+    raw = raw.reindex(df.index)
+    ranked = raw.groupby(df['time'].values).rank(pct=True)
+    return pd.Series(np.asarray(ranked), index=df.index)
 
 
 @register_label('excess_ret', '未来 shift 日收益相对当日截面中性的超额（减截面中位数）：剥离市场 beta 的标签')
 def _label_excess_ret(df, shift, market, freq):
     raw = df.groupby('code', group_keys=False).apply(
         lambda x: x['close'].shift(-1 * shift) / x['open'].shift(-1))
-    med = raw.groupby(df['time']).transform('median')
-    return raw - med
+    raw = raw.reindex(df.index)   # 同 rank_ret：回 df 行序 + ndarray key 分组
+    med = raw.groupby(df['time'].values).transform('median')
+    return pd.Series(np.asarray(raw) - np.asarray(med), index=df.index)
 
 
 def _selftest():
     """最小自检：构造 2 票 5 日数据验证 abs/rank_ret/excess_ret 数值方向。"""
     import pandas as pd
     import numpy as np
+
     df = pd.DataFrame({
         'time': pd.to_datetime(['2024-01-01'] * 2 + ['2024-01-02'] * 2 + ['2024-01-03'] * 2),
         'code': ['A', 'B'] * 3,

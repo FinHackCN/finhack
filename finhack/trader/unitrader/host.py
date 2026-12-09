@@ -20,6 +20,7 @@ class UnitraderHost:
     def __init__(self):
         self.ctx = None
         self.channel = None
+        self.ledger = None          # PaperLedger（三张表埋点，M8-1b）
         self._strategy_impl = None
         self.bound_apis: List[str] = []
         self._daily_tasks: List[Dict[str, Any]] = []
@@ -33,18 +34,33 @@ class UnitraderHost:
     # ================================================================
     # 装配
     # ================================================================
-    def setup(self, ctx, channel) -> None:
+    def setup(self, ctx, channel, ledger=None) -> None:
         self.ctx = ctx
         self.channel = channel
+        self.ledger = ledger
+
+    def attach_ledger(self, ledger) -> None:
+        """挂载三张表账本（日终快照埋点用）。"""
+        self.ledger = ledger
 
     def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any]):
         self._strategy_impl = strategy_cls(config=strategy_config)
 
     # ---- 数据（bt host 同款 parquet 直读）----
+    # 回看预热窗：策略（如 ma_cross 90 日均线）在首日就需要 start_time 之前的
+    # 历史——与 native DataCenter 的回看能力对齐，否则首段信号全灭。
+    WARMUP_DAYS = 120  # 日历日；可用 ctx.extra['warmup_days'] 覆盖
+
     def _load_klines_parquet(self, codes=None, start_override=None):
         base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
                             'codebased', self.ctx.market, self.ctx.freq)
         start = start_override or self.ctx.start_time
+        warmup = int((getattr(self.ctx, 'extra', None) or {}).get(
+            'warmup_days', self.WARMUP_DAYS))
+        try:
+            start = str(pd.Timestamp(start) - pd.Timedelta(days=warmup))[:10]
+        except Exception:
+            pass
         y0, y1 = int(start[:4]), int(self.ctx.end_time[:4])
         frames = []
         for y in range(y0, y1 + 1):
@@ -76,16 +92,21 @@ class UnitraderHost:
     # 回放主循环
     # ================================================================
     def run(self):
-        from finhack.trader.vendor_common.base import VendorResult, compute_summary
-
         ctx = self.ctx
-        self._ensure_klines(None)
-        kl = self._klines
-        days = sorted({t.date() for t in kl.index.get_level_values('time')})
-
         st = self._strategy_impl
         if st is None:
             raise RuntimeError("[ut-host] 策略未加载")
+        # 按 universe 限载（全市场 parquet 过大；策略未声明时保持全量回退）
+        uni = getattr(st, 'universe', None)
+        self._ensure_klines(uni)
+        kl = self._klines
+        days = sorted({t.date() for t in kl.index.get_level_values('time')})
+        if ctx.start_time:  # 预热窗只供策略回看，不参与回放日迭代
+            _sd = pd.Timestamp(str(ctx.start_time)[:10]).date()
+            days = [d for d in days if d >= _sd]
+
+        bar_mode = str(getattr(self.channel, 'match_mode', 'legacy')) == 'bar_replay'
+
         from finhack.trader.vendor_common.base import bind_strategy_apis
         self.bound_apis = bind_strategy_apis(self, st, strict=False)
         if hasattr(st, 'initialize'):
@@ -97,10 +118,20 @@ class UnitraderHost:
             day_df = kl[kl.index.get_level_values('time').date == d]
             if day_df.empty:
                 continue
-            close_map = day_df.groupby(level='code')['close'].last()
-            for code, px in close_map.items():
-                self.channel.on_bar_price(str(code), float(px))
-                last_px_day[str(code)] = (d, float(px))
+            if bar_mode:
+                # M8-3a：bar 序列回放——日界开启，逐 bar（time, code 序）推给通道撮合
+                self.channel.on_day_start(d)
+                day_sorted = day_df.sort_index()
+                for (t, code), row in day_sorted.iterrows():
+                    self.channel.on_bar(str(code), t,
+                                        float(row['open']), float(row['high']),
+                                        float(row['low']), float(row['close']),
+                                        float(row['volume']))
+            else:
+                close_map = day_df.groupby(level='code')['close'].last()
+                for code, px in close_map.items():
+                    self.channel.on_bar_price(str(code), float(px))
+                    last_px_day[str(code)] = (d, float(px))
             # 快照时间取当日 23:59（收盘后视角：当日 close 已知）
             self._current_dt = datetime.combine(d + timedelta(days=1),
                                                 datetime.min.time())
@@ -109,15 +140,24 @@ class UnitraderHost:
                 # 调度时刻在收盘后视角统一补放（回测等价：当日收盘数据可见）
                 self._current_dt = datetime.combine(d, datetime.min.time()) \
                     .replace(hour=hh, minute=mm)
+                if hasattr(self.channel, 'on_clock'):
+                    self.channel.on_clock(self._current_dt)  # 通道时间戳留痕
                 try:
                     task_days[tstr]['func'](self._fh_context())
                 except Exception as e:
                     print(f"[ut-host] 回调 {task_days[tstr]['func'].__name__} 异常: {e}")
-            # 日终权益（收盘价快照）
+            if bar_mode:
+                self.channel.on_day_end(d)  # 日终：未成交 DAY 单撤销
+            # 日终权益（收盘价快照）+ 三张表快照埋点（M8-1b）
             acct = self.channel.get_account()
             self._equity_rows.append({'date': str(d), 'total': acct['total'],
                                       'cash': acct['cash'],
                                       'market_value': acct['market_value']})
+            if self.ledger is not None:
+                try:
+                    self.ledger.record_day(str(d), acct, self.channel.get_positions())
+                except Exception as e:
+                    print(f"[ut-host] ledger 日终快照异常: {e}")
 
         res = self.build_result()
         return res
@@ -125,15 +165,32 @@ class UnitraderHost:
     def build_result(self):
         from finhack.trader.vendor_common.base import VendorResult, compute_summary
 
+        # http 通道：先从服务端回填订单状态，成交从服务端拉（M10-T4）
+        if hasattr(self.channel, 'refresh_orders'):
+            try:
+                self.channel.refresh_orders()
+            except Exception as e:
+                print(f"[ut-host] refresh_orders 失败（用本地订单簿）: {e}")
+
         res = VendorResult()
         res.orders_df = pd.DataFrame([
             {'order_id': o['order_id'], 'symbol': o['symbol'], 'side': o['side'],
-             'type': 'MARKET' if o.get('price') else 'LIMIT',
-             'price': o.get('price'), 'volume': o['volume'],
-             'status': o['status'], 'ts': self._current_dt.isoformat()
-             if self._current_dt else None}
+             'type': str(o.get('order_type') or ('MARKET' if not o.get('limit_price') else 'LIMIT')),
+             'price': o.get('limit_price'), 'volume': o['volume'],
+             'filled_volume': float(o.get('filled_volume') or 0),
+             'avg_fill_price': float(o.get('avg_fill_price') or 0),
+             'status': o['status'], 'ts': o.get('ts_submit')
+             if o.get('ts_submit') else (self._current_dt.isoformat()
+                                         if self._current_dt else None)}
             for o in self.channel.orders.values()])
-        res.trades_df = pd.DataFrame(self.channel.fills)
+        fills = getattr(self.channel, 'fills', None)
+        if fills is None and hasattr(self.channel, 'get_trades'):
+            try:
+                fills = self.channel.get_trades()
+            except Exception as e:
+                print(f"[ut-host] 拉成交失败: {e}")
+                fills = []
+        res.trades_df = pd.DataFrame(fills or [])
         if self._equity_rows:
             eq = pd.DataFrame(self._equity_rows)
             eq['date'] = pd.to_datetime(eq['date'])
@@ -144,15 +201,34 @@ class UnitraderHost:
                 eq], ignore_index=True)
             res.equity_df = eq2
             res.summary = compute_summary(eq2, res.trades_df)
-        res.meta = {
-            'vendor': 'unitrader',
-            'channel': self.channel.name,
-            'fill_semantics': {
-                'entry_price': 'current_day_close（paper 回放）',
-                'partial_fill': False, 'liquidity': False,
-                't_plus_1': False, 'fees': False,
-            },
-        }
+        res.summary['orders_submitted'] = int(len(res.orders_df))
+        bar_mode = str(getattr(self.channel, 'match_mode', 'legacy')) == 'bar_replay'
+        if bar_mode:
+            res.meta = {
+                'vendor': 'unitrader',
+                'channel': self.channel.name,
+                'fill_semantics': {
+                    'entry_price': 'next_day_bar_replay（bar open/limit touch）',
+                    'partial_fill': True, 'liquidity': True,
+                    't_plus_1': False,
+                    'fees': bool(getattr(self.channel, 'fees', {}).get('enabled')),
+                    'slippage': {'type': getattr(self.channel, 'slip_type', None),
+                                 'value': getattr(self.channel, 'slip_value', None)},
+                },
+            }
+        else:
+            res.meta = {
+                'vendor': 'unitrader',
+                'channel': self.channel.name,
+                'fill_semantics': {
+                    'entry_price': 'current_day_close（paper 回放）',
+                    'partial_fill': False, 'liquidity': False,
+                    't_plus_1': False, 'fees': False,
+                },
+            }
+        if self.ledger is not None:
+            res.meta['paper_run_id'] = self.ledger.run_id
+            res.meta['paper_dir'] = self.ledger.dir
         return res
 
     # ================================================================
@@ -215,18 +291,58 @@ class UnitraderHost:
                 rows.append({'code': base, 'close': acct_px})
         return pd.DataFrame(rows) if rows else pd.DataFrame()
 
-    def get_current_price(self, code, time=None, **kw):
+    def get_current_price(self, context, code, time=None, **kw):
+        # 策略面签名（backtest_trader/backtrader host 同款）：首参 context
         q = self.get_quotes(code)
         if not q.empty:
             return float(q['close'].iloc[0])
         return None
 
-    def get_factors(self, *a, **kw):
-        raise NotImplementedError("[ut-host] 因子面走 research 通道，暂未接入")
+    def get_factors(self, factor_names=None, freq=None, start_date=None,
+                    end_date=None, **kw):
+        """因子面（M10-T4 实装）：DataInterface 读因子库（matrix pkl）。
+
+        AITopN 等 AI 策略在 paper/http 通道下与回测同源取 pred_{md5}；
+        延迟导入避免通道单测拖整个 data 模块。日期统一 YYYY-MM-DD。
+        """
+        from finhack.library.data import get_data_interface
+        di = get_data_interface(self.ctx.project_path)
+
+        def _norm(d):
+            if not d:
+                return None
+            s = str(d).replace('-', '')[:8]
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+
+        return di.get_factors(
+            factor_names=list(factor_names or []),
+            codes=kw.get('codes'),
+            market=self.ctx.market,
+            freq=freq or self.ctx.freq,
+            start_date=_norm(start_date) or '1990-01-01',
+            end_date=_norm(end_date) or '2099-12-31')
 
     def get_stock_list(self, market=None, use_cache=True, **kw):
         self._ensure_klines(None)
         return sorted({str(c) for c in self._klines.index.get_level_values('code')})
+
+    # ---- M10-T2/T4：目标持仓执行域高层 API（策略通道无关入口）----
+
+    def reconcile_positions(self, target, prices):
+        """把执行账户持仓推向 target（股数 dict），返回执行报告 dict。
+
+        内部走 ReconcileExecutor（目标持仓 diff + 五类失败路径状态机 +
+        预校验双保险）；策略侧与逐单 order_buy/order_sell 等价的更高层入口，
+        三态联调（backtest/paper/实盘）同一策略零改动切换的执行域载体。
+        """
+        if getattr(self, '_reconcile_executor', None) is None:
+            from finhack.trader.unitrader.executor import ReconcileExecutor
+            settle = float((getattr(self.ctx, 'extra', None) or {}).get(
+                'settle_timeout', 10.0))
+            self._reconcile_executor = ReconcileExecutor(
+                self.channel, settle_timeout=settle, log=print)
+        rep = self._reconcile_executor.reconcile(target or {}, prices or {})
+        return rep.to_dict()
 
     def get_trading_calendar(self, start_time=None, end_time=None, **kw):
         self._ensure_klines(None)
@@ -288,7 +404,7 @@ class UnitraderHost:
         return oids
 
     # 查询
-    def get_orders(self, **kw):
+    def get_orders(self, context=None, **kw):
         return list(self.channel.orders.values())
 
     def get_trades(self, context=None, **kw):
@@ -297,8 +413,16 @@ class UnitraderHost:
                 self.__dict__.update(f)
         return [_F(f) for f in self.channel.fills]
 
-    def get_account(self, **kw):
-        return self.channel.get_account()
+    def get_account(self, context=None, **kw):
+        # 策略面（native Account 语义）属性化：cash_available/total_assets 别名
+        a = dict(self.channel.get_account())
+
+        class _A:
+            def __init__(self, d):
+                self.__dict__.update(d)
+                self.cash_available = d.get('available')
+                self.total_assets = d.get('total')
+        return _A(a)
 
     def get_positions(self, context=None, symbol=None, **kw):
         class _P:

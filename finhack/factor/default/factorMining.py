@@ -86,6 +86,14 @@ class factorMining():
 
         n_saved = 0
         for rnd in range(max_rounds):
+            # 协作式取消检查点（G4）：dashboard 请求取消后本批前提前收工，已挖批次保留
+            try:
+                from finhack.server.default.tasks import is_cancel_requested
+                if is_cancel_requested():
+                    print(f"收到取消请求：已完成 {rnd}/{max_rounds} 批，提前收工（已达标因子保留）", flush=True)
+                    break
+            except Exception:
+                pass
             print(f"第 {rnd + 1}/{max_rounds} 批 alpha 公式生成中...", flush=True)
             try:
                 res = AI.ChatGPT(full_prompt, model) if s == 'gpt' else AI.Kimi(full_prompt, model)
@@ -108,7 +116,13 @@ class factorMining():
                                                   start_date=start_date, end_date=end_date)
                     if df_check.empty:
                         continue
-                    df_alpha = alphaEngine.calc(formula=alpha, df=df_check.copy(), market=market, freq=freq)
+                    # calc 求值失败会抛 FormulaEvalError（引擎不再静默返回空）——挖矿候选公式
+                    # 质量参差，失败跳过该候选继续循环，不中断整轮挖掘
+                    try:
+                        df_alpha = alphaEngine.calc(formula=alpha, df=df_check.copy(), market=market, freq=freq)
+                    except Exception as e:
+                        Log.logger.warning(f"挖矿候选公式求值失败(跳过): {str(alpha)[:80]} -> {e}")
+                        continue
                     if df_alpha is None or df_alpha.empty:
                         continue
                     # 实名入库: mm_{公式hash} —— 前端点挖掘榜行能真正加载到因子数据

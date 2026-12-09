@@ -4,6 +4,7 @@
 挂载到 default_server 的 app（/api/*）。"""
 import os
 import sys
+import re
 import json
 import time
 import pickle
@@ -32,6 +33,57 @@ def nj(obj):
     return jsonify(_native(obj))
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
+
+
+# ===================== 单飞互斥 + 参数校验（E2E 加固） =====================
+# 引擎日志走全局 loguru 广播：并发任务会互串 log/equity（E2E 实测复现）。
+# 产品本身是单任务心智（前端全局唯一任务抽屉），故 create_task 类 POST 在
+# 已有任务 running 时直接 409，不开第二个并发任务。
+_TASK_POST_EXACT = ('/api/vendor_compare', '/api/check_report/refresh', '/api/paper/reconcile')
+
+
+# run/* 必填参数表：缺失直接 400，不再起后台任务后在子线程里 TypeError（E2E 修复）
+_RUN_REQUIRED = {
+    '/api/run/backtest': ('strategy',),
+    '/api/run/compute_factors': ('task_list',),
+    '/api/run/analyze': ('factor_name',),
+    '/api/run/train': ('factor_list',),
+    '/api/run/train_rolling': ('factor_list',),
+    '/api/run/search_hyper': ('factor_list',),
+    '/api/run/mine': ('prompt',),          # 防 空 body 裸跑 LLM 计费
+    '/api/run/pipeline': ('steps',),       # 全流程重任务必须显式
+    '/api/run/collector': ('action',),     # 防 空 body 裸跑全量采集写库
+    '/api/run/kline_cache': ('__any__',),  # 全市场重建必须显式（market/freq/year/force 至少一个）
+    '/api/paper/reconcile': ('run_id',),      # paper 对账：run 必填（bt_prefix 或 baseline 二选一）
+}
+
+
+@api_bp.before_request
+def _guard_tasks():
+    p = request.path
+    if request.method != 'POST':
+        return None
+    # ① 单飞互斥：create_task 类端点（/api/run/* + 对账/检查刷新）
+    if p.startswith('/api/run/') or p in _TASK_POST_EXACT:
+        from finhack.server.default.tasks import get_running
+        r = get_running()
+        if r:
+            tid, info = r
+            return jsonify({'error': f'任务 {tid} 进行中（{info.get("status")}），请等待完成后再发新任务',
+                            'task_id': tid, 'busy': True}), 409
+    # ② 必填参数校验
+    req = _RUN_REQUIRED.get(p)
+    if req:
+        data = request.get_json(silent=True) or {}
+        if '__any__' in req:
+            if not any(data.get(k) for k in ('market', 'freq', 'year', 'force')):
+                return jsonify({'error': '全市场全频率重建开销大，请至少显式传 market/freq/year/force 之一'}), 400
+        else:
+            missing = [k for k in req if not data.get(k)]
+            if missing:
+                return jsonify({'error': f'缺少必填参数: {",".join(missing)}'}), 400
+    return None
+
 
 # 确保 finhack path
 _PKG = '/mnt/ssd2/finhack-dev/finhack'
@@ -110,7 +162,7 @@ def analysis():
             where.append(f"`freq`='{freq}'")
         where_clause = ('WHERE ' + ' AND '.join(where)) if where else ''
         df = DB.select_to_df(
-            f"SELECT factor_name, IC, IR, Sharpe, score, start_date, end_date, source, formula, hash, market, freq "
+            f"SELECT factor_name, IC, IR, Sharpe, score, coverage, turnover, start_date, end_date, source, formula, hash, market, freq "
             f"FROM ("
             f"  SELECT *, ROW_NUMBER() OVER (PARTITION BY factor_name, market, freq "
             f"  ORDER BY score DESC) rn"
@@ -130,10 +182,13 @@ def models():
     try:
         df = DB.select_to_df(
             "SELECT hash as model_id, features, label, shift, loss, score, start_date, end_date, "
-            "algorithm, created_at, market, freq "
+            "algorithm, created_at, market, freq, daily_pred, metrics_json "
             "FROM auto_train ORDER BY created_at DESC LIMIT 100", 'finhack')
         if df is None or df.empty:
             return jsonify([])
+        # 新列可能不存在（未跑 ensure_tables）——列守卫
+        if 'daily_pred' not in df.columns:
+            df['daily_pred'] = 0
         # created_at: pandas Timestamp → 'YYYY-MM-DD HH:MM:SS' 字符串（避免序列化成 HTTP date）
         if 'created_at' in df.columns:
             df['created_at'] = df['created_at'].apply(
@@ -142,6 +197,8 @@ def models():
         import pandas as _pd
         if 'score' in df.columns:
             df['score'] = df['score'].apply(lambda x: float(x) if _pd.notna(x) else None)
+        if 'metrics_json' in df.columns:
+            df = df.drop(columns=['metrics_json'])  # 行内摘要经 /model/compare 取，列表不传大 JSON
         return nj(df.fillna('').to_dict('records'))
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -193,23 +250,95 @@ def model_delete():
 
 # ===================== 回测结果 =====================
 
+def _bt_fname_meta(fname):
+    """backtest pkl 文件名 → {'market','strategy'} | None。
+    文件名 {ts}[_{pid}]_{market}_{strategy}.pkl 的三重坑：时间戳本身含 _HHMMSS；
+    pid 纯数字；market 自身含下划线（cn_stock / global_cryptospot）——
+    故用市场清单做最长前缀匹配（至多 3 段），剩余归策略。
+    旧解析把 pid/cn 当 market，strategy contains 过滤碰巧可用、market 过滤全错。"""
+    parts = fname[:-4].split('_')
+    if len(parts) < 3 or not (parts[0][:8].isdigit() and len(parts[0]) >= 8):
+        return None
+    rest = parts[1:]
+    if len(parts) >= 4 and len(parts[0]) == 8 and len(parts[1]) == 6 and parts[1].isdigit():
+        rest = parts[2:]          # 时间戳 8+6 两段
+    if len(rest) >= 3 and rest[0].isdigit():
+        rest = rest[1:]           # 去纯数字 pid 段
+    try:
+        from finhack.library import market_context as _mk
+        markets = set(_mk.list_markets())
+    except Exception:
+        markets = set()
+    for i in range(min(len(rest) - 1, 3), 0, -1):
+        cand = '_'.join(rest[:i])
+        if cand in markets:
+            return {'market': cand, 'strategy': '_'.join(rest[i:])}
+    if len(rest) >= 2:
+        return {'market': rest[0], 'strategy': '_'.join(rest[1:])}
+    return None
+
+
 @api_bp.route('/backtests')
 def backtests():
-    """回测列表（扫 data/backtest/*.pkl）"""
+    """回测列表（扫 data/backtest/*.pkl，mtime 倒序）。
+    无分页参数：兼容旧契约返回数组（最近 50）。
+    带 page/size/strategy/market：返回 {total,page,size,items}——
+    过滤走文件名（{ts}[_{pid}]_{market}_{strategy}.pkl）免反序列化，
+    仅 load 当前页取指标（磁盘 1600+ 份 pkl，全量 load 不可接受）。"""
     from runtime.constant import DATA_DIR
     import numpy as np
     bt_dir = os.path.join(DATA_DIR, 'backtest')
-    files = sorted(glob.glob(os.path.join(bt_dir, '*.pkl')), reverse=True)
+    files = glob.glob(os.path.join(bt_dir, '*.pkl'))
+    files.sort(key=os.path.getmtime, reverse=True)   # mtime 倒序（旧按文件名序，PID 加入后不可靠）
+    # ?stats=1：免反序列化聚合（total/磁盘占用）——overview/策略库统计不再吃 50 条截断失真
+    if request.args.get('stats'):
+        try:
+            total_kb = round(sum(os.path.getsize(f) for f in files) / 1024, 1)
+        except OSError:
+            total_kb = None
+        from collections import Counter as _Ctr
+        by_market = _Ctr(((_bt_fname_meta(os.path.basename(f)) or {}).get('market') or '?') for f in files)
+        return nj({'total': len(files), 'total_size_kb': total_kb,
+                   'by_market': dict(by_market), 'note': '文件名聚合，免 load'})
+
+    def _fname_meta(f):
+        return _bt_fname_meta(os.path.basename(f))
+
+    fq_strategy = (request.args.get('strategy') or '').strip()
+    fq_market = (request.args.get('market') or '').strip()
+    fq_vendor = (request.args.get('vendor') or '').strip()
+    if fq_strategy or fq_market or fq_vendor:
+        def _match(f):
+            m = _fname_meta(f)
+            if not m:
+                return True
+            if fq_strategy and fq_strategy.lower() not in m['strategy'].lower():
+                return False
+            if fq_market and m['market'] != fq_market:
+                return False
+            return True
+        files = [f for f in files if _match(f)]
+    if fq_vendor:
+        # vendor 在 pkl 内（文件名没有）——当前页 load 后再滤（与指标提取同轮，零额外开销）
+        pass  # 见下方 sel 循环后过滤
+
+    has_page = bool(request.args.get('page') or request.args.get('size') or fq_strategy or fq_market or fq_vendor)
+    page = max(1, int(request.args.get('page', 1) or 1))
+    size = min(200, max(1, int(request.args.get('size', 50) or 50)))
+    total = len(files)
+    sel = files[(page - 1) * size: page * size] if has_page else files[:50]
     result = []
-    for f in files[:50]:
+    for f in sel:
         try:
             with open(f, 'rb') as fh:
                 r = pickle.load(fh)
             perf = r.get('performance', {}).get('indicators', {})
+            fm = _fname_meta(f)
             result.append({
                 'instance_id': r.get('instance_id', os.path.basename(f).replace('.pkl', '')),
-                'market': r.get('market'),
-                'strategy': r.get('strategy'),
+                'vendor': r.get('vendor', 'backtest'),
+                'market': r.get('market') or (fm or {}).get('market'),
+                'strategy': r.get('strategy') or (fm or {}).get('strategy'),
                 'freq': r.get('freq'),
                 'start_date': r.get('start_date'),
                 'end_date': r.get('end_date'),
@@ -218,10 +347,51 @@ def backtests():
                 'max_drawdown': perf.get('max_drawdown'),
                 'trade_num': len(r.get('trades', [])),
                 'create_time': r.get('create_time'),
+                'mtime': os.path.getmtime(f),
+                'size_kb': round(os.path.getsize(f) / 1024, 1),
             })
         except Exception:
             pass
+    if fq_vendor:
+        result = [r for r in result if str(r.get('vendor') or '').lower() == fq_vendor.lower()]
+    if has_page:
+        return nj({'total': total, 'page': page, 'size': size, 'items': result})
     return nj(result)
+
+
+@api_bp.route('/backtest_pkl', methods=['DELETE'])
+def backtest_pkl_delete():
+    """回测 pkl 清理（回收站式：移入 data/backtest/.trash/ 可恢复，不真删）。
+    body {ids:[instance_id,...]}（≤200）；定位与 /backtest/<id> 同构（glob contains）。
+    1600+ pkl 全 load 不可接受——仅按文件名匹配（instance_id 默认=文件名 stem，L324 fallback 保证）。"""
+    from runtime.constant import DATA_DIR
+    data = request.get_json(silent=True) or {}
+    ids = data.get('ids') or []
+    if not isinstance(ids, list) or not ids:
+        return jsonify({'error': 'ids 必填（instance_id 列表）'}), 400
+    if len(ids) > 200:
+        return jsonify({'error': '单次最多 200 个'}), 400
+    import time as _t
+    bt_dir = os.path.join(DATA_DIR, 'backtest')
+    trash = os.path.join(bt_dir, '.trash')
+    all_files = [os.path.basename(f) for f in glob.glob(os.path.join(bt_dir, '*.pkl'))]
+    moved, missing = [], []
+    for iid in ids:
+        if not isinstance(iid, str) or not re.match(r'^[\w-]+$', iid):
+            missing.append(str(iid)[:60]); continue
+        hit = [fn for fn in all_files if iid in fn]
+        if not hit:
+            missing.append(iid); continue
+        try:
+            os.makedirs(trash, exist_ok=True)
+            src = os.path.join(bt_dir, hit[0])
+            dst = os.path.join(trash, _t.strftime('%Y%m%d_%H%M%S') + '_' + hit[0])
+            os.replace(src, dst)
+            moved.append(hit[0])
+        except OSError:
+            missing.append(iid)
+    return jsonify({'ok': True, 'moved': moved, 'moved_n': len(moved),
+                    'missing': missing, 'note': '已移入 .trash/（回收站，可手动恢复）'})
 
 
 @api_bp.route('/backtest/<instance_id>')
@@ -274,6 +444,7 @@ def backtest_detail(instance_id):
         'instance_id': r.get('instance_id'),
         'market': r.get('market'),
         'strategy': r.get('strategy'),
+        'strategy_code': r.get('strategy_code'),   # 运行时点源码快照（新回测才有；旧 pkl 为 null）
         'freq': r.get('freq'),
         'start_date': r.get('start_date'),
         'end_date': r.get('end_date'),
@@ -314,6 +485,22 @@ def _sanitize_qs_html(html):
     """quantstats 模板带 <body onload="save()">，但 save() 只在其"可下载版"模板里定义，
     普通输出里没有 → 浏览器 onload 即抛 ReferenceError: save is not defined。剥掉该属性。"""
     return html.replace('<body onload="save()">', '<body>').replace("onload='save()'", '').replace('onload="save()"', '')
+
+
+@api_bp.route('/backtest/<instance_id>/download')
+def backtest_download(instance_id):
+    """A7(产物归档)：回测 pkl 原始文件下载（attachment）。定位逻辑与 quantstats 一致。"""
+    import re as _re
+    from runtime.constant import DATA_DIR
+    if not _re.match(r'^[\w-]+$', instance_id):
+        return jsonify({'error': 'invalid instance_id'}), 400
+    bt_dir = os.path.join(DATA_DIR, 'backtest')
+    files = glob.glob(os.path.join(bt_dir, f'*{instance_id}*.pkl'))
+    if not files:
+        return jsonify({'error': 'not found'}), 404
+    import flask
+    return flask.send_file(files[0], as_attachment=True,
+                           download_name=os.path.basename(files[0]), mimetype='application/octet-stream')
 
 
 @api_bp.route('/backtest/<instance_id>/quantstats')
@@ -383,12 +570,84 @@ td,th{{border:1px solid #eee;padding:6px 10px;text-align:left}}th{{background:#f
 
 # ===================== 异步执行（长任务） =====================
 
+# ---- pkl 树跨进程写锁（P0-0.4，2026-11-01）----
+# 背景：scheduler 链（update_all/daily_indicators/factors_full_rebuild）经 update_all_group
+# 组锁互斥，但 dashboard 进程内重任务（create_task 线程池）不在此组、无跨进程锁——
+# 白天手动触发全量因子重算可与凌晨链并发写同一 pkl 树（调研报告 痛点#8）。
+# 方案：dashboard 三个写库入口与数据链共用 update_all.sh 的 flock 锁文件
+# （flock 跨进程语义，与组锁互补：组锁管 scheduler 内部排队，本锁管跨体系互斥）。
+# 拿不到锁 → 409 立即返回，前端可提示「数据链运行中，稍后重试」。
+_PKL_LOCK_PATH = '/data/ssd2/finhack-dev/demo_project/data/cache/runtime/update_all.lock'
+
+
+def _try_pkl_lock(wait_s=3.0):
+    """尝试获取 pkl 树写锁（非阻塞 + 短重试）。成功返回 (fd, '')；失败返回 (None, 当前持有者描述)。"""
+    import fcntl
+    import time as _t
+    os.makedirs(os.path.dirname(_PKL_LOCK_PATH), exist_ok=True)
+    fd = os.open(_PKL_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o666)
+    deadline = _t.time() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:  # 持有者信息（排障用；update_all.sh 只读打开不写，内容互不干扰）
+                os.ftruncate(fd, 0)
+                os.write(fd, f'dashboard pid={os.getpid()} ts={_t.strftime("%F %T")}'.encode())
+            except OSError:
+                pass
+            return fd, ''
+        except OSError:
+            if _t.time() >= deadline:
+                holder = ''
+                try:
+                    os.lseek(fd, 0, 0)
+                    holder = os.read(fd, 200).decode(errors='replace').strip()
+                except OSError:
+                    pass
+                os.close(fd)
+                return None, holder
+            _t.sleep(0.5)
+
+
+def _release_pkl_lock(fd):
+    """释放 pkl 树写锁（任务结束 finally 调用）。"""
+    if fd is None:
+        return
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _pkl_lock_409(holder):
+    return (jsonify({'error': f'数据链正在写因子库（{holder or "update_all/重算链运行中"}），'
+                              '请稍后重试；可在调度面板查看链状态'}),
+            409)
+
+
 @api_bp.route('/run/compute_factors', methods=['POST'])
 def run_compute():
     from finhack.api.functional import compute_factors
     from finhack.server.default.tasks import create_task
     data = request.json or {}
-    task_id = create_task(compute_factors, **data)
+    # 写库重任务：先抢跨进程锁（P0-0.4），抢不到 409；锁在任务结束时释放
+    fd, holder = _try_pkl_lock()
+    if fd is None:
+        return _pkl_lock_409(holder)
+
+    def _run():
+        try:
+            return compute_factors(**data)
+        finally:
+            _release_pkl_lock(fd)
+
+    task_id = create_task(_run)
     return jsonify({'task_id': task_id})
 
 
@@ -412,17 +671,56 @@ def run_train():
 
 @api_bp.route('/run/backtest', methods=['POST'])
 def run_backtest():
-    from finhack.api.functional import backtest
+    """回测。vendor=backtest（默认）走 in-process 引擎（进度/净值实时解析）；
+    外部引擎（rqalpha/backtrader/zipline/veighna/freqtrade/nautilus/lean）走
+    子进程隔离（见 functional.backtest_vendor_subprocess），日志逐行转发进任务抽屉。"""
+    from finhack.api.functional import VENDOR_ENV
     from finhack.server.default.tasks import create_task
     data = request.json or {}
-    task_id = create_task(backtest, **data)
-    return jsonify({'task_id': task_id})
+    vendor = str(data.get('vendor', 'backtest') or 'backtest')
+    if vendor == 'backtest':
+        from finhack.api.functional import backtest
+        task_id = create_task(backtest, **data)
+        return jsonify({'task_id': task_id})
+    if vendor not in VENDOR_ENV:
+        return jsonify({'error': f'未知 vendor: {vendor}（可选: {",".join(VENDOR_ENV)}）'}), 400
+    import re as _re
+    if not _re.match(r'^\w+$', vendor):
+        return jsonify({'error': 'invalid vendor'}), 400
+    if vendor == 'unitrader':
+        # 实盘通道（qmt/ctp/binance/ibkr）接口已定型但未授权——误选直接 400，不裸跑
+        ch = str(data.get('channel', 'paper') or 'paper')
+        if ch != 'paper':
+            return jsonify({'error': f'unitrader 通道 {ch} 未授权（实盘 qmt/ctp/binance/ibkr 待账户授权），当前仅支持 paper 模拟盘'}), 400
+
+    def _run():
+        from loguru import logger as _l
+        from finhack.api.functional import backtest_vendor_subprocess
+        kw = {k: v for k, v in data.items()
+              if k not in ('vendor', 'strategy', 'market', 'freq', 'start_date', 'end_date', 'cash')}
+        return backtest_vendor_subprocess(
+            strategy=str(data.get('strategy', '')), market=str(data.get('market', 'cn_stock')),
+            freq=str(data.get('freq', '1d')), start_date=str(data.get('start_date', '')),
+            end_date=str(data.get('end_date', '')), cash=data.get('cash', 1000000),
+            vendor=vendor, log_fn=lambda line: _l.info(line), **kw)
+
+    task_id = create_task(_run)
+    return jsonify({'task_id': task_id, 'vendor': vendor})
 
 
 @api_bp.route('/task/<task_id>')
 def task_status(task_id):
     from finhack.server.default.tasks import get_task
     return jsonify(get_task(task_id))
+
+
+@api_bp.route('/task/cancel', methods=['POST'])
+def task_cancel():
+    """协作式取消当前运行任务（置 cancel_requested 标志，由任务循环检查点优雅收工：
+    已完成批次保留、状态仍为 done）。仅循环型任务（LLM 挖掘）有检查点，单次型不生效。"""
+    from finhack.server.default.tasks import request_cancel
+    okk, note = request_cancel()
+    return jsonify({'ok': okk, 'note': note}), (200 if okk else 409)
 
 
 # ===================== 深度因子分析（dashboard 因子研究用） =====================
@@ -444,6 +742,7 @@ def factor_detail():
         # forward return 按"天"算，结果等同 1d，不是真正的分钟级分析。为避免误导，1m 直接拒绝。
         return jsonify({'error': '1m 频率暂不支持深度分析：分析引擎为日频口径，1m 会被降采样到日（结果等同 1d）。请切到 1d 频率。'}), 400
     cl = request.args.get('code_list')
+    sample_info = None
     if cl:
         code_list = cl.split(',')
     else:
@@ -452,7 +751,11 @@ def factor_detail():
             from finhack.library.data import get_data_interface
             sl = get_data_interface().get_stock_list(market=market)
             if sl is not None and not sl.empty:
+                total_n = len(sl)
                 code_list = sl['code'].tolist()[:500]
+                # 口径披露：榜单全市场 vs 深度分析抽样 500——数字对不上时用户可归因
+                sample_info = {'sampled': len(code_list), 'total': total_n,
+                               'sampled_all': total_n <= len(code_list)}
         except Exception:
             pass
     try:
@@ -460,9 +763,12 @@ def factor_detail():
     except (TypeError, ValueError):
         os_ratio = 0.20
     os_ratio = max(0.0, min(1.0, os_ratio))               # clamp [0,1]
-    return jsonify(analyze_detail(name, market=market, freq=freq,
-                                  start_date=start, end_date=end, code_list=code_list,
-                                  os_ratio=os_ratio))
+    d = analyze_detail(name, market=market, freq=freq,
+                       start_date=start, end_date=end, code_list=code_list,
+                       os_ratio=os_ratio)
+    if isinstance(d, dict) and sample_info is not None:
+        d['sample_info'] = sample_info
+    return nj(d)
 
 
 # ===================== 因子相关性（类 WorldQuant self-correlation） =====================
@@ -600,10 +906,11 @@ def _find_alphalist_file(market, freq, alphalist_name):
 _BLACK = ['indneutralize', 'cap', 'filter', 'self', 'banchmarkindex']
 
 
-def _trial_calc(formula, name, market, freq):
+def _trial_calc(formula, name, market, freq, with_stats=False):
     """试算校验：构造小样本人造 df 测 eval（秒级，绕开 data_interface 加载与大数据拉取，
     避免对大数据市场 cn_stock/全历史 cn_future 的 loadFactors 卡住 HTTP）。calc 静默吞异常，
-    靠返回空 Series 判失败。人造 df 覆盖 alpha 常用字段（close/open/high/low/volume/amount/returns/vwap）。"""
+    靠返回空 Series 判失败。人造 df 覆盖 alpha 常用字段（close/open/high/low/volume/amount/returns/vwap）。
+    with_stats=True 时成功路径额外返回第三个值 stats（输出统计+尾部样本，供 /factor/trial 预览）。"""
     import pandas as pd, numpy as np
     from finhack.factor.default.alphaEngine import alphaEngine
     dates = pd.date_range('2020-01-01', periods=120, freq='D')
@@ -626,7 +933,83 @@ def _trial_calc(formula, name, market, freq):
         return False, f'试算异常: {e}'
     if res is None or (hasattr(res, 'empty') and res.empty):
         return False, '公式试算失败：语法错误或字段缺失（calc 静默吞异常，具体原因见服务端 debug 日志）'
+    # 常数/退化因子检测门（2026-11-01，P0-0.5）：
+    # 试算用人造随机数据（120日×3票），正常因子必有截面/时序变化；若输出全 NaN 或
+    # 恒为常数 → 必为算子误用（标量广播类：sum($col,N) 撞 builtins.sum 产全列和、
+    # 公式退化等）。此类事故先例：min/max 撞名审计中 15 个因子窗口常数误作逐元素、
+    # shadowfix 38 因子重算（artifacts/factor-builtin-shadowing-audit.md）。
+    # 注：本门只拦「确定性退化」；有方差但语义错的公式（如 max($vwap,5) 逐元素比较）
+    # 不在本门范围，留给算子注册表的窗口语义校验（统一方案 Phase 1）。
+    try:
+        vals = res.dropna() if hasattr(res, 'dropna') else None
+        if vals is None or len(vals) == 0:
+            return False, '试算结果全为 NaN（公式在随机样本上无有效输出）'
+        nuniq = int(vals.nunique())
+        std = float(vals.std()) if nuniq > 1 else 0.0
+        if nuniq <= 1 or std < 1e-12:
+            return False, (f'试算结果为常数（nunique={nuniq}, std={std:.3g}）——疑似算子误用'
+                           '（标量广播/撞名，如 sum/min/max 与 Python 内建冲突），拒绝入库')
+        # inf 按比例判：滚动窗口相关等正常运算偶发除零产生个别 inf 属数值噪声（冒烟实测
+        # alpha191 首式即有个别窗口 inf），只拦系统性除零（如 $x/($y-$y) 全列 inf）
+        try:
+            arr = vals.to_numpy(dtype=float)
+            nonfinite_ratio = float((~np.isfinite(arr)).mean())
+        except Exception:
+            nonfinite_ratio = 0.0
+        if nonfinite_ratio > 0.05:
+            return False, f'试算结果 {nonfinite_ratio:.0%} 为 inf（公式存在系统性除零等问题）'
+        if with_stats:
+            try:
+                # JSON 不允许 Infinity/NaN（浏览器 JSON.parse 直接炸）——non-finite 统一转 None；
+                # 统计用 finite 子集（个别窗口 inf 不应把均值/极值全打成 None）
+                def _fin(v):
+                    try:
+                        v = float(v)
+                        return round(v, 6) if np.isfinite(v) else None
+                    except Exception:
+                        return None
+                total = int(len(res)) if hasattr(res, '__len__') else 0
+                nan_ratio = float(res.isna().mean()) if total else 0.0
+                try:
+                    _arr = vals.to_numpy(dtype=float)
+                    _fv = vals[np.isfinite(_arr)]
+                except Exception:
+                    _fv = vals
+                stats = {'total': total, 'nan_ratio': round(nan_ratio, 4),
+                         'nunique': nuniq, 'std': _fin(_fv.std()) if len(_fv) else None,
+                         'mean': _fin(_fv.mean()) if len(_fv) else None,
+                         'min': _fin(_fv.min()) if len(_fv) else None, 'max': _fin(_fv.max()) if len(_fv) else None}
+                tail = vals.tail(12)
+                stats['sample'] = [{'time': str(t), 'code': str(c), 'value': _fin(v)}
+                                   for (t, c), v in tail.items()]
+            except Exception:
+                stats = {}
+            return True, '', stats
+    except Exception:
+        pass  # 统计本身异常不阻断注册（保守放行，门只做确定性拦截）
     return True, ''
+
+
+@api_bp.route('/factor/trial', methods=['POST'])
+def factor_trial():
+    """公式试算（不落盘不入库）：黑名单→_trial_calc(with_stats)→输出统计+样本预览。
+    供「新建因子」弹窗的即时校验/调试：body {formula, market, freq}。"""
+    data = request.get_json(silent=True) or {}
+    formula = (data.get('formula') or '').strip()
+    market = data.get('market', 'cn_stock')
+    freq = data.get('freq', '1d')
+    if not formula:
+        return jsonify({'ok': False, 'error': '公式不能为空'}), 400
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'ok': False, 'error': 'invalid market/freq'}), 400
+    hit = [w for w in _BLACK if w in formula]
+    if hit:
+        return jsonify({'ok': False, 'error': f'公式含引擎不支持的字段: {",".join(hit)}'})
+    ok, err, stats = (lambda r: r if len(r) == 3 else (r[0], r[1], None))(
+        _trial_calc(formula, 'tmp_trial', market, freq, with_stats=True))
+    if not ok:
+        return jsonify({'ok': False, 'error': err})
+    return jsonify({'ok': True, 'stats': stats or {}})
 
 
 # ===================== 因子库 inspect：year 级持久化清单 + 增量重扫 =====================
@@ -827,6 +1210,25 @@ def factor_delete():
     return jsonify({'ok': True, 'removed': removed, 'db_cleaned': len(names)})
 
 
+@api_bp.route('/analysis_record', methods=['DELETE'])
+def analysis_record_delete():
+    """删除分析记录（factors_analysis 行，不动因子文件/pkl）——榜单废记录治理。
+    body {factor_names:[...]}（≤200，\w+ 校验）。"""
+    from finhack.library.db import DB
+    data = request.get_json(silent=True) or {}
+    names = data.get('factor_names') or []
+    if not isinstance(names, list) or not names or len(names) > 200:
+        return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
+    if not all(re.match(r'^\w+$', str(n)) for n in names):
+        return jsonify({'error': 'factor_name 仅允许字母数字下划线'}), 400
+    try:
+        in_list = ",".join(f"'{n}'" for n in names)
+        DB.delete(f"DELETE FROM factors_analysis WHERE factor_name IN ({in_list})", 'finhack')
+        return jsonify({'ok': True, 'deleted': len(names)})
+    except Exception as e:
+        return jsonify({'error': str(e)[:200]}), 500
+
+
 @api_bp.route('/factor_formula')
 def factor_formula_get():
     """读因子公式/定义。alpha 类可编辑（返回 file/line/editable=True）；
@@ -893,6 +1295,15 @@ def factor_formula_save():
     alphalist_name, idx = parts[0], int(parts[1])
     path = _find_alphalist_file(market, freq, alphalist_name)
     if not path:
+        # 与 GET 口径对齐：可能是 indicator 类（{func}_0，如 TA 指标）——GET 会返回
+        # 只读源码（editable=False），这里给出明确引导而非 404 alphalist 迷惑错误。
+        try:
+            from finhack.factor.default.indicatorEngine import indicatorEngine
+            info = indicatorEngine.getIndicatorInfo(name, market, freq)
+            if info and info[0]:
+                return jsonify({'error': f'{name} 是 indicator 类因子（只读），请到「指标管理」页编辑模块 {info[0]}.py 源码'}), 400
+        except Exception:
+            pass
         return jsonify({'error': f'未找到 alphalist 文件: {alphalist_name}'}), 404
     if not new_formula:
         return jsonify({'error': '公式不能为空'}), 400
@@ -963,35 +1374,42 @@ def run_recompute_factor():
         return jsonify({'error': 'invalid name/market/freq'}), 400
     if not start_date or not end_date:
         return jsonify({'error': '需指定 start_date / end_date'}), 400
+    # 写库任务：跨进程锁（P0-0.4）
+    _fd, _holder = _try_pkl_lock()
+    if _fd is None:
+        return _pkl_lock_409(_holder)
 
     def _run():
         from finhack.factor.default.alphaEngine import alphaEngine
         from finhack.library.db import DB
-        # 反查最新公式（save 后文件已是新值）
-        parts = name.rsplit('_', 1)
-        formula = ''
-        if len(parts) == 2 and parts[1].isdigit():
-            p = _find_alphalist_file(market, freq, parts[0])
-            if p:
-                with open(p, 'r', encoding='utf-8') as f:
-                    lines = f.readlines()
-                i = int(parts[1])
-                if 1 <= i <= len(lines):
-                    formula = lines[i-1].strip()
-        if not formula:
-            raise ValueError('未找到因子公式，无法重算（非 alpha 类？）')
-        res = alphaEngine.calc(formula=formula, name=name, save=True, market=market, freq=freq,
-                               start_date=start_date, end_date=end_date)
-        if res is None or (hasattr(res, 'empty') and res.empty):
-            raise ValueError('重算失败：公式计算返回空（语法错误或字段缺失）')
-        # 原地覆盖写不改目录 mtime → 失效 inspect 缓存，让因子管理列表 year 范围刷新
-        _FACTOR_INSPECT_CACHE.pop((market, freq), None)
-        # 公式变→hash 变→旧 factors_analysis 残留，按 factor_name 清掉让重新分析
         try:
-            DB.delete(f"DELETE FROM factors_analysis WHERE factor_name = '{name}'", 'finhack')
-        except Exception:
-            pass
-        return {'name': name, 'shape': list(res.shape) if hasattr(res, 'shape') else None}
+            # 反查最新公式（save 后文件已是新值）
+            parts = name.rsplit('_', 1)
+            formula = ''
+            if len(parts) == 2 and parts[1].isdigit():
+                p = _find_alphalist_file(market, freq, parts[0])
+                if p:
+                    with open(p, 'r', encoding='utf-8') as f:
+                        lines = f.readlines()
+                    i = int(parts[1])
+                    if 1 <= i <= len(lines):
+                        formula = lines[i-1].strip()
+            if not formula:
+                raise ValueError('未找到因子公式，无法重算（非 alpha 类？）')
+            res = alphaEngine.calc(formula=formula, name=name, save=True, market=market, freq=freq,
+                                   start_date=start_date, end_date=end_date)
+            if res is None or (hasattr(res, 'empty') and res.empty):
+                raise ValueError('重算失败：公式计算返回空（语法错误或字段缺失）')
+            # 原地覆盖写不改目录 mtime → 失效 inspect 缓存，让因子管理列表 year 范围刷新
+            _FACTOR_INSPECT_CACHE.pop((market, freq), None)
+            # 公式变→hash 变→旧 factors_analysis 残留，按 factor_name 清掉让重新分析
+            try:
+                DB.delete(f"DELETE FROM factors_analysis WHERE factor_name = '{name}'", 'finhack')
+            except Exception:
+                pass
+            return {'name': name, 'shape': list(res.shape) if hasattr(res, 'shape') else None}
+        finally:
+            _release_pkl_lock(_fd)
 
     tid = create_task(_run)
     return jsonify({'task_id': tid})
@@ -1068,18 +1486,24 @@ def factor_create():
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(''.join(lines))
     os.replace(tmp, path)
-    # 异步重算入库
+    # 异步重算入库（写库任务：跨进程锁 P0-0.4，抢不到 409——不追加清单，避免堆后续算不了）
     from finhack.server.default.tasks import create_task
+    _fd, _holder = _try_pkl_lock()
+    if _fd is None:
+        return _pkl_lock_409(_holder)
 
     def _run():
         from finhack.factor.default.alphaEngine import alphaEngine
-        res = alphaEngine.calc(formula=formula, name=name, save=True, market=market, freq=freq,
-                               start_date=start_date, end_date=end_date)
-        if res is None or (hasattr(res, 'empty') and res.empty):
-            raise ValueError('重算失败：公式计算返回空')
-        # 新增 pkl 会改目录 mtime（指纹能感知），但保险起见同样失效缓存
-        _FACTOR_INSPECT_CACHE.pop((market, freq), None)
-        return {'name': name}
+        try:
+            res = alphaEngine.calc(formula=formula, name=name, save=True, market=market, freq=freq,
+                                   start_date=start_date, end_date=end_date)
+            if res is None or (hasattr(res, 'empty') and res.empty):
+                raise ValueError('重算失败：公式计算返回空')
+            # 新增 pkl 会改目录 mtime（指纹能感知），但保险起见同样失效缓存
+            _FACTOR_INSPECT_CACHE.pop((market, freq), None)
+            return {'name': name}
+        finally:
+            _release_pkl_lock(_fd)
 
     tid = create_task(_run)
     return jsonify({'ok': True, 'name': name, 'line': new_idx, 'task_id': tid})
@@ -1170,6 +1594,26 @@ def mining():
         return jsonify(df.fillna('').to_dict('records'))
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+@api_bp.route('/mining_result', methods=['DELETE'])
+def mining_result_delete():
+    """删除挖掘结果（factors_mining 只增不减治理）：body {factor_names:[...], market?}。"""
+    from finhack.library.db import DB
+    data = request.get_json(silent=True) or {}
+    names = data.get('factor_names') or []
+    if not isinstance(names, list) or not names or len(names) > 200:
+        return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
+    if not all(re.match(r'^\w+$', str(n)) for n in names):
+        return jsonify({'error': 'factor_name 仅允许字母数字下划线'}), 400
+    market = data.get('market') or ''
+    try:
+        in_list = ','.join(f"'{n}'" for n in names)
+        where = f" AND market='{market}'" if re.match(r'^\w+$', market) else ''
+        DB.delete(f"DELETE FROM factors_mining WHERE factor_name IN ({in_list}){where}", 'finhack')
+        return jsonify({'ok': True, 'deleted': len(names)})
+    except Exception as e:
+        return jsonify({'error': str(e)[:200]}), 500
 
 
 @api_bp.route('/run/mine', methods=['POST'])
@@ -1367,6 +1811,52 @@ def strategy_version_get():
         return jsonify({'name': name, 'ts': ts, 'content': f.read()})
 
 
+@api_bp.route('/strategy_file', methods=['DELETE'])
+def strategy_file_delete():
+    """删除策略 .py。body={market,name,confirm}——confirm 须回显策略名（防误删）；
+    引用预检：被其他策略源码 word-boundary 引用则 400 列出；
+    版本快照 .versions/ 保留（可反悔）；历史回测 pkl 不动。"""
+    import re as _re
+    import glob as _g
+    data = request.get_json(silent=True) or {}
+    market = str(data.get('market', 'cn_stock'))
+    name = str(data.get('name', ''))
+    confirm = str(data.get('confirm', ''))
+    if not name:
+        return jsonify({'error': 'name 必填'}), 400
+    if confirm != name:
+        return jsonify({'error': 'confirm 须回显策略名（防误删）'}), 400
+    if not _re.match(r'^\w+$', name) or not _re.match(r'^\w+$', market):
+        return jsonify({'error': 'invalid name/market'}), 400
+    base = os.path.realpath(_strategies_dir(market))
+    path = os.path.realpath(os.path.join(base, name + '.py'))
+    if not path.startswith(base + os.sep) or not os.path.isfile(path):
+        return jsonify({'error': f'策略不存在: {name}'}), 404
+    # 引用预检：其他策略源码引用该名（word boundary）
+    refs = []
+    root = os.path.dirname(base)
+    if os.path.isdir(root):
+        for mk in os.listdir(root):
+            for f in _g.glob(os.path.join(root, mk, '*.py')):
+                if os.path.realpath(f) == path:
+                    continue
+                try:
+                    src = open(f, encoding='utf-8', errors='ignore').read()
+                except Exception:
+                    continue
+                if _re.search(r'\b' + _re.escape(name) + r'\b', src):
+                    refs.append(f'{mk}/{os.path.basename(f)}')
+    if refs:
+        return jsonify({'error': '该策略被以下策略源码引用，拒绝删除：' + ', '.join(refs[:10]),
+                        'refs': refs}), 400
+    try:
+        os.remove(path)
+    except Exception as e:
+        return jsonify({'error': f'删除失败: {e}'}), 500
+    return jsonify({'ok': True, 'deleted': name, 'market': market,
+                    'note': '版本快照已保留（.versions/ 可反悔），历史回测 pkl 不受影响'})
+
+
 @api_bp.route('/strategy_restore', methods=['POST'])
 def strategy_restore():
     """恢复某历史版本：先快照当前（可逆），再把该版本覆盖回 live 文件。"""
@@ -1394,6 +1884,191 @@ def strategy_restore():
     with open(live, 'w', encoding='utf-8') as f:
         f.write(content)
     return jsonify({'ok': True, 'restored_ts': ts, 'snapshot_before': snap})
+
+
+@api_bp.route('/strategy_hub')
+def strategy_hub():
+    """策略中心聚合视图（策略一等实体，R1 根治）：一次拉齐某策略的全部产物——
+    native 回测（文件名过滤免反序列化）/ 外部引擎结果（meta.ctx.strategy 精确匹配）/
+    paper runs（ctx.strategy）/ 对账报告（compare a|b_prefix ∈ 本策略 vendor 前缀集）/
+    版本快照 + 汇总统计。引擎在结果里只是标签维度。
+    GET /strategy_hub?strategy=ma_cross[&market=cn_stock]"""
+    import time as _t
+    from runtime.constant import DATA_DIR
+    strategy = (request.args.get('strategy') or '').strip()
+    market = (request.args.get('market') or '').strip()
+    if not strategy or not re.match(r'^\w+$', strategy):
+        return jsonify({'error': 'strategy 必填（字母数字下划线）'}), 400
+
+    out = {'strategy': strategy, 'market': market, 'info': None,
+           'native': {'total': 0, 'items': []}, 'vendors': [], 'paper': [],
+           'compares': [], 'versions': [], 'stats': {}}
+
+    # ── 0) 策略文件信息：market 给定直查；否则全市场找同名（取 mtime 最新） ──
+    from finhack.library import market_context as _m
+    cand_mk = [market] if market else _m.list_markets()
+    info = None
+    for mk in cand_mk:
+        fp = os.path.join(_strategies_dir(mk), strategy + '.py')
+        if not os.path.isfile(fp):
+            continue
+        meta = {}
+        try:
+            with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                head = f.read(8192)
+            _mm = re.search(r'__strategy_meta__\s*=\s*(\{.*?\})', head, re.S)
+            if _mm:
+                meta = json.loads(_mm.group(1))
+        except Exception:
+            pass
+        st = os.stat(fp)
+        cur = {'market': mk, 'name': strategy, 'size': st.st_size, 'mtime': int(st.st_mtime),
+               'name_cn': meta.get('name', ''), 'desc': meta.get('desc', ''),
+               'tags': meta.get('tags', []), 'freq': meta.get('freq', '')}
+        if info is None or cur['mtime'] > info['mtime']:
+            info = cur
+    out['info'] = info
+    if info and not market:
+        market = info['market']       # 找到实体后，后续过滤以实体所在市场为准
+        out['market'] = market
+
+    # ── 1) native 回测：文件名过滤（共享 _bt_fname_meta：market 前缀匹配） ──
+    files = glob.glob(os.path.join(DATA_DIR, 'backtest', '*.pkl'))
+    files.sort(key=os.path.getmtime, reverse=True)
+    matched = []
+    for f in files:
+        m = _bt_fname_meta(os.path.basename(f))
+        if not m:
+            continue
+        if m['strategy'].lower() != strategy.lower():
+            continue
+        if market and m['market'] != market:
+            continue
+        matched.append(f)
+    out['native']['total'] = len(matched)
+    for f in matched[:50]:
+        try:
+            with open(f, 'rb') as fh:
+                r = pickle.load(fh)
+            perf = r.get('performance', {}).get('indicators', {})
+            out['native']['items'].append({
+                'instance_id': r.get('instance_id', os.path.basename(f).replace('.pkl', '')),
+                'vendor': r.get('vendor', 'backtest'),
+                'market': r.get('market'), 'freq': r.get('freq'),
+                'start_date': r.get('start_date'), 'end_date': r.get('end_date'),
+                'total_return': perf.get('total_return'), 'sharpe': perf.get('sharpe_ratio'),
+                'max_drawdown': perf.get('max_drawdown'),
+                'trade_num': len(r.get('trades', [])),
+                'create_time': r.get('create_time'), 'mtime': os.path.getmtime(f),
+            })
+        except Exception:
+            pass
+
+    # ── 2) 外部引擎结果：meta.ctx.strategy 精确匹配（_enrich_meta 归一 paper 源） ──
+    for p in glob.glob(os.path.join(_vnd_dir(), '*_results', '*__result.json')):
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                d = _enrich_meta(json.load(f))
+            ctx = (d.get('meta') or {}).get('ctx') or {}
+            s = ctx.get('strategy')
+            if not s or s.lower() != strategy.lower():
+                continue
+            if market and ctx.get('market') != market:
+                continue
+            vdir = os.path.basename(os.path.dirname(p))
+            prefix = p[:-len('__result.json')]
+            out['vendors'].append({
+                'vendor': vdir[:-len('_results')] if vdir.endswith('_results') else vdir,
+                'name': os.path.basename(prefix), 'prefix': prefix,
+                'mtime': os.path.getmtime(p), 'summary': d.get('summary', {}), 'ctx': ctx,
+            })
+        except Exception:
+            continue
+    out['vendors'].sort(key=lambda x: x['mtime'], reverse=True)
+
+    # ── 3) paper runs：ctx.strategy 匹配 + recon 存在性探测 ──
+    try:
+        from runtime.constant import BASE_DIR as _BD
+        from finhack.trader.unitrader.paper_ledger import list_runs
+        for r in list_runs(_BD):
+            ctx = r.get('ctx') or {}
+            s = ctx.get('strategy')
+            if not s or s.lower() != strategy.lower():
+                continue
+            if market and ctx.get('market') != market:
+                continue
+            rd = _paper_run_dir(r.get('run_id', ''))
+            n_recon = 0
+            if rd:
+                if os.path.exists(os.path.join(rd, 'recon', 'recon_summary.json')):
+                    n_recon += 1
+                hist = os.path.join(rd, 'recon_history')
+                if os.path.isdir(hist):
+                    n_recon += sum(1 for sub in os.listdir(hist)
+                                   if os.path.exists(os.path.join(hist, sub, 'recon_summary.json')))
+            r['recon_count'] = n_recon
+            r.update(_paper_nav_summary(rd))
+            out['paper'].append(r)
+    except Exception:
+        pass
+
+    # ── 4) 对账报告：compare 的 a|b_prefix 命中本策略 vendor 前缀集合 ──
+    vprefixes = {v['prefix'] for v in out['vendors']}
+    for p in sorted(glob.glob(os.path.join(_vnd_dir(), 'compare', '*__compare.json')),
+                    key=os.path.getmtime, reverse=True)[:100]:
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                d = json.load(f)
+            if d.get('a_prefix') not in vprefixes and d.get('b_prefix') not in vprefixes:
+                continue
+            rep = d.get('report') or {}
+            out['compares'].append({
+                'ts': d.get('ts') or os.path.basename(p).split('__')[0],
+                'created': _t.strftime('%Y-%m-%d %H:%M', _t.localtime(os.path.getmtime(p))),
+                'mtime': os.path.getmtime(p),
+                'a': d.get('a'), 'b': d.get('b'),
+                'a_prefix': d.get('a_prefix'), 'b_prefix': d.get('b_prefix'),
+                'verdict': rep.get('verdict'), 'equity_gap_bp': rep.get('equity_gap_bp'),
+            })
+        except Exception:
+            continue
+
+    # ── 5) 版本快照（实体所在市场） ──
+    if info:
+        vd = _versions_dir(_strategies_dir(info['market']))
+        for f in glob.glob(os.path.join(vd, f'{strategy}.*.py')):
+            m = re.match(rf'^{re.escape(strategy)}\.(\d{{8}}_\d{{6}})\.py$', os.path.basename(f))
+            if not m:
+                continue
+            out['versions'].append({'ts': m.group(1), 'size': os.path.getsize(f),
+                                    'mtime': os.path.getmtime(f)})
+        out['versions'].sort(key=lambda x: x['ts'], reverse=True)
+
+    # ── 6) 汇总统计 ──
+    by_engine = {'native': out['native']['total']}
+    for v in out['vendors']:
+        by_engine[v['vendor']] = by_engine.get(v['vendor'], 0) + 1
+    if out['paper']:
+        by_engine['paper'] = len(out['paper'])
+    sharpes = [b['sharpe'] for b in out['native']['items'] if isinstance(b.get('sharpe'), (int, float))]
+    sharpes += [v['summary'].get('sharpe') for v in out['vendors']
+                if isinstance((v['summary'] or {}).get('sharpe'), (int, float))]
+    mtimes = ([b['mtime'] for b in out['native']['items']] + [v['mtime'] for v in out['vendors']]
+              + [v['mtime'] for v in out['versions']])
+    if out['paper']:
+        for r in out['paper']:
+            try:
+                mtimes.append(os.path.getmtime(os.path.join(_paper_root(), r['run_id'])))
+            except Exception:
+                pass
+    out['stats'] = {
+        'total_runs': out['native']['total'] + len(out['vendors']) + len(out['paper']),
+        'by_engine': by_engine,
+        'best_sharpe': max(sharpes) if sharpes else None,
+        'last_active': max(mtimes) if mtimes else None,
+        'recon_total': sum(r.get('recon_count', 0) for r in out['paper']) + len(out['compares']),
+    }
+    return nj(out)
 
 
 # ===================== 数据覆盖统计 =====================
@@ -1469,10 +2144,12 @@ def data_detail():
 
 @api_bp.route('/data_detail/refresh', methods=['POST'])
 def data_detail_refresh():
-    """手动触发数据存储统计刷新。"""
+    """手动触发数据存储统计刷新。已在刷新中 → 409（幂等保护）。"""
     from finhack.server.default import data_stats as ds
     ok = ds.refresh_data_stats_async()
-    return jsonify({'ok': True, 'started': ok})
+    if not ok:
+        return jsonify({'ok': False, 'started': False, 'error': '统计刷新已在进行中，请稍候'}), 409
+    return jsonify({'ok': True, 'started': True})
 
 
 # ===================== 数据健康检查（对标 finhack check 报告） =====================
@@ -1523,69 +2200,34 @@ def check_report_refresh():
 
 
 
-# ===================== 定时任务管理(cron) =====================
+# ===================== 定时任务管理(cron) —— 已下线（410 Gone） =====================
+# 旧机制：扫 root crontab + /etc/cron.d。crontab 数据任务已全部迁入统一调度器
+# （/api/sched/*，:20100 tasks.yaml），dashboard 前端亦已切换、无任何 cron/* 调用方。
+# 下线而非删除：410 + 指引信息，防未知脚本误拿裸 404。
+
+def _cron_gone(ep):
+    return jsonify({'error': f'/api/{ep} 已下线：crontab 任务已全部迁入统一调度器，请改用 /api/sched/*（定时任务页）',
+                    'deprecated': True, 'migrated_to': '/api/sched/*'}), 410
+
 
 @api_bp.route('/cron/list')
 def cron_list():
-    """扫描 root crontab + /etc/cron.d, 返回任务列表(含来源/调度/项目相关/运行状态)"""
-    from loader.cron_loader import scan_tasks, is_task_running
-    all_flag = request.args.get('all', 'false').lower() in ('true', '1', 'yes')
-    tasks = scan_tasks()
-    for t in tasks:
-        t['running'] = is_task_running(t['command'])
-    if not all_flag:
-        tasks = [t for t in tasks if t['project']]
-    return jsonify({'tasks': tasks, 'count': len(tasks)})
+    return _cron_gone('cron/list')
 
 
 @api_bp.route('/cron/run', methods=['POST'])
 def cron_run():
-    """手动运行一个任务(后台)。body: {"id": N}"""
-    from loader.cron_loader import run_task, scan_tasks
-    data = request.get_json(silent=True) or {}
-    idn = data.get('id')
-    if idn is None:
-        return jsonify({'error': '缺少 id'}), 400
-    tasks = scan_tasks()
-    t = next((x for x in tasks if x['id'] == int(idn)), None)
-    if not t:
-        return jsonify({'error': f'无 id={idn}'}), 404
-    pid = run_task(int(idn), background=True)
-    return jsonify({'ok': True, 'pid': pid, 'command': t['command'][:80]})
+    return _cron_gone('cron/run')
 
 
 @api_bp.route('/cron/add', methods=['POST'])
 def cron_add():
-    """新增任务。body: {"schedule": "0 2 * * *", "cmd": "...", "to": "cron.d"}"""
-    from loader.cron_loader import add_task
-    data = request.get_json(silent=True) or {}
-    sched = data.get('schedule', '').strip()
-    cmd = data.get('cmd', '').strip()
-    to = data.get('to', 'cron.d')
-    if not sched or not cmd:
-        return jsonify({'error': '缺少 schedule 或 cmd'}), 400
-    try:
-        line = add_task(sched, cmd, to)
-        return jsonify({'ok': True, 'line': f"{sched} {cmd}", 'to': to})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    return _cron_gone('cron/add')
 
 
 @api_bp.route('/cron/rm', methods=['POST'])
 def cron_rm():
-    """删除任务。body: {"id": N}"""
-    from loader.cron_loader import rm_task
-    data = request.get_json(silent=True) or {}
-    idn = data.get('id')
-    if idn is None:
-        return jsonify({'error': '缺少 id'}), 400
-    try:
-        raw = rm_task(int(idn))
-        if raw is None:
-            return jsonify({'error': f'无 id={idn} 或不支持删'}), 404
-        return jsonify({'ok': True, 'removed': raw})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    return _cron_gone('cron/rm')
 
 
 # ===================== 统一调度器代理(scheduler :20100) =====================
@@ -1646,3 +2288,1281 @@ def sched_task_op(sub):
         return jsonify(r.json()), r.status_code
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:120]}), 502
+
+
+# ===================== 多引擎回测（vendor）：引擎清单 / 结果 / 对账 =====================
+# 框架有 8 个回测引擎（native backtest + nautilus/lean[finhack-dev env] +
+# rqalpha/backtrader/zipline/veighna/freqtrade[finhack env]），策略零改动切换。
+# 此前 webui 硬编码 vendor=backtest，其余引擎完全不可达 —— 本区块补齐。
+
+_VENDOR_LABELS = {
+    'backtest': 'Native 内置', 'rqalpha': 'RQAlpha', 'backtrader': 'Backtrader',
+    'zipline': 'Zipline Reloaded', 'veighna': 'VeighNa', 'freqtrade': 'Freqtrade',
+    'nautilus': 'NautilusTrader', 'lean': 'LEAN',
+    'unitrader': 'Unitrader Paper（模拟盘）',
+}
+
+
+def _bt_dir():
+    from runtime.constant import DATA_DIR
+    return os.path.join(DATA_DIR, 'backtest')
+
+
+def _vnd_dir():
+    """外部引擎 VendorResult 落盘根：{BASE_DIR}/backtest/（各 <V>Trader.run 的约定，
+    与 native pkl 的 {DATA_DIR}/backtest/ 不同级，勿混）。"""
+    from runtime.constant import BASE_DIR
+    return os.path.join(BASE_DIR, 'backtest')
+
+
+@api_bp.route('/vendors')
+def vendors():
+    """回测引擎清单：能力矩阵（capability_matrix）+ 运行 env + 解释器可用性 + 历史结果数。"""
+    from finhack.api.functional import VENDOR_ENV
+    try:
+        from finhack.trader.vendor_common.base import capability_matrix
+    except Exception:
+        def capability_matrix(v):
+            return {}
+    out = []
+    for v, meta in VENDOR_ENV.items():
+        py = meta['py']
+        cap = capability_matrix('native' if v == 'backtest' else v)
+        if v == 'backtest':
+            # native 结果是 data/backtest/*.pkl（/backtests 列表），不在 vendor_results 树
+            results = len(glob.glob(os.path.join(_bt_dir(), '*.pkl')))
+        else:
+            results = len(glob.glob(os.path.join(_vnd_dir(), f'{v}_results', '*__result.json')))
+        item = {'vendor': v, 'label': _VENDOR_LABELS.get(v, v), 'native': v == 'backtest',
+                'env': meta['env'], 'ready': os.path.exists(py),
+                'capability': cap, 'results': results}
+        if v == 'unitrader':
+            # Mode C 通道维度：paper 可用；实盘 4 通道接口定型、待账户授权（不真实盘）
+            item['channels'] = {'paper': 'available',
+                                'qmt': 'pending', 'ctp': 'pending',
+                                'binance': 'pending', 'ibkr': 'pending'}
+        out.append(item)
+    out.sort(key=lambda x: (not x['native'], x['vendor']))
+    return jsonify(out)
+
+
+def _enrich_meta(d):
+    """VendorResult meta 归一：unitrader paper 落盘的 vendor/channel 在顶层、
+    ctx 在 {paper_dir}/run_meta.json —— 归一填充 meta.ctx，列表/详情复用。"""
+    meta = dict(d.get('meta') or {})
+    ctx = dict(meta.get('ctx') or {})
+    if not ctx.get('vendor') and meta.get('vendor'):
+        ctx['vendor'] = meta.get('vendor')
+    if not ctx.get('strategy') and meta.get('paper_dir'):
+        try:
+            with open(os.path.join(meta['paper_dir'], 'run_meta.json'), 'r', encoding='utf-8') as f:
+                rm = json.load(f)
+            for k in ('market', 'freq', 'start_time', 'end_time', 'strategy', 'cash', 'account_type'):
+                if rm.get('ctx', {}).get(k) is not None:
+                    ctx[k] = rm['ctx'][k]
+        except Exception:
+            pass
+    if meta.get('channel') and not ctx.get('channel'):
+        ctx['channel'] = meta.get('channel')
+    meta['ctx'] = ctx
+    d['meta'] = meta
+    return d
+
+
+@api_bp.route('/vendor_results')
+def vendor_results():
+    """外部引擎 VendorResult 结果列表（data/backtest/{v}_results/*__result.json 摘要）。
+    vendor=all 或缺省 → 汇总全部引擎。"""
+    vendor = request.args.get('vendor', 'all')
+    if vendor != 'all' and not re.match(r'^\w+$', vendor):
+        return jsonify({'error': 'invalid vendor'}), 400
+    if vendor != 'all':
+        pats = [os.path.join(_vnd_dir(), f'{vendor}_results', '*__result.json')]
+    else:
+        pats = [os.path.join(_vnd_dir(), '*_results', '*__result.json')]
+    out = []
+    for pat in pats:
+        for p in glob.glob(pat):
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    d = json.load(f)
+                prefix = p[:-len('__result.json')]
+                vdir = os.path.basename(os.path.dirname(p))
+                d = _enrich_meta(d)
+                out.append({
+                    'vendor': vdir[:-len('_results')] if vdir.endswith('_results') else vdir,
+                    'name': os.path.basename(prefix),
+                    'prefix': prefix,
+                    'mtime': os.path.getmtime(p),
+                    'summary': d.get('summary', {}),
+                    'ctx': d['meta'].get('ctx', {}),
+                })
+            except Exception:
+                continue
+    out.sort(key=lambda x: x['mtime'], reverse=True)
+    return nj(out[:200])
+
+
+@api_bp.route('/vendor_result')
+def vendor_result():
+    """单个 VendorResult 详情：净值/回撤序列 + 交易分页 + summary（与 native pkl 详情同构，
+    前端复用同一套图表）。GET /vendor_result?prefix=<绝对路径前缀>&page=&size="""
+    import numpy as np
+    prefix = request.args.get('prefix', '')
+    base = os.path.realpath(_vnd_dir())
+    rp = os.path.realpath(prefix)
+    if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
+        return jsonify({'error': 'invalid prefix'}), 400
+    if not os.path.exists(rp + '__result.json'):
+        return jsonify({'error': 'not found'}), 404
+    from finhack.trader.vendor_common.base import VendorResult
+    res = VendorResult.load(rp)
+    with open(rp + '__result.json', 'r', encoding='utf-8') as f:
+        meta_raw = _enrich_meta(json.load(f))
+
+    eq = res.equity_df
+    dates, nav, drawdown = [], [], []
+    if eq is not None and not eq.empty and 'total' in eq.columns:
+        dates = [str(d)[:10] for d in eq['date'].tolist()]
+        equity = eq['total'].astype(float).values
+        if len(equity):
+            nav = (equity / equity[0] - 1).tolist()
+            peak = np.maximum.accumulate(equity)
+            drawdown = (equity / peak - 1).tolist()
+    all_trades = [] if (res.trades_df is None or res.trades_df.empty) else res.trades_df.to_dict('records')
+    page = max(1, int(request.args.get('page', 1)))
+    size = min(500, max(1, int(request.args.get('size', 50))))
+    return nj({
+        'prefix': rp, 'vendor': (meta_raw.get('meta') or {}).get('ctx', {}).get('vendor'),
+        'summary': res.summary or {}, 'meta': meta_raw.get('meta', {}),
+        'dates': dates, 'nav': nav, 'drawdown': drawdown,
+        'trade_num': len(all_trades), 'trade_total': len(all_trades),
+        'trades': all_trades[(page - 1) * size: page * size],
+        'page': page, 'size': size,
+    })
+
+
+@api_bp.route('/vendor_download')
+def vendor_download():
+    """A7(产物归档)：vendor 结果五件套下载。GET ?prefix=<rp>&file=<后缀段>。
+    prefix 是文件名前缀（与 /vendor_result 同构：结果文件 = prefix + '__' + 后缀段）。
+    安全校验：rp 必须 realpath 在 _vnd_dir 下；file 白名单（8 种后缀段）。"""
+    prefix = request.args.get('prefix', '')
+    fname = request.args.get('file', '')
+    if fname not in ('result.json', 'equity_df.json', 'equity_df.parquet',
+                     'trades_df.json', 'trades_df.parquet', 'orders_df.json', 'orders_df.parquet'):
+        return jsonify({'error': 'invalid file（仅允许 result/equity_df/trades_df/orders_df 的 json/parquet 后缀段）'}), 400
+    base = os.path.realpath(_vnd_dir())
+    rp = os.path.realpath(prefix)
+    if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
+        return jsonify({'error': 'invalid prefix'}), 400
+    fp = rp + '__' + fname
+    if not os.path.realpath(fp).startswith(base + os.sep) or not os.path.isfile(fp):
+        return jsonify({'error': 'not found'}), 404
+    import flask
+    return flask.send_file(fp, as_attachment=True, download_name=os.path.basename(fp),
+                           mimetype='application/octet-stream' if fname.endswith('.parquet') else 'application/json')
+
+
+@api_bp.route('/vendor_result_delete', methods=['DELETE'])
+def vendor_result_delete():
+    """删除 vendor 结果五件套（{prefix}__* 全部后缀；审计 N5：引擎结果零治理终结）。
+    body {prefix}；realpath 限定 _vnd_dir 下防穿越。"""
+    data = request.get_json(silent=True) or {}
+    prefix = data.get('prefix') or ''
+    if not prefix:
+        return jsonify({'error': 'prefix 必填'}), 400
+    base = os.path.realpath(_vnd_dir())
+    rp = os.path.realpath(prefix)
+    if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
+        return jsonify({'error': 'invalid prefix'}), 400
+    import glob as _glob
+    removed = 0
+    for f in _glob.glob(rp + '__*'):
+        try:
+            os.remove(f)
+            removed += 1
+        except OSError:
+            pass
+    return jsonify({'ok': True, 'removed': removed})
+
+
+# ===================== unitrader 模拟盘（paper 三张表，Mode C） =====================
+
+def _paper_root():
+    """{BASE_DIR}/data/paper/（PaperLedger 约定根，见 trader/unitrader/paper_ledger.py）。"""
+    from runtime.constant import BASE_DIR
+    return os.path.join(BASE_DIR, 'data', 'paper')
+
+
+def _paper_run_dir(run_id):
+    """run_id → 目录（sanitize 防路径穿越：只留 [A-Za-z0-9._-]，realpath 限定在 paper 根内）。"""
+    from finhack.trader.unitrader.paper_ledger import sanitize_run_id
+    rid = sanitize_run_id(run_id or '')
+    root = os.path.realpath(_paper_root())
+    d = os.path.realpath(os.path.join(root, rid))
+    if not d.startswith(root + os.sep) or not os.path.isdir(d):
+        return None
+    return d
+
+
+def _paper_nav_summary(run_dir):
+    """paper run 首末 nav → 区间收益摘要（parquet 优先 csv 兜底；失败返回全 None 键）。"""
+    import pandas as _pd
+    out = {'ret_pct': None, 'nav_end': None, 'nav_start': None, 'last_date': None}
+    if not run_dir:
+        return out
+    try:
+        pq = os.path.join(run_dir, 'snapshots.parquet')
+        cs = os.path.join(run_dir, 'snapshots.csv')
+        df = None
+        if os.path.exists(pq):
+            df = _pd.read_parquet(pq, columns=['date', 'nav'])
+        elif os.path.exists(cs):
+            df = _pd.read_csv(cs, usecols=['date', 'nav'])
+        if df is not None and not df.empty and 'nav' in df.columns:
+            nav = _pd.to_numeric(df['nav'], errors='coerce').dropna()
+            if len(nav) >= 1:
+                out['nav_start'] = round(float(nav.iloc[0]), 2)
+                out['nav_end'] = round(float(nav.iloc[-1]), 2)
+                out['last_date'] = str(df['date'].iloc[-1])[:10]
+                if out['nav_start']:
+                    out['ret_pct'] = round((out['nav_end'] / out['nav_start'] - 1) * 100, 2)
+    except Exception:
+        pass
+    return out
+
+
+@api_bp.route('/paper/runs')
+def paper_runs():
+    """模拟盘 run 列表（run_meta 摘要 + snapshots 首末 nav → 区间收益，倒序）。
+    「哪个模拟盘赚钱」不必逐个点详情——列表直接给期末 nav/收益率。"""
+    from runtime.constant import BASE_DIR
+    from finhack.trader.unitrader.paper_ledger import list_runs, paper_root
+    runs = list_runs(BASE_DIR)[:100]
+    root = paper_root(BASE_DIR)
+    for r in runs:
+        r.update(_paper_nav_summary(os.path.join(root, r['run_id'])))
+    return nj(runs)
+
+
+@api_bp.route('/paper/run')
+def paper_run():
+    """单个 paper run 概览：run_meta + 日终账户序列（nav/cash/持仓数）+ 三张表计数。
+    GET /paper/run?run_id=<id>"""
+    from finhack.trader.unitrader.paper_ledger import load_meta, load_tables
+    run_id = request.args.get('run_id', '')
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    meta = load_meta(d)
+    tables = load_tables(d)
+    dates, nav, cash, n_pos = [], [], [], []
+    snaps = tables.get('snapshots')
+    if snaps is not None and not snaps.empty:
+        acct = snaps[snaps['kind'] == 'account'] if 'kind' in snaps.columns else snaps
+        for _, r in acct.iterrows():
+            dates.append(str(r.get('date'))[:10])
+            nav.append(float(r['nav']) if r.get('nav') is not None else None)
+            cash.append(float(r['cash']) if r.get('cash') is not None else None)
+            n_pos.append(int(r['n_positions']) if r.get('n_positions') is not None else 0)
+    counts = {k: (0 if t is None else int(len(t))) for k, t in tables.items()}
+    return nj({'run_id': os.path.basename(d), 'dir': d, 'meta': meta,
+               'counts': counts, 'dates': dates, 'nav': nav, 'cash': cash,
+               'n_positions': n_pos})
+
+
+@api_bp.route('/paper/table')
+def paper_table():
+    """paper 三张表明细分页。GET /paper/table?run_id=&table=orders|fills|snapshots&page=&size="""
+    from finhack.trader.unitrader.paper_ledger import load_tables
+    run_id = request.args.get('run_id', '')
+    table = request.args.get('table', 'orders')
+    if table not in ('orders', 'fills', 'snapshots'):
+        return jsonify({'error': f'未知表 {table}（orders/fills/snapshots）'}), 400
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    df = load_tables(d).get(table)
+    if df is None or df.empty:
+        return nj({'run_id': os.path.basename(d), 'table': table, 'columns': [],
+                   'rows': [], 'total': 0, 'page': 1, 'size': 50})
+    import pandas as _pd
+    df = df.where(_pd.notna(df), None)          # NaN → None（JSON null）
+    total = int(len(df))
+    page = max(1, int(request.args.get('page', 1)))
+    size = min(500, max(1, int(request.args.get('size', 50))))
+    chunk = df.iloc[(page - 1) * size: page * size]
+    rows = chunk.to_dict('records')
+    for r in rows:                              # ts 列 iso 化（Timestamp 不可 JSON）
+        for k, v in list(r.items()):
+            if hasattr(v, 'isoformat'):
+                r[k] = v.isoformat()
+    return nj({'run_id': os.path.basename(d), 'table': table,
+               'columns': [str(c) for c in df.columns], 'rows': rows,
+               'total': total, 'page': page, 'size': size})
+
+
+@api_bp.route('/paper/run', methods=['DELETE'])
+def paper_run_delete():
+    """删除 paper run 目录（含其内部 recon_history 对账归档）。
+    body={run_id, confirm}——confirm 必须回显 run_id（防手滑）；
+    目录须含 run_meta.json 才视为 paper run（拒绝误删意外目录）。"""
+    import shutil as _shutil
+    body = request.get_json(silent=True) or {}
+    run_id = str(body.get('run_id', ''))
+    confirm = str(body.get('confirm', ''))
+    if not run_id:
+        return jsonify({'error': 'run_id 必填'}), 400
+    if confirm != run_id:
+        return jsonify({'error': 'confirm 须回显 run_id（防误删）'}), 400
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    if not os.path.exists(os.path.join(d, 'run_meta.json')):
+        return jsonify({'error': '目录缺少 run_meta.json（非 paper run），拒绝删除'}), 400
+    n_files = sum(len(fs) for _, _, fs in os.walk(d))
+    rh = os.path.join(d, 'recon_history')
+    n_recon = len(os.listdir(rh)) if os.path.isdir(rh) else 0
+    try:
+        _shutil.rmtree(d)
+    except Exception as e:
+        return jsonify({'error': f'删除失败: {e}'}), 500
+    return jsonify({'ok': True, 'deleted': os.path.basename(d),
+                    'files_removed': n_files, 'recon_archives_dropped': n_recon})
+
+
+@api_bp.route('/paper/reconcile', methods=['POST'])
+def paper_reconcile_ep():
+    """paper run vs 回测基线对账（trader/unitrader/paper_reconcile 包装）。
+    body={run_id, bt_prefix} 对指定 VendorResult；body={run_id, baseline:'native'}
+    从 paper run_meta.ctx 现跑 native 基线再对账。
+    结果落 {paper_run_dir}/recon/（recon_daily.csv / recon_report.md / attribution.md），
+    任务 result 返回报告摘要 + 日差表 rows。"""
+    data = request.get_json(silent=True) or {}
+    run_id = str(data.get('run_id', ''))
+    bt_prefix = str(data.get('bt_prefix', ''))
+    baseline = str(data.get('baseline', ''))
+    if not bt_prefix and baseline != 'native':
+        return jsonify({'error': '需要 bt_prefix（VendorResult 前缀）或 baseline=native（现跑基线）'}), 400
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    if bt_prefix:
+        base = os.path.realpath(_vnd_dir())
+        rp = os.path.realpath(bt_prefix)
+        if not (rp.startswith(base + os.sep) and '__' not in os.path.basename(rp)
+                and os.path.exists(rp + '__result.json')):
+            return jsonify({'error': f'bt_prefix 无效: {bt_prefix}'}), 400
+        bt_prefix = rp
+
+    def _run():
+        import time as _t
+        from loguru import logger as _l
+        bp = bt_prefix
+        if not bp:
+            from finhack.trader.unitrader.paper_ledger import load_meta
+            ctx = (load_meta(d).get('ctx') or {})
+            if not ctx.get('strategy'):
+                raise ValueError('paper run_meta.ctx 缺 strategy，无法推导 native 基线窗口')
+            import argparse as _ap
+            ns = _ap.Namespace(vendor='backtest', project_path=None,
+                               market=ctx.get('market', 'cn_stock'), freq=ctx.get('freq', '1d'),
+                               start_time=ctx.get('start_time', ''), end_time=ctx.get('end_time', ''),
+                               strategy=ctx.get('strategy', ''), cash=ctx.get('cash', 1000000),
+                               account_type=ctx.get('account_type', 'stock'),
+                               benchmark=ctx.get('benchmark') or None,
+                               universe=ctx.get('universe') or None)
+            keep = os.path.join(_vnd_dir(), 'compare', _t.strftime('%Y%m%d_%H%M%S') + '_native')
+            _l.info(f"[paper-recon] 现跑 native 基线: {ns.market} {ns.strategy} {ns.start_time}~{ns.end_time}")
+            from finhack.trader.vendor_common import native_host
+            native_res = native_host.run_native(ns, keep_dir=keep)
+            bp = native_res.meta.get('cli', {}).get('dump_prefix')
+            if not bp or not os.path.exists(bp + '__result.json'):
+                raise RuntimeError('native 基线未产出 VendorResult')
+        from finhack.trader.unitrader.paper_reconcile import reconcile
+        _l.info(f'[paper-recon] paper={d}')
+        _l.info(f'[paper-recon] bt={bp}')
+        rep = reconcile(d, bp, alert_hook=lambda m: _l.info('[recon-alert] ' + m))
+        daily = rep.pop('daily', None)
+        rep.pop('fills_matched_rows', None)
+        rows = []
+        if daily is not None and not daily.empty:
+            rows = _native(daily.where(daily.notna(), None).to_dict('records'))
+        rep['daily'] = rows
+        if isinstance(rep.get('premise'), list):
+            rep['premise'] = _native(rep['premise'])
+        if isinstance(rep.get('alerts'), list):
+            rep['alerts'] = [str(a) for a in rep['alerts']]
+        rep['run_id'] = os.path.basename(d)
+        # 归档本次对账到 recon_history/{ts}/（recon/ 目录会被下次覆盖，历史可回看）
+        od = rep.get('out_dir')
+        if od and os.path.isdir(od):
+            import shutil as _sh
+            arc = os.path.join(d, 'recon_history', _t.strftime('%Y%m%d_%H%M%S'))
+            os.makedirs(os.path.dirname(arc), exist_ok=True)
+            try:
+                _sh.copytree(od, arc, dirs_exist_ok=True)
+            except Exception as _e:
+                _l.warning(f'[paper-recon] 归档失败(不影响结果): {_e}')
+        _l.info(f"[paper-recon] done: breaches={rep.get('breaches')} "
+                f"fills_matched={rep.get('fills_matched')}/{rep.get('fills_matched', 0) + rep.get('paper_only', 0)}")
+        return rep
+
+    from finhack.server.default.tasks import create_task
+    task_id = create_task(_run)
+    return jsonify({'task_id': task_id})
+
+
+@api_bp.route('/paper/recon/list')
+def paper_recon_list():
+    """paper run 的对账报告历史：当前 recon/（latest）+ 归档 recon_history/{ts}/，倒序。
+    列表项附摘要字段（breaches/days/match_mode），供详情页历史列表直接渲染。"""
+    import time as _t
+    run_id = request.args.get('run_id', '')
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    entries = []
+    cur = os.path.join(d, 'recon')
+    if os.path.exists(os.path.join(cur, 'recon_summary.json')):
+        entries.append({'ts': 'latest', 'mtime': os.path.getmtime(os.path.join(cur, 'recon_summary.json')), 'dir': cur})
+    hist = os.path.join(d, 'recon_history')
+    if os.path.isdir(hist):
+        for sub in sorted(os.listdir(hist), reverse=True):
+            if not re.match(r'^[\w.-]+$', sub):
+                continue
+            sd = os.path.join(hist, sub)
+            if os.path.exists(os.path.join(sd, 'recon_summary.json')):
+                entries.append({'ts': sub, 'mtime': os.path.getmtime(os.path.join(sd, 'recon_summary.json')), 'dir': sd})
+    for e in entries:
+        e['created'] = _t.strftime('%Y-%m-%d %H:%M', _t.localtime(e['mtime']))
+        try:
+            with open(os.path.join(e['dir'], 'recon_summary.json'), 'r', encoding='utf-8') as f:
+                s = json.load(f)
+            e.update({'breaches': s.get('breaches'), 'days': s.get('days'),
+                      'match_mode': s.get('match_mode'), 'threshold_bp': s.get('threshold_bp'),
+                      'fills_matched': s.get('fills_matched'), 'price_diff_bp_mean': s.get('price_diff_bp_mean')})
+        except Exception:
+            pass
+    return nj(entries)
+
+
+@api_bp.route('/paper/recon')
+def paper_recon_get():
+    """读单份对账报告（summary + daily rows）。ts 省略=当前 recon/；
+    ts=recon_history 子目录名（sanitize 防穿越）。"""
+    run_id = request.args.get('run_id', '')
+    ts = request.args.get('ts', '') or 'latest'
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    if not re.match(r'^[\w.-]+$', ts):
+        return jsonify({'error': 'invalid ts'}), 400
+    sub = os.path.join(d, 'recon') if ts == 'latest' else os.path.join(d, 'recon_history', ts)
+    if not os.path.realpath(sub).startswith(os.path.realpath(d) + os.sep):
+        return jsonify({'error': 'invalid ts'}), 400
+    sp = os.path.join(sub, 'recon_summary.json')
+    if not os.path.exists(sp):
+        return jsonify({'error': '该 run 暂无对账报告（先跑一次 vs Native 对账）'}), 404
+    try:
+        with open(sp, 'r', encoding='utf-8') as f:
+            summary = json.load(f)
+    except Exception as e:
+        return jsonify({'error': f'读取失败: {e}'}), 500
+    rows = []
+    dp = os.path.join(sub, 'recon_daily.csv')
+    if os.path.exists(dp):
+        try:
+            import pandas as _pd
+            df = _pd.read_csv(dp)
+            df = df.where(_pd.notna(df), None)
+            rows = _native(df.to_dict('records'))
+        except Exception:
+            rows = []
+    return nj({'ts': ts, 'created': summary.get('created'), 'summary': summary, 'daily': rows})
+
+
+@api_bp.route('/paper/recon/file')
+def paper_recon_file():
+    """对账报告原文（产物查看/下载）：recon_report.md / attribution.md / recon_daily.csv。"""
+    run_id = request.args.get('run_id', '')
+    ts = request.args.get('ts', '') or 'latest'
+    name = request.args.get('name', 'recon_report.md')
+    if name not in ('recon_report.md', 'attribution.md', 'recon_daily.csv'):
+        return jsonify({'error': 'name 仅允许 recon_report.md / attribution.md / recon_daily.csv'}), 400
+    d = _paper_run_dir(run_id)
+    if not d:
+        return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
+    if not re.match(r'^[\w.-]+$', ts):
+        return jsonify({'error': 'invalid ts'}), 400
+    sub = os.path.join(d, 'recon') if ts == 'latest' else os.path.join(d, 'recon_history', ts)
+    fp = os.path.realpath(os.path.join(sub, name))
+    if not fp.startswith(os.path.realpath(d) + os.sep) or not os.path.isfile(fp):
+        return jsonify({'error': 'not found'}), 404
+    try:
+        with open(fp, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read()
+        if request.args.get('raw'):
+            # A7(产物归档)：原文 attachment 下载（recon_report.md / attribution.md / recon_daily.csv）
+            import flask
+            return flask.send_file(fp, as_attachment=True, download_name=name,
+                                   mimetype='text/markdown' if name.endswith('.md') else 'text/csv')
+        return jsonify({'name': name, 'ts': ts, 'content': content})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@api_bp.route('/vendor_compare/list')
+def vendor_compare_list():
+    """已存对账报告列表（{BASE_DIR}/backtest/compare/*__compare.json，倒序）。"""
+    out = []
+    for p in sorted(glob.glob(os.path.join(_vnd_dir(), 'compare', '*__compare.json')),
+                    key=os.path.getmtime, reverse=True)[:100]:
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                d = json.load(f)
+            d['file'] = os.path.basename(p)
+            d['mtime'] = os.path.getmtime(p)
+            out.append(d)
+        except Exception:
+            continue
+    return jsonify(out)
+
+
+@api_bp.route('/vendor_compare', methods=['POST'])
+def vendor_compare():
+    """跨引擎对账。两种用法：
+    ① body={a_prefix, b_prefix}：对两个已存 VendorResult 对账（a 为基线）。
+    ② body={baseline:'native', b_prefix}：用 b 的窗口现跑 native 基线
+       （native_host.run_native，CLI 子进程）再对账 —— "外部引擎 vs 内置引擎"一键互证。
+    结果存 {BASE_DIR}/backtest/compare/<ts>__compare.json 并返回。"""
+    data = request.get_json(silent=True) or {}
+    a_prefix = data.get('a_prefix', '')
+    b_prefix = data.get('b_prefix', '')
+    baseline = data.get('baseline', '')
+    if not b_prefix:
+        return jsonify({'error': '缺少必填参数: b_prefix'}), 400
+    if not a_prefix and baseline != 'native':
+        return jsonify({'error': '需要 a_prefix（对账基线）或 baseline=native（现跑基线）'}), 400
+    base = os.path.realpath(_vnd_dir())
+
+    def _safe(prefix):
+        rp = os.path.realpath(prefix)
+        return rp if (rp.startswith(base + os.sep) and '__' not in os.path.basename(rp)
+                      and os.path.exists(rp + '__result.json')) else None
+
+    def _run():
+        import time as _t
+        from loguru import logger as _l
+        from finhack.trader.vendor_common.base import VendorResult
+        from finhack.trader.vendor_common.compare import compare_results, render_report, CompareOptions
+        from finhack.trader.vendor_common import native_host
+
+        bp = _safe(b_prefix)
+        if not bp:
+            raise ValueError(f'b_prefix 无效: {b_prefix}')
+        ap = _safe(a_prefix) if a_prefix else None
+        if not ap and baseline == 'native':
+            # 从 b 的窗口现跑 native 基线（CLI 子进程 + FINHACK_VENDOR_DUMP 落盘）
+            ctx = {}
+            try:
+                with open(bp + '__result.json', 'r', encoding='utf-8') as f:
+                    ctx = (json.load(f).get('meta') or {}).get('ctx', {})
+            except Exception:
+                pass
+            if not ctx.get('strategy'):
+                raise ValueError('b 结果缺 meta.ctx，无法推导 native 基线窗口')
+            import argparse as _ap
+            ns = _ap.Namespace(vendor='backtest', project_path=None,
+                               market=ctx.get('market', 'cn_stock'), freq=ctx.get('freq', '1d'),
+                               start_time=ctx.get('start_time', ''), end_time=ctx.get('end_time', ''),
+                               strategy=ctx.get('strategy', ''), cash=ctx.get('cash', 1000000),
+                               account_type=ctx.get('account_type', 'stock'),
+                               benchmark=ctx.get('benchmark') or None,
+                               universe=ctx.get('universe') or None)
+            cmp_dir = os.path.join(_vnd_dir(), 'compare')
+            os.makedirs(cmp_dir, exist_ok=True)
+            keep = os.path.join(cmp_dir, _t.strftime('%Y%m%d_%H%M%S') + '_native')
+            _l.info(f"[compare] 现跑 native 基线: {ns.market} {ns.strategy} {ns.start_time}~{ns.end_time}")
+            native_res = native_host.run_native(ns, keep_dir=keep)
+            ap = native_res.meta.get('cli', {}).get('dump_prefix')
+            if not ap or not os.path.exists(ap + '__result.json'):
+                raise RuntimeError('native 基线未产出 VendorResult')
+        if not ap:
+            raise ValueError('需 a_prefix 或 baseline=native')
+        _l.info(f'[compare] a={ap}')
+        _l.info(f'[compare] b={bp}')
+        a, b = VendorResult.load(ap), VendorResult.load(bp)
+        rep = compare_results(a, b, opts=CompareOptions())
+        text = render_report(rep, os.path.basename(ap), os.path.basename(bp),
+                             a.summary or {}, b.summary or {})
+        rec = {'a': os.path.basename(ap), 'b': os.path.basename(bp),
+               'a_prefix': ap, 'b_prefix': bp, 'report': rep.to_dict(), 'text': text,
+               'ts': _t.strftime('%Y-%m-%d %H:%M:%S')}
+        cmp_dir = os.path.join(_vnd_dir(), 'compare')
+        os.makedirs(cmp_dir, exist_ok=True)
+        fp = os.path.join(cmp_dir, _t.strftime('%Y%m%d_%H%M%S') + '__compare.json')
+        with open(fp, 'w', encoding='utf-8') as f:
+            json.dump(rec, f, ensure_ascii=False, indent=2, default=str)
+        _l.info(f'[compare] verdict={rep.verdict} gap={rep.equity_gap_bp}bp')
+        return rec
+
+    from finhack.server.default.tasks import create_task
+    task_id = create_task(_run)
+    return jsonify({'task_id': task_id})
+
+
+# ===================== 指标管理（indicator：因子之源） =====================
+# 指标是函数式派生字段（indicators/{market}/x{freq}/*.py），计算产物即因子 pkl
+# （命名 {func}_0）。此前 webui 只能只读查看源码，本区块补齐：模块/函数清单、
+# 源码编辑、新建模块、批量计算（kind='indicator'）、作为因子跳转深度分析。
+
+def _indicator_scan_dirs(market, freq):
+    """模块扫描目录（与 indicatorEngine.getIndicatorInfo 的 _cands 一致）。"""
+    from runtime.constant import INDICATORS_DIR
+    dirs = [os.path.join(INDICATORS_DIR, market, 'x' + freq),
+            os.path.join(INDICATORS_DIR, '_common', 'x' + freq)]
+    if freq != '1d':
+        dirs.append(os.path.join(INDICATORS_DIR, '_common', 'x1d'))
+    return dirs
+
+
+def _parse_module_funcs(src):
+    """AST 解析模块顶层函数：[{name, doc, fields}]。fields=函数内 df['xxx'] 赋值列
+    （纯结构遍历：Subscript(value=Name('df')|Attribute(value=Name('df')), slice=Constant(str))）。"""
+    import ast
+    funcs = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return funcs
+
+    def _df_key(tgt):
+        """赋值目标是 df['key'] / df.loc[:,'key'] 形态时返回 key，否则 None。"""
+        if not isinstance(tgt, ast.Subscript):
+            return None
+        v = tgt.value
+        base = None
+        if isinstance(v, ast.Name):
+            base = v.id
+        elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
+            base = v.value.id                      # df.loc[...] 等
+        if base != 'df':
+            return None
+        sl = tgt.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+            return sl.value
+        if isinstance(sl, ast.Tuple):              # df.loc[:, 'x']
+            for e in sl.elts:
+                if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                    return e.value
+        return None
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            doc = (ast.get_docstring(node) or '').strip().split('\n')[0]
+            fields = set()
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Assign):
+                    continue
+                for tgt in sub.targets:
+                    k = _df_key(tgt)
+                    if k:
+                        fields.add(k)
+            funcs.append({'name': node.name, 'doc': doc, 'fields': sorted(fields)})
+    return funcs
+
+
+@api_bp.route('/indicators')
+def indicators():
+    """指标模块清单 + 函数列表 + 函数级入库状态（{func}_0 是否已在因子库）+
+    indicatorlist 计算清单内容。?market=&freq="""
+    market = request.args.get('market', 'cn_stock')
+    freq = request.args.get('freq', '1d')
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid market/freq'}), 400
+    from runtime.constant import CONFIG_DIR
+
+    # 因子库已有名集合（判断 {func}_0 入库状态）
+    try:
+        lib, _, _ = _cached_factor_inspect(market, freq)
+        lib_names = {f['name'] for f in lib}
+    except Exception:
+        lib_names = set()
+
+    modules = []
+    seen = set()
+    for d in _indicator_scan_dirs(market, freq):
+        if not os.path.isdir(d):
+            continue
+        src_root = d.split(os.sep + 'indicators' + os.sep)[-1]
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith('.py') or fn.startswith('__') or fn in seen:
+                continue
+            seen.add(fn)
+            path = os.path.join(d, fn)
+            try:
+                with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                    src = f.read()
+            except OSError:
+                continue
+            funcs = _parse_module_funcs(src)
+            for fu in funcs:
+                fu['factor'] = fu['name'] + '_0'
+                fu['in_lib'] = (fu['name'] + '_0') in lib_names
+            modules.append({'module': fn[:-3], 'file': fn, 'dir': src_root,
+                            'size': os.path.getsize(path), 'mtime': os.path.getmtime(path),
+                            'funcs': funcs, 'func_count': len(funcs),
+                            'in_lib_count': sum(1 for fu in funcs if fu['in_lib'])})
+
+    # indicatorlist 计算清单（getIndicatorList 的输入）
+    lists = []
+    ldirs = [os.path.join(CONFIG_DIR, 'factorlist', 'indicatorlist', market, 'x' + freq),
+             os.path.join(CONFIG_DIR, 'factorlist', 'indicatorlist', market, freq),
+             os.path.join(CONFIG_DIR, 'factorlist', 'indicatorlist', '_common', 'x' + freq)]
+    for d in ldirs:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            p = os.path.join(d, fn)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    lines = [l.strip() for l in f.readlines() if l.strip()]
+            except OSError:
+                continue
+            lists.append({'name': fn,
+                          'dir': os.path.relpath(d, os.path.join(CONFIG_DIR, 'factorlist', 'indicatorlist')),
+                          'count': len(lines), 'items': lines[:500]})
+    dedup = {}
+    for l in lists:
+        dedup.setdefault(l['name'], l)
+    return jsonify({'market': market, 'freq': freq, 'modules': modules,
+                    'indicatorlists': sorted(dedup.values(), key=lambda x: x['name'])})
+
+
+def _find_indicator_module_file(market, freq, module):
+    """按扫描序定位指标模块 .py。返回绝对路径或 None。"""
+    for d in _indicator_scan_dirs(market, freq):
+        p = os.path.join(d, module + '.py')
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+@api_bp.route('/indicator_file')
+def indicator_file_get():
+    """读指标模块源码。GET ?market=&freq=&module="""
+    module = request.args.get('module', '')
+    if not re.match(r'^\w+$', module):
+        return jsonify({'error': 'invalid module'}), 400
+    p = _find_indicator_module_file(request.args.get('market', 'cn_stock'),
+                                    request.args.get('freq', '1d'), module)
+    if not p:
+        return jsonify({'error': f'未找到指标模块 {module}'}), 404
+    with open(p, 'r', encoding='utf-8') as f:
+        return jsonify({'module': module, 'file': p, 'content': f.read()})
+
+
+@api_bp.route('/indicator_module', methods=['DELETE'])
+def indicator_module_delete():
+    """删除指标模块 .py。body={market,freq,module,confirm}——confirm 须回显模块名；
+    引用预检：indicatorlist 配置中出现 module. 前缀则 400；快照 .versions/ 保留。"""
+    import glob as _g2
+    from runtime.constant import BASE_DIR as _BD
+    data = request.get_json(silent=True) or {}
+    market = str(data.get('market', 'cn_stock'))
+    freq = str(data.get('freq', '1d'))
+    module = str(data.get('module', ''))
+    confirm = str(data.get('confirm', ''))
+    if not module:
+        return jsonify({'error': 'module 必填'}), 400
+    if confirm != module:
+        return jsonify({'error': 'confirm 须回显模块名（防误删）'}), 400
+    if not re.match(r'^\w+$', module):
+        return jsonify({'error': 'invalid module'}), 400
+    p = _find_indicator_module_file(market, freq, module)
+    if not p:
+        return jsonify({'error': f'未找到指标模块 {module}'}), 404
+    # indicatorlist 引用预检（项目根 + config 目录常见位置，有限扫描）
+    hits = []
+    for f in (_g2.glob(os.path.join(_BD, 'indicatorlist*'))
+              + _g2.glob(os.path.join(_BD, 'config', '**', 'indicatorlist*'), recursive=True)
+              + _g2.glob(os.path.join(_BD, '**', 'indicatorlist*.txt'), recursive=False)):
+        try:
+            if module + '.' in open(f, encoding='utf-8', errors='ignore').read():
+                hits.append(os.path.relpath(f, _BD))
+        except Exception:
+            continue
+    if hits:
+        return jsonify({'error': '该模块被 indicatorlist 引用，拒绝删除：' + ', '.join(hits[:8]),
+                        'refs': hits}), 400
+    try:
+        os.remove(p)
+    except Exception as e:
+        return jsonify({'error': f'删除失败: {e}'}), 500
+    return jsonify({'ok': True, 'deleted': module, 'file': p,
+                    'note': '快照 .versions/ 保留，可反悔'})
+
+
+@api_bp.route('/sched/history')
+def sched_history():
+    """任务运行历史（S2-O2）：解析调度日志目录，返回最近 N 次运行的成败/时长。
+    GET /sched/history?task=<name>&limit=20"""
+    import re as _re
+    import glob as _g
+    task = request.args.get('task', '')
+    limit = min(100, max(1, int(request.args.get('limit', 20))))
+    if not task or not _re.match(r'^[\w.-]+$', task):
+        return jsonify({'error': 'task 必填（名称仅允许字母数字._-）'}), 400
+    # 调度日志目录：logs/sched/{task}/*.log（按调度器约定）
+    from runtime.constant import BASE_DIR as _BD
+    cand = [os.path.join(_BD, 'logs', 'sched', task),
+            os.path.join(_BD, 'logs', 'scheduler', task),
+            os.path.join(_BD, 'log', 'sched')]
+    ldir = next((d for d in cand if os.path.isdir(d)), None)
+    if not ldir:
+        # 兜底：logs 下模糊匹配
+        hits = _g.glob(os.path.join(_BD, 'logs', '**', task + '*.log'), recursive=True)[:50]
+        if not hits:
+            return nj({'task': task, 'runs': [], 'note': '未找到该任务的日志目录'})
+        files = sorted(hits, key=os.path.getmtime, reverse=True)[:limit]
+    else:
+        files = sorted(_g.glob(os.path.join(ldir, '*.log')), key=os.path.getmtime, reverse=True)[:limit]
+    runs = []
+    for f in files:
+        try:
+            sz = os.path.getsize(f)
+            tail = ''
+            with open(f, 'r', errors='ignore') as fh:
+                fh.seek(max(0, sz - 4000))
+                tail = fh.read()
+            ok_flag = ('error' in tail.lower() or 'traceback' in tail.lower() or '失败' in tail)
+            runs.append({'file': os.path.basename(f), 'mtime': os.path.getmtime(f),
+                         'size': sz, 'ok': not ok_flag,
+                         'tail': tail[-300:] if tail else ''})
+        except Exception:
+            continue
+    return nj({'task': task, 'runs': runs, 'total': len(runs)})
+
+
+@api_bp.route('/indicator_precheck', methods=['POST'])
+def indicator_precheck():
+    """指标变更预检（S2-F6）：包 finhack.factor.default.preCheck.checkIndicatorsChange
+    —— 检测指标函数变动及受影响下游，保存前前端调用展示影响面。"""
+    try:
+        from finhack.factor.default.preCheck import preCheck as _pc
+        res = _pc.checkIndicatorsChange()
+        return nj({'ok': True, 'result': res if res is not None else [],
+                   'note': '检测因子函数变动（含受影响下游清单）；结果为空=无变动影响'})
+    except Exception as e:
+        # 预检引擎不可用（如环境缺 indicatorCompute）≠ 服务器错误：降级 200+ok:false，
+        # 前端据此跳过预检直接保存（不阻塞正常流程）
+        return nj({'ok': False, 'error': f'预检不可用: {e}',
+                   'note': '预检引擎在本环境不可用（缺依赖），已跳过预检直接保存'})
+
+
+@api_bp.route('/factor_health', methods=['GET'])
+def factor_health():
+    """因子库体检（S2-F7）：扫当前市场/频率 factors 目录——
+    ①坏档（pkl 加载失败/0 字节）②断年（目录年份不连续）③超大（>200MB）。
+    返回清单供前端展示与处置（删除复用现有 delFactor）。重建能力明确不做。"""
+    import pickle as _pkl
+    from runtime.constant import BASE_DIR as _BD
+    market = request.args.get('market', 'cn_stock')
+    freq = request.args.get('freq', '1d')
+    fdir = os.path.join(_BD, 'data', 'factors', market, freq)
+    if not os.path.isdir(fdir):
+        return nj({'ok': True, 'items': [], 'note': f'无因子目录 {market}/{freq}'})
+    items = []
+    for name in os.listdir(fdir):
+        fp = os.path.join(fdir, name)
+        if not os.path.isdir(fp):
+            continue
+        sz = 0
+        bad_years = []
+        years = []
+        for y in os.listdir(fp):
+            yp = os.path.join(fp, y)
+            if not os.path.isdir(yp):
+                continue
+            try:
+                years.append(int(y))
+            except ValueError:
+                continue
+            for f in os.listdir(yp):
+                ffp = os.path.join(yp, f)
+                try:
+                    sz += os.path.getsize(ffp)
+                except OSError:
+                    pass
+                if f.endswith('.pkl') and os.path.getsize(ffp) > 0:
+                    try:
+                        with open(ffp, 'rb') as fh:
+                            _pkl.load(fh)
+                    except Exception:
+                        bad_years.append(y)
+        years.sort()
+        gaps = [f'{years[i]}-{years[i+1]}' for i in range(len(years)-1)
+                if years[i+1] - years[i] > 1] if years else []
+        sev = 'error' if bad_years else ('warn' if gaps or sz > 200*1024*1024 else 'ok')
+        if sev != 'ok':
+            items.append({'name': name, 'market': market, 'freq': freq,
+                          'size_mb': round(sz/1024/1024, 1), 'years': years,
+                          'bad_years': sorted(set(bad_years)), 'year_gaps': gaps, 'sev': sev})
+    items.sort(key=lambda x: {'error': 0, 'warn': 1}.get(x['sev'], 2))
+    return nj({'ok': True, 'items': items[:200], 'total': len(items)})
+
+
+@api_bp.route('/indicator_file/save', methods=['POST'])
+def indicator_file_save():
+    """保存指标模块源码：compile 语法校验 → 快照 .versions/ → 原子写回 → 清 lru_cache。
+    body: {market, freq, module, code}"""
+    import time as _t
+    data = request.get_json(silent=True) or {}
+    market = data.get('market', 'cn_stock')
+    freq = data.get('freq', '1d')
+    module = data.get('module', '')
+    code = data.get('code', '')
+    if not re.match(r'^\w+$', module) or not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid module/market/freq'}), 400
+    p = _find_indicator_module_file(market, freq, module)
+    if not p:
+        return jsonify({'error': f'未找到指标模块 {module}'}), 404
+    if not code.strip():
+        return jsonify({'error': '源码不能为空'}), 400
+    try:
+        compile(code, p, 'exec')
+    except SyntaxError as e:
+        return jsonify({'error': f'语法错误: {e.msg} (line {e.lineno})'}), 400
+    vd = os.path.join(os.path.dirname(p), '.versions')
+    os.makedirs(vd, exist_ok=True)
+    ts = _t.strftime('%Y%m%d_%H%M%S')
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            old = f.read()
+        with open(os.path.join(vd, f'{module}.{ts}.py.bak'), 'w', encoding='utf-8') as f:
+            f.write(old)
+    except OSError:
+        ts = None
+    tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(code)
+    os.replace(tmp, p)
+    try:
+        from finhack.factor.default.indicatorEngine import indicatorEngine
+        indicatorEngine.getIndicatorInfo.cache_clear()
+        indicatorEngine.getIndicatorList.cache_clear()
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'snapshot': ts, 'file': p})
+
+
+@api_bp.route('/indicator_module/new', methods=['POST'])
+def indicator_module_new():
+    """新建指标模块：脚手架 .py 落到 indicators/{market}/x{freq}/，并同步创建
+    同名 indicatorlist 计算清单（写入全部 {func}_0，供 computeIndicatorBatch 直接算）。
+    body: {market, freq, module, code?}"""
+    from runtime.constant import INDICATORS_DIR, CONFIG_DIR
+    data = request.get_json(silent=True) or {}
+    market = data.get('market', 'cn_stock')
+    freq = data.get('freq', '1d')
+    module = data.get('module', '')
+    code = (data.get('code') or '').strip() or (
+        f'# -*- coding: utf-8 -*-\n"""\n{module} 指标模块（dashboard 新建）。\n'
+        f'指标函数约定：func(df, p) → df（单 code 时序，返回需包含新列 df["<列名>"]）。\n"""\n'
+        'import numpy as np\nimport pandas as pd\n\n\n'
+        f'def {module}_demo(df, p):\n'
+        f'    """示例指标：{(module)}_0"""\n'
+        f"    df['{module}_0'] = df['close'] / df['close'].rolling(5).mean()\n"
+        '    return df\n')
+    if not re.match(r'^\w+$', module) or not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'module/market/freq 仅允许字母数字下划线'}), 400
+    try:
+        compile(code, module, 'exec')
+    except SyntaxError as e:
+        return jsonify({'error': f'源码语法错误: {e.msg} (line {e.lineno})'}), 400
+    mdir = os.path.join(INDICATORS_DIR, market, 'x' + freq)
+    os.makedirs(mdir, exist_ok=True)
+    p = os.path.join(mdir, module + '.py')
+    if os.path.exists(p):
+        return jsonify({'error': f'模块已存在: {p}'}), 400
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(code if code.endswith('\n') else code + '\n')
+    # 同步 indicatorlist（计算入口清单）
+    funcs = [fu['name'] for fu in _parse_module_funcs(code)]
+    items = [f + '_0' if '_' not in f and f not in ('open', 'high', 'low', 'close', 'volume') else f
+             for f in funcs]
+    ldir = os.path.join(CONFIG_DIR, 'factorlist', 'indicatorlist', market, 'x' + freq)
+    os.makedirs(ldir, exist_ok=True)
+    lp = os.path.join(ldir, module)
+    wrote_list = False
+    if items and not os.path.exists(lp):
+        with open(lp, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(items) + '\n')
+        wrote_list = True
+    return jsonify({'ok': True, 'file': p, 'indicatorlist': lp if wrote_list else None,
+                    'funcs': funcs})
+
+
+@api_bp.route('/run/compute_indicators', methods=['POST'])
+def run_compute_indicators():
+    """批量计算指标（kind='indicator'，产物即 {func}_0 因子入库）。
+    body: {task_list:['basics',...], market, freq, start_date, end_date}"""
+    data = request.json or {}
+    task_list = data.get('task_list') or []
+    if not isinstance(task_list, list) or not task_list \
+            or not all(re.match(r'^\w+$', str(t)) for t in task_list):
+        return jsonify({'error': 'task_list 需为 indicatorlist 名数组'}), 400
+    from finhack.server.default.tasks import create_task
+    market = str(data.get('market', 'cn_stock'))
+    freq = str(data.get('freq', '1d'))
+
+    def _run():
+        from loguru import logger as _l
+        from finhack.api.functional import compute_factors
+        _l.info(f"[indicator] 计算 {task_list} → {market} {freq}")
+        compute_factors([str(t) for t in task_list], market=market, freq=freq,
+                        start_date=str(data.get('start_date', '')),
+                        end_date=str(data.get('end_date', '')), kind='indicator')
+        # 指标产物入因子库 → 失效 inspect 缓存让因子管理列表刷新
+        _FACTOR_INSPECT_CACHE.pop((market, freq), None)
+        return {'ok': True, 'task_list': task_list}
+
+    task_id = create_task(_run)
+    return jsonify({'task_id': task_id})
+
+
+# ===================== 数据运维：采集(collector) / K线缓存(kline cache) =====================
+# 框架的 collector（tushare 增量采集/修复）与 kline cache（缓存重建）此前只有 CLI，
+# webui 数据页只能"看"不能"修" —— 本区块补动作入口（全部子进程 + 日志转发）。
+
+def _cli_task(argv, cwd, label):
+    """通用 CLI 子进程异步任务：stdout 逐行经 loguru 进任务日志抽屉。"""
+    from finhack.server.default.tasks import create_task
+
+    def _run():
+        import subprocess
+        from loguru import logger as _l
+        _l.info(f'[{label}] {" ".join(argv)}')
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1)
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                _l.info(line)
+        proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError(f'{label} 子进程退出码 {proc.returncode}')
+        return {'ok': True, 'label': label}
+
+    return create_task(_run)
+
+
+@api_bp.route('/run/collector', methods=['POST'])
+def run_collector():
+    """tushare 数据采集/修复。body: {action:'run'|'fix', start_date?, end_date?, auto?}"""
+    from runtime.constant import BASE_DIR
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action', '') or '')
+    if not action:
+        return jsonify({'error': '缺少必填参数: action（run/fix/stop/count）'}), 400
+    if action not in ('run', 'fix', 'stop', 'count'):
+        return jsonify({'error': 'action 仅支持 run/fix/stop/count'}), 400
+    if action == 'stop':
+        # core CLI 未分发 stop 且项目级 stub loader 崩（finhack.library.class_loader
+        # 已不存在），改进程内实现：按 /proc cmdline 匹配本项目的采集子进程发 SIGTERM。
+        from finhack.server.default.tasks import create_task
+
+        def _stop():
+            from loguru import logger as _l
+            pids = []
+            for pid in os.listdir('/proc'):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                        cmd = f.read().decode('utf8', 'replace').split('\0')
+                except OSError:
+                    continue
+                joined = ' '.join(cmd)
+                if ('finhack.core.command.finhack' in joined and 'collector' in cmd
+                        and ('run' in cmd or 'fix' in cmd) and BASE_DIR in joined):
+                    pids.append(int(pid))
+            for p in pids:
+                try:
+                    os.kill(p, 15)
+                    _l.info(f'[collector:stop] SIGTERM -> {p}')
+                except OSError as e:
+                    _l.info(f'[collector:stop] kill {p} 失败: {e}')
+            _l.info(f'[collector:stop] 终止 {len(pids)} 个采集子进程' if pids
+                    else '[collector:stop] 无在跑的采集子进程')
+            return {'ok': True, 'stopped': pids}
+
+        tid = create_task(_stop)
+        return jsonify({'task_id': tid})
+    argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'collector', action,
+            '--vendor=tushare', f'--project_path={BASE_DIR}']
+    for k in ('start_date', 'end_date'):
+        if data.get(k):
+            argv.append(f'{k}={data[k]}')
+    if data.get('auto'):
+        argv.append('auto=true')
+    task_id = _cli_task(argv, BASE_DIR, f'collector:{action}')
+    return jsonify({'task_id': task_id})
+
+
+@api_bp.route('/run/kline_cache', methods=['POST'])
+def run_kline_cache():
+    """K线缓存重建。body: {market?, freq?, year?, force?}（缺省=全市场全频率）。"""
+    from runtime.constant import BASE_DIR
+    data = request.get_json(silent=True) or {}
+    argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'kline', 'cache',
+            f'--project_path={BASE_DIR}']
+    for k in ('market', 'freq', 'year'):
+        if data.get(k):
+            v = str(data[k])
+            if not re.match(r'^[\w,]+$', v):
+                return jsonify({'error': f'invalid {k}'}), 400
+            argv.append(f'{k}={v}')
+    if data.get('force'):
+        argv.append('force=true')
+    task_id = _cli_task(argv, BASE_DIR, 'kline_cache')
+    return jsonify({'task_id': task_id})
+
+
+# ===================== M5 ML 训练工作包：滚动训练/推理日更/评估/搜索/对比/监控 =====================
+
+@api_bp.route('/trainer/options')
+def trainer_options():
+    """标签与 processor 注册表（训练表单下拉数据源）。"""
+    from finhack.api.functional import trainer_options as _to
+    return nj(_to())
+
+
+@api_bp.route('/model/evaluate')
+def model_evaluate():
+    """M5-F 模型评估：IC 序列/衰减/分组多空/换手。query: model_id, market?, freq?, n_quantiles?"""
+    from finhack.api.functional import evaluate_model
+    mid = request.args.get('model_id', '')
+    if not re.match(r'^\w+$', mid):
+        return jsonify({'error': 'invalid model_id'}), 400
+    try:
+        out = evaluate_model(mid, market=request.args.get('market', 'cn_stock'),
+                             freq=request.args.get('freq', '1d'),
+                             n_quantiles=int(request.args.get('n_quantiles', 10) or 10))
+        return nj(out)
+    except Exception as e:
+        return jsonify({'error': str(e)[:300]}), 500
+
+
+@api_bp.route('/model/compare')
+def model_compare():
+    """M5-C3 实验对比。query: ids=a,b,c（缺省=最近 limit 条）+ limit + order_by(score_ic/created_at)"""
+    from finhack.api.functional import compare_runs
+    ids = [x for x in (request.args.get('ids') or '').split(',') if re.match(r'^\w+$', x)]
+    order = request.args.get('order_by', 'created_at')
+    if order not in ('created_at', 'score_ic', 'rank_ic'):
+        order = 'created_at'
+    return nj(compare_runs(model_ids=ids or None,
+                           limit=int(request.args.get('limit', 30) or 30), order_by=order))
+
+
+@api_bp.route('/model/daily_toggle', methods=['POST'])
+def model_daily_toggle():
+    """M5-A 日更开关。body: {model_id, on:true/false}"""
+    from finhack.api.functional import daily_toggle
+    data = request.get_json(silent=True) or {}
+    mid = str(data.get('model_id', ''))
+    if not re.match(r'^\w+$', mid):
+        return jsonify({'error': 'invalid model_id'}), 400
+    try:
+        return nj(daily_toggle(mid, bool(data.get('on', True))))
+    except Exception as e:
+        return jsonify({'error': str(e)[:300]}), 500
+
+
+@api_bp.route('/models/daily_status')
+def models_daily_status():
+    """M5-A 日更链状态：preds_daily_status.json + 在册 daily_pred 模型清单。"""
+    import os as _os
+    from finhack.library.db import DB
+    from finhack.trainer.daily import get_daily_status
+    status = get_daily_status()
+    models = []
+    try:
+        from finhack.trainer import recorder
+        recorder.ensure_tables()
+        df = DB.select_to_df(
+            "SELECT hash, algorithm, market, freq, daily_pred FROM auto_train "
+            "WHERE daily_pred=1 ORDER BY created_at DESC LIMIT 200", 'finhack')
+        if df is not None and not df.empty:
+            models = df.to_dict('records')
+    except Exception as e:
+        models = [{'error': str(e)[:200]}]
+    return nj({'status': status, 'models': models})
+
+
+@api_bp.route('/model/monitor')
+def model_monitor():
+    """M5-H 漂移监控状态（只读最近一次结果 + 可触发即时检查 ?refresh=1）。"""
+    import os as _os
+    from finhack.trainer.monitor import monitor_models
+    if request.args.get('refresh'):
+        try:
+            p = monitor_models(today=request.args.get('today') or None)
+            return nj(p)
+        except Exception as e:
+            return jsonify({'error': str(e)[:300]}), 500
+    try:
+        from runtime.constant import DATA_DIR
+        p = _os.path.join(DATA_DIR, 'logs', 'model_monitor_status.json')
+        if _os.path.exists(p):
+            with open(p) as f:
+                return nj(json.load(f))
+        return nj({'level': 'NONE', 'note': '尚未运行监控（每日 08:35 自动 / ?refresh=1 手动）'})
+    except Exception as e:
+        return jsonify({'error': str(e)[:300]}), 500
+
+
+@api_bp.route('/run/train_rolling', methods=['POST'])
+def run_train_rolling():
+    """M5-B 滚动训练（异步任务）。body: factor_list, market, freq, start_date, end_date,
+    label, shift, loss, train_len, valid_len, step, param, processors, model_type"""
+    from finhack.api.functional import train_rolling
+    from finhack.server.default.tasks import create_task
+    data = request.json or {}
+    task_id = create_task(train_rolling, **data)
+    return jsonify({'task_id': task_id})
+
+
+@api_bp.route('/run/pred_daily', methods=['POST'])
+def run_pred_daily():
+    """M5-A 手动触发推理日更（异步）。body: {models?, today?, dry_run?, min_codes?}"""
+    from finhack.api.functional import pred_daily
+    from finhack.server.default.tasks import create_task
+
+    def _run(**kw):
+        from finhack.api.functional import pred_daily as _pd
+        r = _pd(**kw)
+        if r.get('results') and r.get('ok', 0) == 0 and any(
+                x.get('status') == 'error' for x in r['results']):
+            raise RuntimeError('pred_daily 全部失败: ' + '; '.join(
+                x.get('reason', x.get('status', '')) for x in r['results'] if x.get('status') == 'error')[:300])
+        return r
+    data = request.json or {}
+    task_id = create_task(_run, **data)
+    return jsonify({'task_id': task_id})
+
+
+@api_bp.route('/run/search_hyper', methods=['POST'])
+def run_search_hyper():
+    """M5-G 超参搜索（异步）。body: factor_list, start/valid/end_date, label, shift, loss,
+    n_trials, search_space?, processors?"""
+    from finhack.api.functional import search_hyper
+    from finhack.server.default.tasks import create_task
+    data = request.json or {}
+    task_id = create_task(search_hyper, **data)
+    return jsonify({'task_id': task_id})

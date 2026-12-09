@@ -74,6 +74,7 @@ def create_task(func, *args, **kwargs):
         _gc()
         _task_store[task_id] = {'status': 'pending', 'result': None, 'error': None,
                                 'log': [], 'total': None, 'done': 0, 'equity': [],
+                                'cancel_requested': False,
                                 'created_at': time.time()}
 
     def _run():
@@ -126,6 +127,47 @@ def create_task(func, *args, **kwargs):
     return task_id
 
 
+def get_running():
+    """返回当前 running/pending 任务 (task_id, task) 或 None。
+    产品是单任务模型（前端全局唯一 task 抽屉）；并发跑多个引擎任务会导致
+    loguru 全局广播日志/equity 互串（E2E 实测复现），故 API 层用它做单飞互斥。"""
+    with _lock:
+        _gc()
+        for tid, t in _task_store.items():
+            if t.get('status') in ('running', 'pending'):
+                return tid, {'status': t['status'], 'created_at': t.get('created_at'),
+                             'cancel_requested': bool(t.get('cancel_requested'))}
+        return None
+
+
+def request_cancel(task_id=None):
+    """协作式取消：置 cancel_requested 标志，由任务自身在循环检查点优雅收工
+    （已完成批次保留，状态仍为 done）。task_id 省略时取消当前唯一 running 任务。
+    返回 (ok, note)。注意：仅循环型任务（如 LLM 挖掘）有检查点，单次型不生效。"""
+    with _lock:
+        tid = task_id
+        if tid is None:
+            for k, t in _task_store.items():
+                if t.get('status') in ('running', 'pending'):
+                    tid = k
+                    break
+        t = _task_store.get(tid) if tid else None
+        if not t or t.get('status') not in ('running', 'pending'):
+            return False, '无运行中的任务可取消'
+        t['cancel_requested'] = True
+        return True, '已请求取消（任务将在当前批次结束后提前收工）'
+
+
+def is_cancel_requested():
+    """循环型任务的协作取消检查点（单飞模型下 running 任务唯一，全局标志即可）。"""
+    try:
+        with _lock:
+            return any(t.get('status') in ('running', 'pending') and t.get('cancel_requested')
+                       for t in _task_store.values())
+    except Exception:
+        return False
+
+
 def get_task(task_id):
     with _lock:
         t = _task_store.get(task_id)
@@ -149,6 +191,10 @@ def _safe_result(result):
     import pandas as pd
     if result is None:
         return None
+    if isinstance(result, list):
+        # list 同样保留结构（paper/reconcile 的 daily rows 等；元素逐个归一，
+        # 不可序列化元素最终仍 str() 兜底）
+        return [_safe_result(x) for x in result]
     if isinstance(result, dict):
         # dict 保留结构（train 返回 {'model_id','cached'}，前端要按 key 取；
         # 原实现 str() 化导致 model_id/cached 全拿不到）
@@ -159,6 +205,10 @@ def _safe_result(result):
         return {'type': 'tuple', 'values': [str(x) if isinstance(x, (np.floating, np.integer)) else x for x in result]}
     if isinstance(result, (np.floating, np.integer)):
         return float(result)
+    if isinstance(result, np.bool_):
+        return bool(result)
     if isinstance(result, str):
         return result
+    if isinstance(result, (int, float, bool)):
+        return result              # 原生标量透传（此前落进 str() 兜底，数字变字符串）
     return str(result)

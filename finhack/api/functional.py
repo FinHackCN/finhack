@@ -16,6 +16,7 @@ finhack 顶层函数式 API（无状态，每次传 market/freq）。
     finhack.backtest(strategy='ma_cross', market='cn_stock', freq='1d',
                      start_date='2023-01-01', end_date='2023-06-30')
 """
+import os
 import sys
 import threading
 
@@ -104,8 +105,29 @@ def mine(prompt='', model='', method='gpt', market='cn_stock', freq='1d',
     elif method.lower() == 'kimi':
         return factorMining.kimi(prompt, model, codes, market=market, freq=freq,
                                  start_date=start_date, end_date=end_date, max_rounds=max_rounds)
+    elif method.lower() == 'gplearn':
+        # S2-F8：gplearn 走 CLI 子进程通道（函数式入口未实现；子进程隔离防污染 server）
+        import subprocess as _sp
+        import sys as _sys
+        from runtime.constant import BASE_DIR as _BD
+        import shutil as _sh
+        _fh = _sh.which('finhack') or os.path.join(os.path.dirname(_sys.executable), 'finhack')
+        cmd = [_fh, 'factor', 'mining', '--method=gplearn',
+               f'--market={market}', f'--freq={freq}']
+        if start_date:
+            cmd.append(f'--start_date={start_date}')
+        if end_date:
+            cmd.append(f'--end_date={end_date}')
+        if prompt:
+            cmd.append(f'--prompt={prompt}')
+        print('[gplearn] subprocess:', ' '.join(cmd), flush=True)
+        pr = _sp.run(cmd, cwd=_BD, capture_output=True, text=True, timeout=3600)
+        print(pr.stdout[-3000:] if pr.stdout else '', flush=True)
+        if pr.returncode != 0:
+            raise RuntimeError(f'gplearn CLI 失败(rc={pr.returncode}): {(pr.stderr or pr.stdout or "")[-500:]}')
+        return {'ok': True, 'method': 'gplearn', 'stdout_tail': (pr.stdout or '')[-1000:]}
     else:
-        raise NotImplementedError("gplearn 函数式入口待补（需 train/label，用 CLI finhack factor mining --method=gplearn）")
+        raise NotImplementedError(f"未知挖掘方法 {method}")
 
 
 def train(factor_list, market='cn_stock', freq='1d', start_date='', valid_date='', end_date='',
@@ -133,7 +155,7 @@ def train(factor_list, market='cn_stock', freq='1d', start_date='', valid_date='
             market=market, freq=freq, start_date=start_date, valid_date=valid_date, end_date=end_date,
             matrix_list=factor_list, vector_list=vector_list or [], label=label, shift=shift,
             loss=loss, param=_param, filter_name=kwargs.get('filter_name', ''),
-            replace=kwargs.get('replace', False))
+            replace=kwargs.get('replace', False), processors=kwargs.get('processors') or None)
 
     # sklearn 系（xgboost / random_forest / extra_trees / ridge / lasso / linear / mlp）
     from finhack.trainer.sklearn.sklearn_trainer import SklearnTrainer
@@ -143,14 +165,18 @@ def train(factor_list, market='cn_stock', freq='1d', start_date='', valid_date='
         market=market, freq=freq, start_date=start_date, valid_date=valid_date, end_date=end_date,
         matrix_list=factor_list, vector_list=vector_list or [], label=label, shift=shift,
         loss=loss, param=_param, filter_name=kwargs.get('filter_name', ''),
-        replace=kwargs.get('replace', False), algorithm=model_type)
+        replace=kwargs.get('replace', False), algorithm=model_type,
+        processors=kwargs.get('processors') or None)
 
 
 def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
-             cash=1000000, account_type=None, project_path=None, **kwargs):
-    """回测（trader/backtest 引擎）。account_type 自动从 market_context 推断。
-    经 sys.argv 拼 CLI 参数 → 全局锁串行化：并发回测任务的 argv 会互踩
-    （可能拿别人的 strategy/market 跑）。"""
+             cash=1000000, account_type=None, project_path=None, vendor='backtest', **kwargs):
+    """回测。account_type 自动从 market_context 推断。
+    vendor='backtest'（默认，native 引擎）：经 sys.argv 拼 CLI 参数 → 全局锁串行化：
+        并发回测任务的 argv 会互踩（可能拿别人的 strategy/market 跑）。
+    vendor 为外部引擎（rqalpha/backtrader/zipline/veighna/freqtrade/nautilus/lean）：
+        直接透传 --vendor=<X> 走同一条 CLI 链（loader 自动路由到对应 XTrader），
+        结果落 data/backtest/<X>_results/（VendorResult parquet/json），不进 native pkl。"""
     _ensure_path()
     from finhack.library import market_context
     if account_type is None:
@@ -161,7 +187,7 @@ def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
     import threading
     with _BT_LOCK:
         old_argv = sys.argv
-        sys.argv = ['finhack', 'trader', 'run', '--vendor=backtest', f'--project_path={proj}',
+        sys.argv = ['finhack', 'trader', 'run', f'--vendor={vendor}', f'--project_path={proj}',
                     f'market={market}', f'freq={freq}', f'start_time={start_date}', f'end_time={end_date}',
                     f'strategy={strategy}', f'cash={cash}', f'account_type={account_type}']
         for _k, _v in kwargs.items():
@@ -172,6 +198,192 @@ def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
             pass
         finally:
             sys.argv = old_argv
+
+
+# ===================== M5 ML 训练工作包（滚动训练/推理日更/评估/搜索/对比） =====================
+
+def trainer_options():
+    """标签与 processor 注册表自描述（webui 下拉数据源）。"""
+    _ensure_path()
+    from finhack.trainer.labels import list_labels
+    from finhack.trainer.processors import list_processors
+    return {'labels': list_labels(), 'processors': list_processors()}
+
+
+def train_rolling(factor_list, market='cn_stock', freq='1d', start_date='', end_date='',
+                  label='abs', shift=10, loss='ds', vector_list=None, model_type='lightgbm',
+                  train_len=500, valid_len=60, step=60, param=None, processors=None,
+                  code_list=None, replace=False):
+    """walk-forward 滚动训练（M5-B）。OOS pred 入库为 pred_{run_md5}，AITopN 可直接消费。"""
+    _ensure_path()
+    import runtime.global_var as global_var
+
+    class _Args:
+        device = 'cpu'
+    global_var.args = _Args()
+    from finhack.trainer.rolling import train_rolling as _tr
+    return _tr(market=market, freq=freq, start_date=start_date, end_date=end_date,
+               matrix_list=factor_list, vector_list=vector_list or [], label=label, shift=shift,
+               train_len=int(train_len), valid_len=int(valid_len), step=int(step),
+               param=param or {}, loss=loss, processors=processors, code_list=code_list,
+               model_type=model_type, replace=replace)
+
+
+def pred_daily(models=None, market=None, today=None, dry_run=False, min_codes=1000):
+    """推理日更（M5-A）：对 daily_pred=1 的模型生产当日 pred 行。"""
+    _ensure_path()
+    from finhack.trainer.daily import pred_daily as _pd
+    return _pd(only_models=models, market=market, today=today, dry_run=dry_run,
+               min_codes=int(min_codes))
+
+
+def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 20),
+                   n_quantiles=10):
+    """模型评估标准件（M5-F）：IC/IR/分组多空/换手/IC 衰减一键输出。"""
+    _ensure_path()
+    from finhack.trainer.evaluate import evaluate_model as _em
+    return _em(model_id, market=market, freq=freq, horizons=tuple(int(h) for h in horizons),
+               n_quantiles=int(n_quantiles))
+
+
+def search_hyper(factor_list, market='cn_stock', freq='1d', start_date='', valid_date='',
+                 end_date='', label='abs', shift=10, loss='mse', n_trials=30,
+                 search_space=None, base_param=None, processors=None, timeout=1800, code_list=None):
+    """超参搜索（M5-G，optuna TPE，目标=验证窗 rank IC）。"""
+    _ensure_path()
+    import runtime.global_var as global_var
+
+    class _Args:
+        device = 'cpu'
+    global_var.args = _Args()
+    from finhack.trainer.search import search_hyper as _sh
+    return _sh(market=market, freq=freq, start_date=start_date, valid_date=valid_date,
+               end_date=end_date, matrix_list=factor_list, label=label, shift=shift,
+               loss=loss, n_trials=n_trials, search_space=search_space,
+               base_param=base_param, processors=processors, timeout=timeout, code_list=code_list)
+
+
+def compare_runs(model_ids=None, limit=20, order_by='created_at'):
+    """实验对比（M5-C3）：按指标排序的历史模型/run 对比表。"""
+    _ensure_path()
+    from finhack.trainer.recorder import compare_runs as _cr
+    return _cr(model_ids=model_ids, limit=limit, order_by=order_by)
+
+
+def daily_toggle(model_id, on=True):
+    """推理日更开关（M5-A）：auto_train.daily_pred 置位。"""
+    _ensure_path()
+    from finhack.library.db import DB
+    from finhack.trainer import recorder
+    recorder.ensure_tables()
+    DB.exec("UPDATE auto_train SET daily_pred=%d WHERE hash='%s'" % (1 if on else 0, model_id),
+            'finhack')
+    return {'model_id': model_id, 'daily_pred': bool(on)}
+
+
+def monitor_models(today=None, only_models=None):
+    """模型漂移监控（M5-H）：freshness/coverage/KS/lagged IC + 告警分级。"""
+    _ensure_path()
+    from finhack.trainer.monitor import monitor_models as _mm
+    return _mm(today=today, only_models=only_models)
+
+
+# 各 vendor 的运行环境路由（对齐 tests/vendor_pipeline/e2e_matrix.py 的 DEV_ENV_VENDORS）：
+# nautilus/lean 依赖 dotnet+SDK10，只在 finhack-dev env；其余外部引擎装在 finhack env。
+# unitrader：Mode C 模拟盘（channel=paper，PaperChannel+三张表，纯 pandas 轻依赖）；
+#   实盘通道（qmt/ctp/binance/ibkr）接口已定型但未授权，webui 仅放行 paper。
+VENDOR_ENV = {
+    'backtest':   dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'nautilus':   dict(env='finhack-dev', py='/root/anaconda3/envs/finhack-dev/bin/python'),
+    'lean':       dict(env='finhack-dev', py='/root/anaconda3/envs/finhack-dev/bin/python'),
+    'unitrader':  dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'rqalpha':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'backtrader': dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'zipline':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'veighna':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'freqtrade':  dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+}
+
+
+def backtest_vendor_subprocess(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
+                               cash=1000000, account_type=None, project_path=None,
+                               vendor='rqalpha', log_fn=None, timeout=3600, **kwargs):
+    """外部引擎回测（子进程隔离版，webui /api/run/backtest 专用）。
+
+    为什么不 in-process：外部框架重依赖 + 全局 monkeypatch（rqalpha BaseDataSource 等），
+    in-process 跑会污染 dashboard server；nautilus/lean 还只在 finhack-dev env。
+    为什么不走 CLI（python -m finhack...trader run --vendor=X）：CLI 的 BaseLoader 会优先
+    加载项目级覆盖 demo_project/trader/<v>/<v>_trader.py（旧架构 stub，import 即崩）——
+    故与 tests/vendor_pipeline/e2e_matrix.stage_vendor 同构：子进程直接 import 包内
+    <V>Trader(args).run()，结果落 data/backtest/<X>_results/（VendorResult）。
+    log_fn(line)：stdout 逐行回调（server 侧转发进任务日志抽屉）。
+    返回 {'prefix': 结果前缀, 'returncode': rc, 'vendor': vendor}——prefix 取该引擎
+    结果目录里最新 __result.json 的 mtime（vendor trader 自身负责落盘）。"""
+    import subprocess, glob as _glob
+    from finhack.library import market_context
+    if vendor not in VENDOR_ENV or vendor == 'backtest':
+        raise ValueError(f'backtest_vendor_subprocess 仅用于外部引擎，收到 {vendor}')
+    if account_type is None:
+        at = market_context.get_account_type(market)
+        account_type = {'CASH': 'stock', 'FUTURES': 'futures', 'CRYPTO': 'crypto'}.get(at, 'stock')
+    proj = project_path or _project_path()
+    py = VENDOR_ENV[vendor]['py']
+    cls = vendor.capitalize() + 'Trader'          # rqalpha → RqalphaTrader（与 e2e 映射一致）
+    # 额外标量参数注入子进程 Namespace（unitrader paper 的 channel/match_mode/slip 等；
+    # 仅收 str/int/float/bool/None——复杂对象不跨进程传）
+    extra = {k: v for k, v in (kwargs or {}).items()
+             if isinstance(v, (str, int, float, bool)) or v is None}
+    runner = (
+        "import sys, argparse; sys.path.insert(0, {pkg!r}); sys.path.insert(0, {proj!r});"
+        "sys.path.insert(0, {proj!r} + '/data/cache');"
+        "from finhack.trader.{v}.{v}_trader import {cls};"
+        "ns = argparse.Namespace(vendor={v!r}, module='trader', action='run',"
+        " market={market!r}, freq={freq!r}, start_time={s!r}, end_time={e!r},"
+        " strategy={st!r}, cash={cash!r}, account_type={at!r}, project_path={proj!r},"
+        " benchmark=None, universe=None);"
+        "[setattr(ns, k, v) for k, v in {extra!r}.items()];"
+        "res = {cls}(args=ns).run();"
+        "print('[vendor-runner] done', type(res).__name__)"
+    ).format(pkg=_FINHACK_PKG, proj=proj, v=vendor, cls=cls, market=market, freq=freq,
+             s=start_date, e=end_date, st=strategy, cash=cash, at=account_type, extra=extra)
+    argv = [py, '-c', runner]
+
+    # vendor trader 落盘约定：os.path.join(project_path, 'backtest', f'{vendor}_results')
+    # （见各 <V>Trader.run；注意与 native pkl 的 data/backtest/ 不同级）
+    out_dir = os.path.join(proj, 'backtest', f'{vendor}_results')
+    _before = {p for p in _glob.glob(os.path.join(out_dir, '*__result.json'))}
+
+    if log_fn:
+        log_fn(f'[vendor:{vendor}] argv: {" ".join(argv)[:400]}')
+    env = dict(os.environ)
+    proc = subprocess.Popen(argv, cwd=proj, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if log_fn and line:
+                log_fn(line)
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise RuntimeError(f'vendor {vendor} 子进程超时（>{timeout}s）已被杀')
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if proc.returncode != 0:
+        raise RuntimeError(f'vendor {vendor} 子进程退出码 {proc.returncode}')
+
+    # 定位本次产物：新出现的 __result.json，或（覆盖写场景）mtime 最新的一个
+    after = _glob.glob(os.path.join(out_dir, '*__result.json'))
+    new = [p for p in after if p not in _before]
+    pool = new or after
+    if not pool:
+        raise RuntimeError(f'vendor {vendor} 运行完成但未找到 __result.json（目录 {out_dir}）')
+    latest = max(pool, key=os.path.getmtime)
+    prefix = latest[:-len('__result.json')]
+    if log_fn:
+        log_fn(f'[vendor:{vendor}] 结果前缀: {prefix}')
+    return {'prefix': prefix, 'returncode': proc.returncode, 'vendor': vendor}
 
 
 def run_pipeline(steps=('factor', 'analyze', 'train', 'trader'), market='cn_stock', freq='1d',

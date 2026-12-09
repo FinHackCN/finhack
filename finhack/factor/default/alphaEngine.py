@@ -5,6 +5,7 @@ import multiprocessing as mp
 from functools import partial
 
 import ast
+import contextlib
 import time
 import datetime
 import builtins
@@ -24,6 +25,66 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 from runtime.constant import *
 from finhack.factor.default.factorManager import factorManager
 import finhack.library.log as Log
+
+class FormulaEvalError(Exception):
+    """公式求值失败（语法错误/字段缺失/算子异常/非法参数）。
+
+    语义约定（替代旧行为：求值异常只打 debug 日志后静默返回空 Series，调用方无从感知）：
+    calc/_process_alpha_df 对求值失败 Log.error 后抛出本异常（链上原始异常），
+    调用方可捕获感知；批量链 computeAlpha 捕获后置 status='error' 记入结果。
+    既定"跳过"契约（公式含引擎不支持字段 indneutralize/cap 等）仍返回空结果并打警告，
+    与求值失败区分。"""
+
+
+# ============ 语法域隔离（M4-1：label DSL 防泄漏结构化）============
+# 两类语法的合法域在引擎层面物理分离：
+#   factor 域（默认）——因子表达式：绝不允许引用未来数据。负期 shift/delay 与
+#     fwd() 在解析期(_assert_factor_domain)与运行期(delay 守卫)双重拒绝；
+#   label 域——标签 DSL（finhack/factor/default/labelEngine.py）：负向引用仅经
+#     fwd()/entry/exit 锚合法，labelEngine 自有命名空间求值。
+# alphaEngine.calc 的 _domain='label' 仅供旧标签路径（labels.py 'mv' 既有公式）
+# 保留一个版本周期的旁路；因子生产链 computeAlpha/_process_alpha_df 无旁路参数。
+_CURRENT_DOMAIN = ['factor']   # 进程级当前域（multiprocessing worker 各自独立）
+
+
+@contextlib.contextmanager
+def _domain_scope(domain='factor'):
+    """临时切换公式求值语法域（factor/label），退出恢复。"""
+    old = _CURRENT_DOMAIN[0]
+    _CURRENT_DOMAIN[0] = domain
+    try:
+        yield
+    finally:
+        _CURRENT_DOMAIN[0] = old
+
+
+_FUTURE_REF_MSG = ("防泄漏语法隔离[M4-1]: 负向引用（shift/delay 负数期、fwd()）仅 label 域合法，"
+                   "因子表达式绝不能引用未来数据。标签 DSL 见 finhack/factor/default/labelEngine.py")
+
+
+def _assert_factor_domain(formula):
+    """因子域静态扫描：fwd() 调用与 shift/delay 负常数参数一律拒绝。
+
+    动态负数（窗口是表达式算出来的）由 delay() 运行期守卫兜底。"""
+    if re.search(r'\bfwd\s*\(', formula):
+        raise FormulaEvalError(_FUTURE_REF_MSG + f" [fwd 非因子域算子]: {str(formula)[:120]}")
+    try:
+        tree = ast.parse(formula)
+    except SyntaxError:
+        return   # 语法坏的交给后续 eval 原样报错
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id in ('shift', 'delay') and len(node.args) >= 2:
+            a = node.args[1]
+            neg = (isinstance(a, ast.UnaryOp) and isinstance(a.op, ast.USub)
+                   and isinstance(a.operand, ast.Constant)
+                   and isinstance(a.operand.value, (int, float)))
+            neg = neg or (isinstance(a, ast.Constant)
+                          and isinstance(a.value, (int, float)) and a.value < 0)
+            if neg:
+                raise FormulaEvalError(
+                    _FUTURE_REF_MSG + f" [shift/delay 负数期]: {str(formula)[:120]}")
+
 
 class RewriteNode(ast.NodeTransformer):
     def visit_IfExp(self, node):
@@ -191,8 +252,8 @@ def sqrt(x):
 def abs(x):  
     return np.absolute(x)
     
-def sin(x):  
-    return np.sign(x)
+def sin(x):
+    return np.sin(x)   # 【修复】原误写 np.sign（符号函数）——三角函数 sin，公式库当前零使用，防未来踩坑
     
 def cos(x):  
     return np.cos(x)
@@ -210,10 +271,16 @@ def where(c,t,f):
     return df['r']
         
 
-def sum(x,y=None):
-    if y==None:
-        return builtins.sum(x)
-    return ts_sum(x,y)
+def sum(x, y=None):
+    """WorldQuant sum(x, N)：按 code 滚动 N 期和（ts_sum 语义）。
+
+    单参形式不受支持：旧实现 `builtins.sum(x)` 是全列求和（对 Series 还会广播成
+    每行=全列和的常数列），与 WorldQuant 滚动语义不符且静默产出错值；缺窗口 N
+    一律抛 FormulaEvalError 让调用方感知。"""
+    if y is None:
+        raise FormulaEvalError(
+            "sum(x, N) 必须带滚动窗口 N（WorldQuant 滚动 N 期和语义）；单参 sum 不受支持")
+    return ts_sum(x, y)
 
 def ts_sum(df, window=10):
     window=int(window)
@@ -355,6 +422,16 @@ def shift(df, period=1):
 
     
 def delay(df, period=1):
+    # 【M4-1 防泄漏】运行期负期守卫：因子域 period<0 一律拒绝（前视泄漏）。
+    # 动态负数（窗口为表达式）在此兜底；静态负常数在 _assert_factor_domain 解析期拦截。
+    # label 域的负向引用走 labelEngine.fwd() 的显式 staging，不经本函数；
+    # 旧标签路径（labels.py 'mv'）经 calc(_domain='label') 旁路，保留一个版本周期。
+    try:
+        _p = int(period)
+    except (TypeError, ValueError):
+        _p = 1
+    if _p < 0 and _CURRENT_DOMAIN[0] != 'label':
+        raise FormulaEvalError(_FUTURE_REF_MSG + f" [delay 运行期负期 {period}]")
     df=df.groupby('code').shift(period)
     if len(df.index.names)==3:
         df=df.droplevel(1)
@@ -751,6 +828,36 @@ def minp(d):
         return d * 2 // 3
 
 
+# ============ 公式求值命名空间（防 Python 内建泄漏）============
+# 缺陷背景：eval 若继承调用帧命名空间，公式函数名在非本模块上下文（外部脚本、被
+# 重构/复制的求值点等）会解析到 Python 内建——builtins.sum(iterable, start) 的
+# "全列和 + start"标量语义使 sum($col,N) 静默产出错值（实测 sum(col,3)=全列和110+3=113），
+# builtins.min/max(Series, k) 直接抛 truth-value-ambiguous。统一改为：公式求值
+# 只见"本模块定义的 WorldQuant 算子表 + df + 常量"，__builtins__ 置空从根阻断。
+import inspect as _inspect
+
+def _build_operator_ns():
+    """收集本模块定义的全部函数作为算子表（sum/min/max/abs 等映射到 WorldQuant 语义，
+    _cmp_* 比较辅助与 ts_* 全量在内；不含 np/pd/builtins 等外部对象）。"""
+    ns = {}
+    for k, v in list(globals().items()):
+        if _inspect.isfunction(v) and getattr(v, '__module__', None) == __name__:
+            ns[k] = v
+    return ns
+
+_OPERATOR_NS = _build_operator_ns()
+
+_EVAL_GLOBALS = {'__builtins__': {}}   # 空内建：公式名解析绝不回落 Python 内建
+
+def _eval_formula(formula, df):
+    """在受控命名空间求值公式：可见集 = 算子表 + {'df': df} + 字面常量。
+    未知名（含所有 Python 内建名）抛 NameError，由调用方包成 FormulaEvalError。"""
+    ns = dict(_OPERATOR_NS)
+    ns['df'] = df
+    return eval(formula, _EVAL_GLOBALS, ns)
+
+
+
 class alphaEngine():   
 
     @staticmethod
@@ -1139,22 +1246,30 @@ class alphaEngine():
             if all_results:
                 final_result = pd.concat(all_results)
                 Log.logger.info(f"Alpha因子 {alpha_name} 全部区间完成: {len(all_results)} 个区间, 合并后数据量: {len(final_result)}, 总耗时: {computation_time:.2f} 秒")
-                return {"name": alpha_name, "result": final_result}
+                return {"name": alpha_name, "status": "ok", "result": final_result}
             else:
                 Log.logger.warning(f"Alpha因子 {alpha_name} 所有区间均无有效结果, 总耗时: {computation_time:.2f} 秒")
-                return {"name": alpha_name, "result": pd.DataFrame()}
+                return {"name": alpha_name, "status": "empty", "result": pd.DataFrame()}
 
         except Exception as e:
             Log.logger.error(f"计算Alpha因子 {alpha_item['name']} 失败: {str(e)}")
             Log.logger.error(f"Alpha项信息: {alpha_item}")
             Log.logger.error(f"计算参数: market={market}, freq={freq}, start_date={start_date}, end_date={end_date}")
             traceback.print_exc()
-            return {"name": alpha_item["name"], "result": pd.DataFrame()}
+            # status 契约（2026-11-01 兑现，此前仅返回空 DataFrame，消费方按 status 分类恒得 ok）：
+            # ok=有结果 / empty=全部区间无有效结果 / error=异常（error 为首行摘要，完整栈在上方日志）
+            return {"name": alpha_item["name"], "status": "error",
+                    "error": f"{type(e).__name__}: {str(e)[:300]}",
+                    "result": pd.DataFrame()}
 
     # ============ 单公式计算工具（供 factorMining 等复用）============
     @staticmethod
-    def _prep_formula(formula):
-        """公式预处理：语法转换 + alpha191 特殊字段展开 + 三元"""
+    def _prep_formula(formula, _domain='factor'):
+        """公式预处理：语法转换 + alpha191 特殊字段展开 + 三元 + 域防泄漏扫描。
+
+        _domain='factor'（默认）：末尾过 _assert_factor_domain——负向引用（shift/delay
+        负数期、fwd()）在解析期即拒绝（M4-1 语法域隔离）。_domain='label' 仅供
+        labelEngine/旧标签路径，跳过因子域扫描。"""
         formula = formula.replace("||", " | ").replace("&&", " & ").replace("^", " ** ").replace("\n", " ")
         # alpha191 #69 的 dtm/dbm 等（无 indicator 定义时的兜底展开）
         formula = formula.replace("$dtm", " ($open<=delay($open,1)?0:max(($high-$open),($open-delay($open,1)))) ")
@@ -1182,6 +1297,8 @@ class alphaEngine():
                 pass                              # 解析失败保持原样，交给 eval 原样报错
             for p, c in _ph.items():
                 formula = formula.replace(p, c)
+        if _domain == 'factor':
+            _assert_factor_domain(formula)
         return formula
 
     @staticmethod
@@ -1207,39 +1324,56 @@ class alphaEngine():
 
     @staticmethod
     def calc(formula='', df=pd.DataFrame(), name='alpha', save=False,
-             market='cn_stock', freq='1d', code_list=[], start_date='', end_date=''):
+             market='cn_stock', freq='1d', code_list=[], start_date='', end_date='',
+             _domain='factor'):
         """在给定 df 上计算单个 alpha 公式，返回结果 Series（索引 time,code）。
-        df 为空时自动 loadFactors；save=True 时落盘为因子。"""
-        try:
-            # 跳过当前引擎不支持的公式（依赖行业/市值/基准等外部数据）
-            for todo in ['indneutralize', 'cap', 'filter', 'self', 'banchmarkindex']:
-                if todo in formula:
-                    return pd.Series()
-            formula = alphaEngine._prep_formula(formula)
-            col_list = alphaEngine.get_col_list(formula)
-            if df is None or df.empty:
-                df = alphaEngine.get_df(formula=formula, code_list=code_list, market=market, freq=freq,
-                                        start_date=start_date, end_date=end_date)
-            if df is None or df.empty:
+        df 为空时自动 loadFactors；save=True 时落盘为因子。
+
+        _domain（M4-1 语法域隔离）：默认 'factor'——负向引用（shift/delay 负数期、
+        fwd()）解析期+运行期双重拒绝；'label' 仅供旧标签路径（labels.py 'mv'）
+        一个版本周期的旁路，因子生产链不可达。
+
+        失败语义（修正：原为求值异常只打 debug 日志后静默返回空 Series，调用方无从感知）：
+        - 公式含引擎不支持字段（indneutralize/cap/filter/self/banchmarkindex）→
+          Log.warning + 返回空 Series（既定跳过契约，与求值失败区分）；
+        - 无输入数据 → Log.warning + 返回空 Series；
+        - 缺字段 / 公式求值异常 / 单参 sum 等非法算子用法 / 负向引用 → Log.error + 抛 FormulaEvalError
+          （raise ... from 原始异常），调用方可捕获感知。"""
+        # 跳过当前引擎不支持的公式（依赖行业/市值/基准等外部数据）
+        for todo in ['indneutralize', 'cap', 'filter', 'self', 'banchmarkindex']:
+            if todo in formula:
+                Log.logger.warning(f"calc 跳过不支持的公式字段 [{todo}]: {str(formula)[:80]}")
                 return pd.Series()
-            for col in col_list:
-                clean = col[1:]
-                if clean not in df.columns:
-                    return pd.Series()
-                formula = formula.replace(col, f"df['{clean}']")
-                df[clean] = df[clean].astype(float)
-            res = eval(formula)
-            if isinstance(res, pd.DataFrame):
-                res = res.iloc[:, 0]
-            if not isinstance(res, pd.Series):
-                res = pd.Series(res, index=df.index)
-            if save and not res.empty:
-                res.name = name
-                factorManager.saveFactors(res.to_frame(name=name), [name], market, freq)
-            return res
-        except Exception as e:
-            Log.logger.debug(f"calc error: {formula} -> {e}")
+        formula = alphaEngine._prep_formula(formula, _domain=_domain)
+        col_list = alphaEngine.get_col_list(formula)
+        if df is None or df.empty:
+            df = alphaEngine.get_df(formula=formula, code_list=code_list, market=market, freq=freq,
+                                    start_date=start_date, end_date=end_date)
+        if df is None or df.empty:
+            Log.logger.warning(f"calc 无输入数据，返回空 Series: {str(formula)[:80]}")
             return pd.Series()
+        for col in col_list:
+            clean = col[1:]
+            if clean not in df.columns:
+                raise FormulaEvalError(
+                    f"calc 缺少字段 {clean}（可用列: {list(df.columns)[:20]}）: {str(formula)[:120]}")
+            formula = formula.replace(col, f"df['{clean}']")
+            df[clean] = df[clean].astype(float)
+        try:
+            with _domain_scope(_domain):
+                res = _eval_formula(formula, df)
+        except Exception as e:
+            Log.logger.error(f"calc 公式求值失败 [{name}]: {str(formula)[:200]} -> {type(e).__name__}: {e}")
+            raise FormulaEvalError(
+                f"公式求值失败 [{name}] {type(e).__name__}: {e} | 公式: {str(formula)[:200]}") from e
+        if isinstance(res, pd.DataFrame):
+            res = res.iloc[:, 0]
+        if not isinstance(res, pd.Series):
+            res = pd.Series(res, index=df.index)
+        if save and not res.empty:
+            res.name = name
+            factorManager.saveFactors(res.to_frame(name=name), [name], market, freq)
+        return res
 
     @staticmethod
     def _process_alpha_df(df, formula, alpha_name, range_start, range_end,
@@ -1253,15 +1387,41 @@ class alphaEngine():
             df = df[~df.index.duplicated(keep='last')]
         if df.empty:
             return None
+        # 【P0-B1 哨兵】同日多时间戳检测：横截面算子 groupby('time') 一旦同日多戳即分裂，
+        # rank(pct=True) 单元素组恒返回 0.5、因子信息静默归零。此处只告警不自动改写
+        # (自动归一会改变落盘时间戳语义、与存量因子库混戳)；治本在数据层时区归一
+        # (data.py::_normalize_kline_time + build_codebased_parquet 按市场 tz)。
+        try:
+            if isinstance(df.index, pd.MultiIndex) and 'time' in (df.index.names or []):
+                _ts = pd.Series(df.index.get_level_values('time'))
+                if pd.api.types.is_datetime64_any_dtype(_ts):
+                    _nuniq = _ts.groupby(_ts.dt.normalize()).nunique()
+                    _bad_days = _nuniq[_nuniq > 1]
+                    if not _bad_days.empty:
+                        Log.logger.error(
+                            f"[cross-section guard] {alpha_name}({market}/{freq}): "
+                            f"{len(_bad_days)} 个交易日存在多个时间戳，横截面算子(rank/scale)将失效! "
+                            f"样例: {[str(d.date()) for d in _bad_days.head(3).index]} "
+                            f"—— 检查数据源时区/DST(见 P0-B1 时区归一修复)")
+        except Exception:
+            pass
         try:
             cols = alphaEngine.get_col_list(formula)
             for col in cols:
                 clean = col[1:]
                 if clean not in df.columns:
+                    Log.logger.warning(f"{alpha_name} 缺字段 {clean}，跳过该区间（可字段: {list(df.columns)[:20]}）")
                     return None
                 formula = formula.replace(col, f"df['{clean}']")
                 df[clean] = df[clean].astype(float)
-            res = eval(formula)
+            try:
+                res = _eval_formula(formula, df)
+            except Exception as e:
+                Log.logger.error(f"_process_alpha_df 公式求值失败 [{alpha_name}]: {str(formula)[:200]} "
+                                 f"-> {type(e).__name__}: {e}")
+                traceback.print_exc()
+                raise FormulaEvalError(
+                    f"公式求值失败 [{alpha_name}] {type(e).__name__}: {e} | 公式: {str(formula)[:200]}") from e
             if isinstance(res, pd.DataFrame):
                 res = res.iloc[:, 0]
             if not isinstance(res, pd.Series):
@@ -1297,9 +1457,15 @@ class alphaEngine():
             try:
                 factorManager.saveFactors(result_df, [alpha_name], market, freq)
             except Exception as e:
-                Log.logger.error(f"_process_alpha_df save 失败: {e}")
+                Log.logger.error(f"_process_alpha_df save 失败 [{alpha_name}]: {e}")
+                traceback.print_exc()
+                raise FormulaEvalError(f"因子落盘失败 [{alpha_name}] {type(e).__name__}: {e}") from e
             return result_df
+        except FormulaEvalError:
+            raise                      # 求值/落盘失败向上抛（computeAlpha 记 status='error'）
         except Exception as e:
-            Log.logger.debug(f"_process_alpha_df error: {formula} -> {e}")
-            return None
+            Log.logger.error(f"_process_alpha_df error [{alpha_name}]: {str(formula)[:200]} -> {type(e).__name__}: {e}")
+            traceback.print_exc()
+            raise FormulaEvalError(
+                f"公式处理失败 [{alpha_name}] {type(e).__name__}: {e} | 公式: {str(formula)[:200]}") from e
         

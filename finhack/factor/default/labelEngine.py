@@ -367,11 +367,20 @@ def _compute(spec, df, params):
         raise LabelSpecError(f"label[{name}] formula 结果不是序列: {type(res)}")
     res = res.astype(float)
 
-    # 7) 对齐回输入 df 行序（getTrainData 直接 df['label']=... 赋值按索引对齐）
-    if res.index.equals(_df.index):
-        back = pd.MultiIndex.from_frame(df[['time', 'code']]) \
-            if 'time' in df.columns else _df.index
-        res = res.reindex(back)
+    # 7) 对齐回输入 df 行序（getTrainData 直接 df['label']=... 赋值按索引对齐）。
+    #    rank/cs_* 等 DSL 算子可能按组重排输出索引——与 _df.index 不等时旧逻辑
+    #    跳过对齐，RangeIndex 输入帧拿到 MultiIndex 序列 → setitem 炸
+    #    incompatible index（全市场 597 万行 rank_ret 实锤）。统一按 (time,code)
+    #    标签回写调用方行序，再位对位还原调用方索引。
+    if isinstance(df.index, pd.MultiIndex) and {'time', 'code'} <= set(df.index.names or []):
+        tgt = df.index
+        if not res.index.equals(tgt):
+            res = res.reindex(tgt)
+    else:
+        tgt = pd.MultiIndex.from_frame(df[['time', 'code']])
+        if not res.index.equals(tgt):
+            res = res.reindex(tgt)
+        res.index = df.index   # 行序已与 df 一致，位对位还原索引标签
     res.name = 'label'
     return res
 

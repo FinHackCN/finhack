@@ -24,13 +24,86 @@ import finhack.library.log as Log
 
 
 class indicatorEngine():
+    # 【数据源抽象】cn 系 1d csv 的 tushare 口径换算（手→股 ×100、千元→元 ×1000），
+    # 跨市场统一为 股/元 原生口径（vwap=amount/volume 直接正确，等价 setup_factors 的 ×10）。
+    UNIT_SCALE = {('cn_stock', '1d'): (100.0, 1000.0), ('cn_fund', '1d'): (100.0, 1000.0)}
+
+    @staticmethod
+    def _load_inputs(load_fields, module_type, code_list, market, freq, start_date, end_date):
+        """指标输入统一数据源（生成器）。【市场/频率适配核心】
+
+        ① 已入库频率（1d）：优先因子库 loadFactorsAuto（前复权口径、与 alpha 因子同源）；
+        ② 因子库无数据（1m 按需 / 未入库市场）→ get_klines 直读 K线并现场构造
+           vwap/returns，cn 系 1d 手/千元口径统一换算为 股/元——所有指标模块
+           拿到的 amount/volume/vwap 跨市场自洽，模块内无需再关心单位。"""
+        loaded_any = False
+        for df in factorManager.loadFactorsAuto(matrix_list=load_fields, vector_list=[],
+                                                code_list=code_list, market=market, freq=freq,
+                                                start_date=start_date, end_date=end_date):
+            if df is not None and not df.empty:
+                loaded_any = True
+                yield df
+        if loaded_any:
+            return
+        # 回退：get_klines 直读（1m 按需主路径；出口时区已归一）
+        from finhack.library.data import get_data_interface
+        import numpy as _np
+        di = get_data_interface()
+        codes = code_list
+        if not codes:
+            try:
+                codes = di.get_stock_list(market=market, use_cache=False)['code'].tolist()
+            except Exception:
+                codes = None
+        vs, ascale = indicatorEngine.UNIT_SCALE.get((market, freq), (1.0, 1.0))
+        blocks = [codes[i:i + 200] for i in range(0, len(codes), 200)] if codes else [None]
+        for blk in blocks:
+            try:
+                kl = di.get_klines(codes=blk, market=market, freq=freq,
+                                   start_date=start_date, end_date=end_date, use_cache=False)
+            except Exception as _e:
+                Log.logger.warning(f"_load_inputs get_klines 失败({market}/{freq}): {_e}")
+                continue
+            if kl is None or kl.empty:
+                continue
+            if not isinstance(kl.index, pd.MultiIndex):
+                kl = kl.reset_index().set_index(['time', 'code'])
+            kl = kl[~kl.index.duplicated(keep='last')].sort_index()
+            if vs != 1.0 and 'volume' in kl.columns:
+                kl['volume'] = kl['volume'].astype(float) * vs
+            if ascale != 1.0 and 'amount' in kl.columns:
+                kl['amount'] = kl['amount'].astype(float) * ascale
+            if 'amount' in kl.columns and 'volume' in kl.columns:
+                kl['vwap'] = kl['amount'] / kl['volume'].replace(0, _np.nan)
+            if 'close' in kl.columns:
+                kl['returns'] = kl.groupby(level='code')['close'].pct_change()
+            if load_fields:
+                keep = [c for c in load_fields if c in kl.columns]
+                kl = kl[keep]
+            if not kl.empty:
+                yield kl
+
     @lru_cache(None)
     def getIndicatorList(market,freq,task_list):
         """
         获取所有的指标列表
         """
         indicator_list = []
+        # 【市场适配】三个任务清单来源联合：市场专属(无 x 前缀兜底) + _common 通用库 + 市场专属(x 前缀)
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/indicatorlist/{market}/{freq}/"):
+            for file in files:
+                if file in task_list.split(','):
+                    with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
+                        lines = [line.strip() for line in f.readlines()]
+                        # 对于不包含'_'的指标，在尾部添加_0
+                        processed_lines = []
+                        for line in lines:
+                            if '_' not in line and line.strip() not in ['open', 'high', 'low', 'close', 'volume']:
+                                processed_lines.append(f"{line}_0")
+                            else:
+                                processed_lines.append(line)
+                        indicator_list.extend(processed_lines)
+        for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/indicatorlist/_common/x{freq}/"):
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
@@ -283,8 +356,22 @@ class indicatorEngine():
     def getIndicatorInfo(indicator_name,market,freq):
         indicator=indicator_name.split('_')
         indicator_filed=indicator[0]
-        path = INDICATORS_DIR+f"/{market}/x{freq}/"
-        for subfile in os.listdir(path):
+        # 【市场适配】市场专属目录 + _common 通用模块库联合扫描：
+        # 纯量价模块(ts_talib/basics/extend 等)放 _common/ 供所有市场共用，
+        # cn 特有模块(financial/volumeprice/mix_myfactors)只在本市场目录；
+        # 无专属目录的市场(us_stock 等)不再 FileNotFoundError 硬崩。
+        _seen = set()
+        subfiles = []
+        _cands = [INDICATORS_DIR+f"/{market}/x{freq}/", INDICATORS_DIR+f"/_common/x{freq}/"]
+        if freq != '1d':
+            _cands.append(INDICATORS_DIR + "/_common/x1d/")   # 模块频率无关：1m 按需回退 1d 模块库
+        for _p in _cands:
+            if os.path.isdir(_p):
+                for _f in sorted(os.listdir(_p)):
+                    if '__' not in _f and _f.endswith('.py') and _f not in _seen:
+                        _seen.add(_f)
+                        subfiles.append((_p, _f))
+        for _dir, subfile in subfiles:
             if not '__' in subfile:
                 indicators=subfile.split('.py')
                 indicators=indicators[0]
@@ -292,7 +379,7 @@ class indicatorEngine():
                 indicator_code=''
                 return_fileds=[]
                 find=False
-                with open(path+subfile) as filecontent:
+                with open(_dir+subfile) as filecontent:
                     for line in filecontent:
                         #提取当前函数名
                         if('def ' in line):
@@ -404,6 +491,7 @@ class indicatorEngine():
         if not indicator_list:
             Log.logger.warning("指标列表为空，无需计算")
             return
+        _ondemand_results = []   # 【按需模式】收集各区间结果
             
         try:
             Log.logger.info(f"开始计算指标: {indicator_list}")
@@ -431,8 +519,12 @@ class indicatorEngine():
             
             # 2. 加载指标计算函数
             try:
-                # 定义文件路径
+                # 定义文件路径（【市场适配】市场专属优先，缺失回退 _common 通用库；1m 回退 _common/x1d）
                 file_path = f"{INDICATORS_DIR}/{market}/x{freq}/{module_name}.py"
+                for _fb in (f"{INDICATORS_DIR}/_common/x{freq}/{module_name}.py",
+                            f"{INDICATORS_DIR}/_common/x1d/{module_name}.py"):
+                    if not os.path.exists(file_path) and os.path.exists(_fb):
+                        file_path = _fb
                 Log.logger.debug(f"尝试加载指标模块文件: {file_path}")
                 
                 # 使用importlib.util更精确地加载模块
@@ -459,7 +551,23 @@ class indicatorEngine():
             module_type = module_name.split('_')[0]  # mix, ts, cs等
             if module_type == 'basics':
                 module_type = 'ts'  # basics.py 的 vwap/returns 是 ts 类型（单 code 时序）
+            if module_type == 'extend':
+                # extend.py（PPSR 支撑阻力族/EMO 等）为逐票时序计算；2026-11-01 前落入
+                # 「未知指标类型」else 分支——us 链 890 次 ERROR、8 个名单指标
+                # （EMO_0/PPSR_0/PPR1-3_0/PPS1-3_0）全灭却 rc=0 收链（P0-0.3）。
+                module_type = 'ts'
+            if module_name in ('financial', 'volumeprice', 'member'):
+                # 无 mix_ 前缀的整帧 DB 对齐模块（AStock 财务/资金流/涨跌停）——2026-11-01
+                # 入库时实证落入「未知指标类型: financial」；按 mix 语义执行（E1 验证）。
+                module_type = 'mix'
             Log.logger.info(f"指标模块类型: {module_type}")
+            # 【市场适配】mix 型依赖市场基本面数据源(如 AStock 对齐财务/资金流)，
+            # 当前仅 cn_stock 有数据源——其他市场明确失败而非静默空产出
+            if module_type == "mix" and market not in ('cn_stock', 'cn_fund'):
+                Log.logger.error(
+                    f"mix 模块 {module_name} 依赖市场基本面数据源，暂不支持 {market}"
+                    f"（当前仅 cn_stock/cn_fund 接入 AStock）——跳过该指标组")
+                return None
             
             # 4. 使用timeSplit进行时间拆分
             time_ranges = factorManager.timeSplit(start_date, end_date, freq)
@@ -499,15 +607,11 @@ class indicatorEngine():
                 # 空依赖时加载 OHLCV 作为基准帧，而不是喂空帧（否则对齐结果恒空、静默无产出）。
                 load_fields = referenced_fields if referenced_fields else (
                     ['open', 'high', 'low', 'close', 'volume', 'amount'] if module_type == 'mix' else [])
-                for df_ref in factorManager.loadFactorsAuto(
-                        matrix_list=load_fields,
-                        vector_list=[],
-                        code_list=code_list,
-                        market=market,
-                        freq=freq,
-                        start_date=adjusted_start_date,  # 使用调整后的起始日期
-                        end_date=range_end
-                ):
+                # 【数据源抽象】优先因子库(1d 入库口径)；空则 get_klines 直读+单位统一
+                # (1m 按需/未入库市场主路径)——详见 _load_inputs
+                for df_ref in indicatorEngine._load_inputs(
+                        load_fields, module_type, code_list, market, freq,
+                        adjusted_start_date, range_end):
 
                     if df_ref.empty:
                         if module_type != "mix":
@@ -676,7 +780,9 @@ class indicatorEngine():
                                 if len(parts) > 1 and parts[-1] != '0':
                                     shift_value = int(parts[-1])
                                     Log.logger.debug(f"对列 {new_column_name} 执行shift操作，偏移量: {shift_value}")
-                                    result_df[new_column_name] = result_df[new_column_name].shift(shift_value)
+                                    # 【修复】按 code 分组 shift：原全表整体 shift 会把上一只票的
+                                    # 尾部值串进下一只票开头(跨票污染)——多票 concat 后必须分组。
+                                    result_df[new_column_name] = result_df.groupby('code')[new_column_name].shift(shift_value)
                             else:
                                 Log.logger.warning(f"计算结果中未找到预期的列: {factor_name}")
                                 Log.logger.warning(f"可用的列: {list(result_df.columns)}")
@@ -787,6 +893,8 @@ class indicatorEngine():
                             Log.logger.info("开始保存因子数据")
                             factorManager.saveFactors(result_df, indicator_list, market, freq)
                             Log.logger.info("因子数据保存完成")
+                        # 【按需模式】save=False 时收集结果供调用方使用（1m 实时计算零落盘）
+                        _ondemand_results.append(result_df)
                         
                         Log.logger.info(f"指标组 {indicator_list} 计算成功，最终数据量: {len(result_df)}")
                         if len(result_df) > 0:
@@ -799,7 +907,11 @@ class indicatorEngine():
             Log.logger.error(f"指标列表: {indicator_list}")
             Log.logger.error(f"计算参数: market={market}, freq={freq}, start_date={start_date}, end_date={end_date}")
             traceback.print_exc()
-
+        # 【按需模式】返回全部区间结果（save=True 时调用方可忽略；save=False 时为唯一产出）
+        try:
+            return pd.concat(_ondemand_results) if _ondemand_results else None
+        except NameError:
+            return None
 
     def computeIndicatorByCode():
         pass

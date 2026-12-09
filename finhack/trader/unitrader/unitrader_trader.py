@@ -32,16 +32,69 @@ class UnitraderTrader:
 
         ctx = VendorContext.from_args(self.args, vendor='unitrader')
         channel_name = getattr(self.args, 'channel', None) or 'paper'
+        # M8 撮合模式：legacy（默认，接口同构验证语义）| bar_replay（摩擦暴露）
+        match_mode = str(getattr(self.args, 'paper_match', None)
+                         or getattr(self.args, 'match_mode', None)
+                         or 'legacy').lower()
         base_dir = ctx.project_path
         print(f"[ut-trader] ctx: {ctx.market} {ctx.start_time}~{ctx.end_time} "
               f"freq={ctx.freq} strategy={ctx.strategy_name} cash={ctx.cash} "
-              f"channel={channel_name}", flush=True)
+              f"channel={channel_name} match={match_mode}", flush=True)
 
         channel = get_channel(channel_name)
-        channel.connect({'cash': ctx.cash})  # paper 生效；实盘通道此处校验凭证
+
+        # ---- M8-1b：paper 通道装配三张表账本（策略侧接口零改动）----
+        ledger = None
+        if channel_name == 'paper':
+            from finhack.trader.unitrader.paper_ledger import (
+                PaperLedger, make_run_id, paper_root)
+            run_id = getattr(self.args, 'run_id', None) or make_run_id(
+                ctx.market, ctx.strategy_name, ctx.freq, match_mode)
+            g = lambda k, d=None: getattr(self.args, k, d)
+            fees_switch = g('paper_fees', None)
+            chan_cfg = {
+                'cash': ctx.cash, 'match_mode': match_mode,
+                'slip_type': g('slip_type', 'pricerelated'),
+                'slip_value': float(g('slip_value', 0.001) or 0),
+                'vol_ratio': float(g('vol_ratio', 0.15) or 0.15),
+                'fees': {
+                    'enabled': (str(fees_switch).lower() == 'on'
+                                if fees_switch is not None
+                                else match_mode == 'bar_replay'),
+                    'commission': float(g('open_commission', 0.0003) or 0.0003),
+                    'min_commission': float(g('min_commission', 5.0) or 5.0),
+                    'stamp_tax': float(g('close_tax', 0.001) or 0.001),
+                },
+            }
+            channel.connect(chan_cfg)
+            ledger = PaperLedger(paper_root(base_dir), run_id, meta={
+                'channel': 'paper', 'match_mode': match_mode,
+                'ctx': {'market': ctx.market, 'freq': ctx.freq,
+                        'start_time': ctx.start_time, 'end_time': ctx.end_time,
+                        'strategy': ctx.strategy_name, 'cash': ctx.cash,
+                        'account_type': ctx.account_type,
+                        'project_path': base_dir},
+                'matching': {
+                    'slip_type': channel.slip_type, 'slip_value': channel.slip_value,
+                    'vol_ratio': channel.vol_ratio, 'fees': dict(channel.fees),
+                    'entry_price': ('next_day_bar_replay' if match_mode == 'bar_replay'
+                                    else 'same_day_close'),
+                },
+            })
+            channel.attach_ledger(ledger)
+        else:
+            if channel_name == 'http':
+                # M10-T4：HTTP 通道装配（服务地址/适配器从 CLI k=v 注入）
+                g = lambda k, d=None: getattr(self.args, k, d)
+                channel.connect({
+                    'base_url': g('ut_base_url', 'http://localhost:8000'),
+                    'adapter_id': g('ut_adapter_id', 'demo_test'),
+                    'cash': ctx.cash})
+            else:
+                channel.connect({'cash': ctx.cash})  # 实盘通道此处校验凭证
 
         host = UnitraderHost()
-        host.setup(ctx, channel)
+        host.setup(ctx, channel, ledger=ledger)
 
         strategy_path = os.path.join(base_dir, 'strategies', ctx.market,
                                      f"{ctx.strategy_name}.py")
@@ -74,6 +127,10 @@ class UnitraderTrader:
         out_dir = os.path.join(base_dir, 'backtest', 'unitrader_results')
         prefix = res.save(out_dir, name=f"{ctx.market}_{ctx.strategy_name}_{ctx.freq}")
         print(f"[ut-trader] 结果落盘: {prefix}__*", flush=True)
+        if ledger is not None:
+            ledger.finalize()
+            print(f"[PAPER] run_id={ledger.run_id}", flush=True)
+            print(f"[PAPER] 三张表目录: {ledger.dir}", flush=True)
         s = res.summary or {}
         print(f"[VERIFY-unitrader] channel={channel_name} "
               f"total_return={s.get('total_return')}% "

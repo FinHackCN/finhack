@@ -152,9 +152,11 @@ class factorAnalyzer():
         # 分析引擎为日频口径（IC/IR/Sharpe/forward return 全按"天"算）。
         # 1m 数据进 analys 会被 groupby(code,date).first() 降采样到日，结果等同 1d 而非分钟级，
         # 入库会把口径错误的记录写进 factors_analysis（freq 字段标 1m，实际是日频口径）→ 误导。
-        # 故 1m 一律拒绝入库，避免"混乱"。
-        if freq == '1m':
-            Log.logger.warning(f'analys: {factor_name} freq=1m 不支持分析（引擎日频口径，1m 会降采样），跳过入库')
+        # 【P1-B14】改为日频口径白名单：原 `if freq == '1m'` 精确匹配，5m/15m/60m/1h 会
+        # 溜进来被 groupby(code,date).first() 降采样，再以错误的 freq 标签写库。
+        if freq not in ('1d', '1w'):
+            Log.logger.warning(f'analys: {factor_name} freq={freq} 不支持分析（引擎日频口径，'
+                               f'分钟/小时级会被降采样造成口径错误），跳过入库')
             return False
         try:
             hashstr = f"{factor_name}-{days}-{source}-{market}-{freq}-{start_date}:{end_date}#{formula}"
@@ -196,6 +198,9 @@ class factorAnalyzer():
             for _pc in ('open', 'close'):
                 if _pc in df.columns:
                     df[_pc] = df[_pc].where(df[_pc] > 0)
+            # 【M4-2】覆盖度口径捕获（清洗前：dropna 后 notna 恒 True→恒 1，不可用）
+            _cov_total = len(df)
+            _cov_valid = int(df[factor_name].notna().sum()) if _cov_total else 0
             df = df.dropna(subset=[factor_name, 'close', 'open'])
 
             desc = df[factor_name].describe()
@@ -205,9 +210,31 @@ class factorAnalyzer():
                 return False
 
             IC_list, IR_list, Sharpe_list = [], [], []
+            # 【P1-B4 断洞守卫】gap1 = 相邻行日历日间隔；> _GAP_TOL_DAYS 视为断洞(退市/断供/
+            # 长停牌，如 hk 2025-06~2026-01 断供 16 个月)。洞落在 [T+1, T+day] 窗口内时，
+            # shift 会跨洞取值——"1 天前瞻收益"实为数月收益(hk 断洞日实测 13.9%)，整体置 NaN。
+            # 容忍度 15 天 > A 股春节最长 ~11 天日历间隔，不误伤；crypto 7x24 无长洞天然不受影响。
+            _GAP_TOL_DAYS = 15
+
             for day in days:
-                df['return'] = df.groupby(c_col, group_keys=False).apply(
-                    lambda x: x['close'].shift(-day) / x['open'].shift(-1))
+                def _fwd_ret(g, _day=day):
+                    # ret[T]=close[T+day]/open[T+1]，持有期 [T, T+day]。_hole[i]=True 表示
+                    # 行 i 是洞左端(行 i→i+1 日历间隔 >15 天)。ret[T] 失效 ⇔ 洞左端落在
+                    # [T, T+day-1] 内(含 T 自身——T 本身贴着洞，持有期跨洞)。
+                    ret = g['close'].shift(-_day) / g['open'].shift(-1)
+                    try:
+                        _gt = pd.Series(g.index.get_level_values(t_col))
+                        _gap1 = (_gt.shift(-1) - _gt).dt.days
+                        _hole = (_gap1 > _GAP_TOL_DAYS).fillna(False)
+                        _hole.index = g.index
+                        _bad = pd.Series(False, index=g.index)
+                        for _k in range(0, _day):
+                            _bad |= _hole.shift(-_k).fillna(False)
+                        ret[_bad] = np.nan
+                    except Exception:
+                        pass
+                    return ret
+                df['return'] = df.groupby(c_col, group_keys=False).apply(_fwd_ret)
                 # return 层再清一次 inf（前视窗口跨行取脏 open 的残留）
                 df['return'] = df['return'].replace([np.inf, -np.inf], np.nan)
                 df_tmp = df.dropna(subset=['return']).copy()
@@ -226,7 +253,19 @@ class factorAnalyzer():
             max_sharpe = np.max(Sharpe_list) if Sharpe_list else 0
             score = abs(IC) * 10 + (abs(IR) if not pd.isna(IR) else 0) + abs(max_sharpe)
 
-            msg = f"factor_name:{factor_name},IC={IC},IR={IR},Sharpe={max_sharpe},score={score}"
+            # 【M4-2】评价四件套补全：换手（lag-1 rank 自相关口径，与 factor_detail
+            # 同源）+ 覆盖度（清洗前非缺失占比——dropna 后算会恒为 1，必须在清洗前口径）
+            try:
+                coverage = float(_cov_valid / _cov_total) if _cov_total else 0.0
+            except Exception:
+                coverage = 0.0
+            try:
+                turnover = float(factorAnalyzer._turnover(df, factor_name, t_col=t_col, c_col=c_col))
+            except Exception:
+                turnover = 0.0
+
+            msg = (f"factor_name:{factor_name},IC={IC},IR={IR},Sharpe={max_sharpe},score={score},"
+                   f"coverage={coverage:.4f},turnover={turnover:.4f}")
             Log.logger.info((formula + "\n" + msg) if formula else msg)
 
             if pd.isna(score):
@@ -235,22 +274,43 @@ class factorAnalyzer():
             row = {'factor_name': factor_name, 'days': str(days), 'source': source,
                    'start_date': start_date, 'end_date': end_date, 'formula': formula,
                    'IC': str(IC), 'IR': str(IR), 'Sharpe': str(max_sharpe), 'score': str(score), 'hash': md5,
-                   'market': market, 'freq': freq}
+                   'market': market, 'freq': freq,
+                   'coverage': str(round(coverage, 6)), 'turnover': str(round(turnover, 6))}
             if table:
+                # 【M4-2】列存在性幂等保障（SHOW COLUMNS 先查，避免每日跑批 ALTER 重复列 ERROR 刷屏）
+                try:
+                    _cols_df = _db_select(f"SHOW COLUMNS FROM `finhack`.`{table}`", 'finhack')
+                    _cols = set(_cols_df['Field']) if _cols_df is not None and not _cols_df.empty else set()
+                except Exception:
+                    _cols = {'coverage', 'turnover'}   # 查失败时不再 ALTER（保守：两列均已在本轮确认存在）
+                for _col, _ddl in (('coverage', "`coverage` DOUBLE DEFAULT NULL COMMENT '非缺失占比[M4-2]'"),
+                                   ('turnover', "`turnover` DOUBLE DEFAULT NULL COMMENT 'lag-1 rank自相关[M4-2]'")):
+                    if _col not in _cols:
+                        _db_exec(f"ALTER TABLE `finhack`.`{table}` ADD COLUMN {_ddl}", 'finhack')
+                # nan→NULL 归一：MySQL 不认 Python nan 字面量（Unknown column 'nan'——
+                # 既有 bug：IR=nan 因子 INSERT 必败走 parquet fallback）
+                def _num(x):
+                    try:
+                        return 'NULL' if pd.isna(x) else str(x)
+                    except (TypeError, ValueError):
+                        return str(x)
                 if (has is not None) and (not has.empty) and replace:
                     _db_exec(f"DELETE FROM `finhack`.`{table}` WHERE `hash`='{md5}'", 'finhack')
                 insert_sql = (
                     f"INSERT INTO `finhack`.`{table}`(`factor_name`,`days`,`source`,`start_date`,"
-                    f"`end_date`,`formula`,`IC`,`IR`,`Sharpe`,`score`,`hash`,`market`,`freq`) VALUES ("
+                    f"`end_date`,`formula`,`IC`,`IR`,`Sharpe`,`score`,`hash`,`market`,`freq`,"
+                    f"`coverage`,`turnover`) VALUES ("
                     f"'{row['factor_name']}','{row['days']}','{row['source']}','{row['start_date']}',"
-                    f"'{row['end_date']}','{row['formula']}',{row['IC']},{row['IR']},{row['Sharpe']},"
-                    f"{row['score']},'{row['hash']}','{row['market']}','{row['freq']}')")
+                    f"'{row['end_date']}','{row['formula']}',{_num(IC)},{_num(IR)},{_num(max_sharpe)},"
+                    f"{_num(score)},'{row['hash']}','{row['market']}','{row['freq']}',"
+                    f"{_num(coverage)},{_num(turnover)})")
                 ok = _db_exec(insert_sql, 'finhack')
                 if not ok:
                     pd.DataFrame([row]).to_parquet(
                         os.path.join(_analysis_parquet_path(market), f"{factor_name}_{md5}.parquet"))
 
-            return factor_name, IC, IR, max_sharpe, score
+            # 【M4-2】尾部追加 coverage/turnover（factorMining 消费 r[4]=score 不变，向后兼容）
+            return factor_name, IC, IR, max_sharpe, score, coverage, turnover
 
         except Exception as e:
             if not ignore_error:

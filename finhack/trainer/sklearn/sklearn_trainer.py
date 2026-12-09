@@ -122,30 +122,52 @@ class SklearnTrainer(Trainer):
 
     def start_train(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                     end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
-                    param={}, loss='mse', filter_name='', replace=False, algorithm='ridge'):
-        """algorithm 由 functional.train 按 model_type 传入。返回 {'model_id','cached'}。"""
+                    param={}, loss='mse', filter_name='', replace=False, algorithm='ridge', processors=None,
+                    code_list=None):
+        """algorithm 由 functional.train 按 model_type 传入。返回 {'model_id','cached','run_id'}。
+        processors（M5-D）：特征预处理链，与 lgb 版同语义。"""
         print(f"start train [{algorithm}]: loss={loss}")
         param_str = json.dumps(param, sort_keys=True) if isinstance(param, dict) else str(param)
         # hash 含算法名：同参数不同算法 = 不同模型
         hashstr = f"{market}-{freq}" + start_date + "-" + valid_date + "-" + end_date + "-" + \
                   ",".join(matrix_list) + ",".join(vector_list) + "," + label + "," + str(shift) + \
                   f",[{algorithm}]," + param_str + "," + str(loss) + filter_name
+        # processors 非空才追加（旧 hash 兼容，与 lgb 版同规则）
+        proc_str = json.dumps(processors, sort_keys=True, default=str) if processors else ''
+        if proc_str:
+            hashstr += ",proc:" + proc_str
+        if code_list:
+            hashstr += ",cl:%d" % len(set(code_list))
         md5 = hashlib.md5(hashstr.encode('utf-8')).hexdigest()
+
+        from finhack.trainer import recorder
+        recorder.ensure_tables()
 
         has = DB.select_to_df('select * from auto_train where hash="%s"' % md5, 'finhack')
         if has is not None and not has.empty and not replace:
             print(f"命中已有模型 {md5}（参数未变，跳过训练；需重训传 replace=True）")
-            return {'model_id': md5, 'cached': True}
+            return {'model_id': md5, 'cached': True, 'run_id': None}
 
-        x_train, y_train, x_valid, y_valid, df_pred, data_path = self.getTrainData(
-            market=market, freq=freq, start_date=start_date, valid_date=valid_date,
-            end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
-            label=label, shift=shift, filter_name=filter_name)
-        if x_train is None:
-            raise ValueError('训练数据为空：检查特征因子名/日期区间/市场数据是否存在')
+        run_cfg = {'market': market, 'freq': freq, 'start_date': start_date, 'valid_date': valid_date,
+                   'end_date': end_date, 'matrix_list': matrix_list, 'vector_list': vector_list,
+                   'label': label, 'shift': shift, 'param': param, 'loss': loss,
+                   'filter_name': filter_name, 'processors': processors, 'algorithm': algorithm}
+        run_id = recorder.new_run(run_type='single', model_id=md5, algorithm=algorithm,
+                                  market=market, freq=freq, config=run_cfg)
+        try:
+            x_train, y_train, x_valid, y_valid, df_pred, data_path = self.getTrainData(
+                market=market, freq=freq, start_date=start_date, valid_date=valid_date,
+                end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
+                label=label, shift=shift, filter_name=filter_name, processors=processors,
+                code_list=code_list)
+            if x_train is None:
+                raise ValueError('训练数据为空：检查特征因子名/日期区间/市场数据是否存在')
 
-        self.train(x_train, y_train, x_valid, y_valid, data_path, md5, algorithm, param, loss)
-        self.pred(df_pred, data_path, md5, market, freq, algorithm, save=True)
+            self.train(x_train, y_train, x_valid, y_valid, data_path, md5, algorithm, param, loss)
+            self.pred(df_pred, data_path, md5, market, freq, algorithm, save=True)
+        except Exception:
+            recorder.finish_run(run_id, status='error')
+            raise
 
         features = ','.join(matrix_list + vector_list)
         insert_sql = ("INSERT INTO auto_train (start_date, valid_date, end_date, features, label, "
@@ -161,8 +183,10 @@ class SklearnTrainer(Trainer):
                 DB.exec(insert_sql, 'finhack')
         except Exception as ex:
             print("auto_train 入库降级: " + str(ex))
+        recorder.sync_model_row(md5, run_id=run_id, config=run_cfg, code_ver=recorder.code_version())
         self.score(md5, market, freq, algorithm)
-        return {'model_id': md5, 'cached': False}
+        recorder.finish_run(run_id, status='ok')
+        return {'model_id': md5, 'cached': False, 'run_id': run_id}
 
     def train(self, x_train, y_train, x_valid, y_valid, data_path=DATA_DIR, md5='test',
               algorithm='ridge', param={}, loss='mse'):

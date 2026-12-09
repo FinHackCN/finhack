@@ -105,6 +105,21 @@ class ExecutionChannel(ABC):
     def on_event(self, kind: str, payload: Dict[str, Any]) -> None:
         """默认空实现；宿主运行期注入回调。"""
 
+    # ---- 日/bar 回放钩子（M8：宿主回放泵驱动；默认空实现，实盘通道由
+    #      真实行情/时间泵对应调用，策略侧接口不变）----
+    def on_clock(self, dt) -> None:
+        """宿主时钟推进（调度任务执行前设置，供通道时间戳留痕）。"""
+
+    def on_day_start(self, date) -> None:
+        """回放日开始（bar_replay 撮合的日界）。"""
+
+    def on_bar(self, symbol: str, bar_time, open_: float, high: float,
+               low: float, close: float, volume: float) -> None:
+        """宿主回放单根 bar（bar_replay 撮合驱动；默认退化为最新价快照）。"""
+
+    def on_day_end(self, date) -> None:
+        """回放日结束（未成交 DAY 单的日终处理）。"""
+
 
 class _StubChannel(ExecutionChannel):
     """实盘通道接口占位：接口签名已定型，SDK 未装/凭证未配即抛错。"""
@@ -166,9 +181,18 @@ class IbkrChannel(_StubChannel):
 class PaperChannel(ExecutionChannel):
     """paper 模拟通道——与实盘通道同接口，成交按回放行情模拟。
 
-    撮合语义（对账公共交集口径）：市价单当日收盘价成交、无限量约束、
-    零费用、无 T+1（差异进 compare 白名单）。账本本地维护，收ostro
-    成交流/权益曲线由宿主回收为 VendorResult。
+    撮合模式（connect config: match_mode）：
+      legacy     当日已知收盘价立即成交、零费用、无滑点/量比/T+1（接口
+                 同构验证语义；对账差异进 compare 白名单）。
+      bar_replay M8-3 摩擦暴露：T 日下单 → T+1 起逐 bar 回放撮合；
+                 市价单 bar 开盘价成交、限价单按 bar 高低价判定触达；
+                 单 bar 量比上限（vol_ratio，默认 0.15 与回测同参）部分成交；
+                 撮合时资金/持仓不足按可用量截量（0 则撤单）；日终未成交撤单；
+                 滑点/费用与回测同源（slippage.apply_slippage 同公式同参数）。
+
+    三张表留痕（M8-1b）：attach_ledger 后，订单状态迁移/成交在撮合处埋点
+    写 orders/fills/snapshots（data/paper/{run_id}/），策略侧接口零改动。
+    schema 见 finhack/docs/模拟盘三张表schema.md。
     """
 
     name = 'paper'
@@ -183,14 +207,85 @@ class PaperChannel(ExecutionChannel):
         self._order_seq = 0
         self._cb: Optional[Callable] = None
         self._last_price: Dict[str, float] = {}
+        # ---- M8：撮合模式与参数（connect 注入）----
+        self.match_mode = 'legacy'
+        self.slip_type = 'none'
+        self.slip_value = 0.0
+        self.vol_ratio = 0.15
+        self.fees: Dict[str, Any] = {'enabled': False, 'commission': 0.0003,
+                                     'min_commission': 5.0, 'stamp_tax': 0.001}
+        self.ledger = None            # PaperLedger（attach 后启用留痕）
+        self._current_day = None      # bar_replay 日界（date）
+        self._clock = None            # 宿主时钟（下单时间戳）
 
     # ---- 连接与订阅（paper：本地即连接）----
     def connect(self, config: Dict[str, Any]) -> None:
         if config.get('cash'):
             self.cash = self.available = float(config['cash'])
+        self.match_mode = str(config.get('match_mode', 'legacy')).lower()
+        self.vol_ratio = float(config.get('vol_ratio', self.vol_ratio))
+        if self.match_mode == 'bar_replay':
+            # 滑点/费用与回测同参同源：默认 pricerelated 0.001
+            # （= trade_center._apply_slippage 引擎默认），费用默认开启
+            # （佣金万3最低5元 + 卖出印花税千1，与 trader.conf 同参）
+            self.slip_type = str(config.get('slip_type', 'pricerelated'))
+            self.slip_value = float(config.get('slip_value', 0.001))
+            fees = dict(config.get('fees') or {})
+            fees_enabled = bool(fees.pop('enabled', True))
+            self.fees.update(fees)
+            self.fees['enabled'] = fees_enabled
+        else:
+            # legacy 保持零摩擦语义（可显式开费用，供对账实验）
+            fees = dict(config.get('fees') or {})
+            fees_enabled = bool(fees.pop('enabled', False))
+            self.fees.update(fees)
+            self.fees['enabled'] = fees_enabled
+
+    def attach_ledger(self, ledger) -> None:
+        """挂载三张表账本（UnitraderTrader 装配；策略无感知）。"""
+        self.ledger = ledger
 
     def subscribe_market(self, codes, freq='1d') -> None:
-        pass  # 数据由宿主回放推送（on_bar_price）
+        pass  # 数据由宿主回放推送（on_bar_price / on_bar）
+
+    # ---- 内部工具 ----
+    def _now_iso(self) -> str:
+        if self._clock is not None:
+            try:
+                return str(self._clock)
+            except Exception:
+                pass
+        from datetime import datetime
+        return datetime.now().isoformat(timespec='seconds')
+
+    def _ledger_order(self, o: Dict[str, Any]) -> None:
+        if self.ledger is None:
+            return
+        sub_day = o.get('submit_day')
+        eligible = sub_day  # legacy=下单日可撮合；bar_replay 由 date>submit_day 判定（即次一交易日）
+        n = sum(1 for f in self.fills if f.get('order_id') == o.get('order_id'))
+        self.ledger.record_order({
+            'order_id': o.get('order_id'),
+            'client_order_id': o.get('client_order_id'),
+            'symbol': o.get('symbol'), 'side': o.get('side'),
+            'side_raw': o.get('side_raw'), 'position_effect': o.get('position_effect'),
+            'order_type': o.get('order_type'), 'price': o.get('limit_price'),
+            'volume': o.get('volume'), 'filled_volume': o.get('filled_volume') or 0.0,
+            'avg_fill_price': o.get('avg_fill_price') or 0.0,
+            'status': o.get('status'), 'reason': o.get('reason'),
+            'ts_submit': o.get('ts_submit'), 'ts_first_fill': o.get('ts_first_fill'),
+            'ts_update': o.get('ts_update'), 'eligible_date': eligible,
+            'n_fills': n,
+        })
+
+    def _fees_of(self, amount: float, side_u: str) -> tuple:
+        """费用（与回测同参：佣金双边 min 5 元、印花税卖出千1）。"""
+        if not self.fees.get('enabled'):
+            return 0.0, 0.0
+        comm = max(amount * float(self.fees.get('commission', 0.0003)),
+                   float(self.fees.get('min_commission', 5.0)))
+        tax = amount * float(self.fees.get('stamp_tax', 0.001)) if side_u == 'SELL' else 0.0
+        return round(comm, 2), round(tax, 2)
 
     # ---- 交易 ----
     def place_order(self, symbol: str, side: str, volume: float,
@@ -202,6 +297,7 @@ class PaperChannel(ExecutionChannel):
         # finhack 四值 side → unitrader 正交分解归一（SHORT_OPEN→SELL+OPEN 等）。
         # paper 为股票语义：SHORT_OPEN 归一为 SELL 后走持仓校验（无券拒单），
         # 与「无融券的实盘账户」同语义；期货空仓账本待期货通道实装。
+        side_raw = str(getattr(side, 'value', side)).upper()
         side_u, pe = map_side(side)
         if position_effect is not None:
             pe = str(getattr(position_effect, 'value', position_effect)).upper()
@@ -212,43 +308,64 @@ class PaperChannel(ExecutionChannel):
         if vol <= 0:
             return None
         px = float(price) if price else self._last_price.get(symbol, 0.0)
-        if px <= 0:
-            return None  # 无行情快照（与实盘「行情未就绪拒单」同语义）
+        ts = self._now_iso()
+        sub_day = str(self._current_day) if self._current_day is not None else ts[:10]
         self._order_seq += 1
         oid = client_order_id or f"ut-{self._order_seq:06d}"
         if oid in self.orders:
             self._order_seq += 1
             oid = f"ut-{self._order_seq:06d}"  # 幂等键冲突时退自生成（不覆盖既有单）
-        cost = px * vol
-        # 前端校验：买入需资金、卖出需持仓（与实盘通道一致）
+
+        def _order(status: str, reason=None, limit_px=None) -> Dict[str, Any]:
+            return {'order_id': oid, 'symbol': symbol, 'side': side_u,
+                    'side_raw': side_raw, 'volume': vol, 'limit_price': limit_px,
+                    'status': status, 'position_effect': pe, 'order_type': ot,
+                    'client_order_id': client_order_id, 'reason': reason,
+                    'filled_volume': 0.0, 'avg_fill_price': 0.0,
+                    'ts_submit': ts, 'ts_update': ts, 'submit_day': sub_day}
+
+        # 前端校验（与实盘通道一致）：市价单需行情快照估值、限价单需价
+        if px <= 0:
+            o = _order('REJECTED', '无行情快照', limit_px=float(price) if price else None)
+            self.orders[oid] = o
+            self._ledger_order(o)
+            return oid
         base = symbol.split('_')[0]
-        if side_u == 'BUY' and cost > self.available + 1e-9:
-            self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
-                                'volume': vol, 'price': px, 'status': 'REJECTED',
-                                'position_effect': pe, 'order_type': ot,
-                                'client_order_id': client_order_id,
-                                'reason': '资金不足'}
+        if side_u == 'BUY' and px * vol > self.available + 1e-9:
+            o = _order('REJECTED', '资金不足', limit_px=float(price) if price else None)
+            self.orders[oid] = o
+            self._ledger_order(o)
             return oid
         if side_u == 'SELL':
             pos = self.positions.get(base)
             if not pos or pos['available'] < vol - 1e-9:
-                self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
-                                    'volume': vol, 'price': px, 'status': 'REJECTED',
-                                    'position_effect': pe, 'order_type': ot,
-                                    'client_order_id': client_order_id,
-                                    'reason': '持仓不足'}
+                o = _order('REJECTED', '持仓不足', limit_px=float(price) if price else None)
+                self.orders[oid] = o
+                self._ledger_order(o)
                 return oid
-        self.orders[oid] = {'order_id': oid, 'symbol': symbol, 'side': side_u,
-                            'volume': vol, 'price': px, 'status': 'FILLED',
-                            'position_effect': pe, 'order_type': ot,
-                            'client_order_id': client_order_id}
-        self._settle(oid, symbol, side_u, vol, px)
+
+        if self.match_mode == 'bar_replay':
+            # T 日下单 → PENDING，T+1 起逐 bar 撮合（摩擦暴露语义）
+            o = _order('PENDING', limit_px=float(price) if price else None)
+            self.orders[oid] = o
+            self._ledger_order(o)
+            return oid
+
+        # legacy：当日已知收盘价立即成交（既有接口同构验证语义）
+        o = _order('FILLED', limit_px=float(price) if price else None)
+        self.orders[oid] = o
+        self._fill_one(o, base, vol, px, ts=None, bar_time=None,
+                       assumption='legacy_close_v1', px_raw=px,
+                       liquidity_capped=False)
         return oid
 
     def cancel_order(self, order_id: str) -> bool:
         o = self.orders.get(order_id)
-        if o and o['status'] in ('PENDING', 'NEW'):
+        if o and o['status'] in ('PENDING', 'NEW', 'PARTIALLY_FILLED'):
             o['status'] = 'CANCELLED'
+            o['reason'] = o.get('reason') or '策略撤单'
+            o['ts_update'] = self._now_iso()
+            self._ledger_order(o)
             return True
         return False
 
@@ -265,8 +382,11 @@ class PaperChannel(ExecutionChannel):
                 'total': self.cash + self.market_value}
 
     # ---- 回放驱动（宿主调用）----
+    def on_clock(self, dt) -> None:
+        self._clock = dt
+
     def on_bar_price(self, symbol: str, price: float) -> None:
-        """宿主回放行情：更新最新价快照 + 持仓市值。"""
+        """宿主回放收盘价（legacy 驱动）：更新快照价 + 持仓市值。"""
         self._last_price[symbol] = float(price)
         base = symbol.split('_')[0]
         pos = self.positions.get(base)
@@ -274,26 +394,178 @@ class PaperChannel(ExecutionChannel):
             pos['last_price'] = float(price)
         self._mark()
 
-    def _settle(self, oid: str, symbol: str, side: str, vol: float, px: float) -> None:
+    def on_day_start(self, date) -> None:
+        self._current_day = date
+
+    def on_bar(self, symbol: str, bar_time, open_: float, high: float,
+               low: float, close: float, volume: float) -> None:
+        """宿主回放单根 bar：更新快照价；bar_replay 下逐单撮合。"""
+        self._last_price[symbol] = float(close)
+        if self._clock is None or (bar_time is not None and str(bar_time) > str(self._clock)):
+            self._clock = bar_time  # bar 推进时钟（撮合时间戳用 bar_time）
         base = symbol.split('_')[0]
+        pos = self.positions.get(base)
+        if pos:
+            pos['last_price'] = float(close)
+        if self.match_mode == 'bar_replay':
+            d = self._current_day
+            for oid in list(self.orders.keys()):
+                o = self.orders[oid]
+                if o['status'] not in ('PENDING', 'PARTIALLY_FILLED'):
+                    continue
+                if o['symbol'] != symbol:
+                    continue
+                sub = o.get('submit_day')
+                if d is None or (sub and str(d) <= str(sub)):
+                    continue  # 当日所下订单，次一交易日方可撮合（防未来函数）
+                self._match_against_bar(o, base, bar_time, float(open_),
+                                        float(high), float(low), float(close),
+                                        float(volume or 0))
+        self._mark()
+
+    def on_day_end(self, date) -> None:
+        """日终：bar_replay 下撤销已到撮合期但未成交完的 DAY 单。"""
+        if self.match_mode != 'bar_replay':
+            return
+        for oid in list(self.orders.keys()):
+            o = self.orders[oid]
+            if o['status'] not in ('PENDING', 'PARTIALLY_FILLED'):
+                continue
+            sub = o.get('submit_day')
+            if sub and str(date) > str(sub):
+                o['status'] = 'CANCELLED'
+                o['reason'] = '日终未成交'
+                o['ts_update'] = self._now_iso()
+                self._ledger_order(o)
+
+    # ---- bar_replay 撮合（M8-3a）----
+    def _match_against_bar(self, o: Dict[str, Any], base: str, bar_time,
+                           open_: float, high: float, low: float,
+                           close: float, volume: float) -> None:
+        remaining = float(o['volume']) - float(o.get('filled_volume') or 0)
+        if remaining <= 1e-9:
+            return
+        side_u = o['side']
+        px_raw = None
+        assumption = None
+        if volume <= 0:
+            return  # 停牌/无成交 bar：挂单继续等（真实摩擦）
+        if o['order_type'] == 'MARKET':
+            px_raw, assumption = open_, 'bar_open_v1'
+        else:
+            lim = float(o.get('limit_price') or 0)
+            if lim <= 0:
+                return
+            if side_u == 'BUY':
+                if open_ <= lim:
+                    px_raw, assumption = open_, 'bar_limit_touch_v1'
+                elif low <= lim:
+                    px_raw, assumption = lim, 'bar_limit_touch_v1'
+            else:  # SELL
+                if open_ >= lim:
+                    px_raw, assumption = open_, 'bar_limit_touch_v1'
+                elif high >= lim:
+                    px_raw, assumption = lim, 'bar_limit_touch_v1'
+            if px_raw is None:
+                return  # 限价未触达，继续挂
+        from finhack.trader.unitrader.slippage import apply_slippage
+        price = apply_slippage(px_raw, side_u, self.slip_type, self.slip_value)
+        # 量比上限（与回测 max_fill_ratio=0.15 同参）
+        cap = volume * self.vol_ratio
+        fill_vol = min(remaining, cap)
+        liquidity_capped = fill_vol < remaining - 1e-9
+        # 撮合时资金/持仓硬约束：按可用量截量，0 则撤单（真实废单摩擦）
+        if side_u == 'BUY':
+            fill_vol = min(fill_vol, float(self._affordable_volume(price)))
+            if fill_vol <= 0:
+                o['status'], o['reason'] = 'CANCELLED', '撮合时资金不足'
+                o['ts_update'] = self._now_iso()
+                self._ledger_order(o)
+                return
+        else:
+            pos = self.positions.get(base)
+            avail = float(pos['available']) if pos else 0.0
+            if fill_vol > avail:
+                fill_vol = avail
+                if fill_vol <= 0:
+                    o['status'], o['reason'] = 'CANCELLED', '撮合时持仓不足'
+                    o['ts_update'] = self._now_iso()
+                    self._ledger_order(o)
+                    return
+        self._fill_one(o, base, fill_vol, price, ts=None, bar_time=bar_time,
+                       assumption=assumption, px_raw=px_raw,
+                       liquidity_capped=liquidity_capped)
+
+    def _affordable_volume(self, price: float) -> int:
+        """可用资金在含费用约束下可买的最大数量（费用不穿透现金）。
+
+        佣金 max(金额×费率, 最低佣金) 使成本非线性——比例收缩迭代收敛
+        （每轮至少乘以 avail/need，60 轮内必收敛；股数场景量级小，足够快）。
+        """
+        if price <= 0:
+            return 0
+        vol = int(self.available / price)
+        for _ in range(60):
+            if vol <= 0:
+                return 0
+            comm, tax = self._fees_of(price * vol, 'BUY')
+            need = price * vol + comm + tax
+            if need <= self.available + 1e-9:
+                return vol
+            shrink = max(0.0, self.available) / need
+            vol = int(vol * shrink) if shrink > 0 else 0
+        return 0
+
+    # ---- 成交执行（legacy/bar_replay 共用；埋点在撮合处）----
+    def _fill_one(self, o: Dict[str, Any], base: str, vol: float, px: float,
+                  ts=None, bar_time=None, assumption: str = 'legacy_close_v1',
+                  px_raw: Optional[float] = None,
+                  liquidity_capped: bool = False) -> None:
+        from finhack.trader.unitrader.slippage import slip_bps
+        side_u = o['side']
+        commission, tax = self._fees_of(px * vol, side_u)
         pos = self.positions.setdefault(
-            base, {'volume': 0.0, 'available': 0.0, 'cost_price': 0.0, 'last_price': px})
-        if side == 'BUY':
+            base, {'volume': 0.0, 'available': 0.0, 'cost_price': 0.0,
+                   'last_price': px})
+        if side_u == 'BUY':
             avg = ((pos['cost_price'] * pos['volume'] + px * vol)
                    / (pos['volume'] + vol)) if pos['volume'] + vol else px
             pos['cost_price'] = avg
             pos['volume'] += vol
             pos['available'] += vol
-            self.cash -= px * vol
-            self.available -= px * vol
+            self.cash -= px * vol + commission + tax
         else:
             pos['volume'] -= vol
             pos['available'] -= vol
-            self.cash += px * vol
-            self.available += px * vol
-        self.fills.append({'order_id': oid, 'symbol': base, 'side': side,
-                           'price': px, 'volume': vol,
-                           'commission': 0.0, 'tax': 0.0})
+            self.cash += px * vol - commission - tax
+        self.available = self.cash  # paper 无冻结语义（T+1 差异进对账白名单）
+        # ---- 订单状态推进 ----
+        o['filled_volume'] = float(o.get('filled_volume') or 0) + vol
+        prev_amt = float(o.get('avg_fill_price') or 0) * (o['filled_volume'] - vol)
+        o['avg_fill_price'] = round((prev_amt + px * vol) / o['filled_volume'], 6)
+        o['status'] = 'FILLED' if o['filled_volume'] >= o['volume'] - 1e-9 \
+            else 'PARTIALLY_FILLED'
+        o['ts_update'] = ts or (str(bar_time) if bar_time is not None
+                                else self._now_iso())
+        if not o.get('ts_first_fill'):
+            o['ts_first_fill'] = o['ts_update']
+        # ---- fills 留痕（含撮合假设标记，M8-3b）----
+        n_prev = sum(1 for f in self.fills if f.get('order_id') == o['order_id'])
+        fill = {'fill_id': f"{o['order_id']}#{n_prev + 1}",
+                'order_id': o['order_id'], 'symbol': base, 'side': side_u,
+                'price': round(px, 6), 'volume': vol,
+                'commission': commission, 'tax': tax,
+                'ts': o['ts_update'],
+                'bar_time': str(bar_time) if bar_time is not None else None,
+                'px_raw': round(float(px_raw), 6) if px_raw is not None else round(px, 6),
+                'slip_bps': round(slip_bps(px_raw if px_raw is not None else px, px), 3),
+                'assumption': assumption,
+                'liquidity_capped': liquidity_capped,
+                'unfilled_remaining': max(0.0, o['volume'] - o['filled_volume'])}
+        self.fills.append(fill)
+        if self.ledger is not None:
+            self.ledger.record_fill(dict(fill))
+            self._ledger_order(o)
         self._mark()
 
     def _mark(self) -> None:
@@ -305,6 +577,28 @@ class PaperChannel(ExecutionChannel):
 # ============================================================
 # unitrader HTTP 通道：直连 unitrader 服务 REST API（方案 B，2026-10-29 实测落地）
 # ============================================================
+
+class OrderTimeoutError(RuntimeError):
+    """下单读超时（请求可能已这达服务端，成交状态未知）——禁止盲目重发。
+
+    执行器收到后必须走查单对账：按 client_order_id 查 query_by_client_order_id，
+    NOT_FOUND 才可安全重发（新幂等键）；FOUND 则纳入后续对账。杜绝「信号已发、
+    订单状态未知」的悬空态（M10-T2 失败路径之一）。"""
+
+    def __init__(self, message, client_order_id=None, last_error=None):
+        super().__init__(message)
+        self.client_order_id = client_order_id
+        self.last_error = last_error
+
+
+class RiskLimitRejected(RuntimeError):
+    """unitrader 事前风控拒单（422 + risk_code=RISK_*）—— finhack 侧按码分支处置。"""
+
+    def __init__(self, message, risk_code=None, detail=None):
+        super().__init__(message)
+        self.risk_code = risk_code
+        self.detail = detail or {}
+
 
 class UnitraderHTTPChannel(ExecutionChannel):
     """直连 unitrader 服务（http://host:port）的实盘/模拟执行通道。
@@ -319,18 +613,39 @@ class UnitraderHTTPChannel(ExecutionChannel):
       过滤器在交易所侧拒单（错误透传）
     - 代理/连接由 unitrader 服务侧负责（binance 链路 socks5h 间歇性 40%
       成功率需服务侧重试 ≥10 次——adapter_retry 配置）
+
+    M10-T1 强化（2026-11-04）：
+    - 重试策略：连接失败（请求未这达）指数退避重试；读超时【不重试】抛
+      OrderTimeoutError（状态未知，盲重发=重复订单风险）；5xx 重试 1 次；
+      4xx 不重试（风控 422 解析 risk_code 抛 RiskLimitRejected）。
+    - 幂等键：未显式提供 client_order_id 时自动生成
+      {idem_prefix}-{YYYYMMDD}-{seq:04d}，可追溯。
+    - 本地订单簿 self.orders（client_order_id → 回执）：refresh_orders()
+      从服务端回填状态；get_trades() 拉成交；get_risk_config() 拉限额镜像
+      （执行器预校验双保险）。
     """
 
     name = 'http'
 
     def __init__(self, base_url: str = 'http://localhost:8000',
-                 adapter_id: str = '', timeout: float = 15.0):
+                 adapter_id: str = '', timeout: float = 15.0,
+                 idem_prefix: str = 'fh',
+                 connect_retries: int = 3,
+                 server5xx_retries: int = 1):
         import requests
         self._requests = requests
         self.base_url = base_url.rstrip('/')
         self.adapter_id = adapter_id
         self.timeout = timeout
+        self.idem_prefix = idem_prefix
+        self.connect_retries = max(1, int(connect_retries))
+        self.server5xx_retries = max(0, int(server5xx_retries))
         self._cb: Optional[Callable] = None
+        # 本地订单簿（幂等键 → 下单回执；执行器与 host 对账用）
+        self.orders: Dict[str, Dict[str, Any]] = {}
+        self._idem_seq = 0
+        self._idem_day: Optional[str] = None
+        self._last_price: Dict[str, float] = {}  # 回放参考价快照
 
     # ---- 连接与订阅 ----
     def connect(self, config: Dict[str, Any]) -> None:
@@ -354,6 +669,50 @@ class UnitraderHTTPChannel(ExecutionChannel):
         pass  # 行情回放走 finhack 数据底座（Mode C：unitrader 只做执行域）
 
     # ---- 交易 ----
+    def next_client_order_id(self) -> str:
+        """自动幂等键：{prefix}-{YYYYMMDD}-{seq}（跨日重置序号）。"""
+        import datetime as _dt
+        today = _dt.date.today().strftime('%Y%m%d')
+        if self._idem_day != today:
+            self._idem_day = today
+            self._idem_seq = 0
+        self._idem_seq += 1
+        return f"{self.idem_prefix}-{today}-{self._idem_seq:04d}"
+
+    def _post_order(self, body: Dict[str, Any]):
+        """下单 HTTP 调用（重试/异常分类详见类 docstring）。"""
+        import time as _time
+        url = f"{self.base_url}/api/v1/orders"
+        conn_left = self.connect_retries
+        srv5xx_left = self.server5xx_retries
+        delay = 1.0
+        while True:
+            try:
+                r = self._requests.post(url, json=body, timeout=self.timeout)
+            except self._requests.exceptions.ConnectionError as e:
+                # 请求未这达服务端——重发安全
+                if conn_left > 0:
+                    conn_left -= 1
+                    _time.sleep(delay)
+                    delay = min(delay * 2, 8.0)
+                    continue
+                raise ConnectionError(
+                    f"[ut-http] 服务不可达（重试 {self.connect_retries} 次后放弃）: "
+                    f"{self.base_url}") from e
+            except self._requests.exceptions.Timeout as e:
+                # 读超时：请求可能已达，状态未知——不重试，交执行器查单对账
+                raise OrderTimeoutError(
+                    f"[ut-http] 下单读超时（>{self.timeout}s，状态未知，勿盲重发；"
+                    f"请按 client_order_id={body.get('client_order_id')} 查单对账）",
+                    client_order_id=body.get('client_order_id'), last_error=e)
+            if r.status_code >= 500:
+                if srv5xx_left > 0:
+                    srv5xx_left -= 1
+                    _time.sleep(delay)
+                    continue
+                raise RuntimeError(f"[ut-http] 服务端错误 {r.status_code}: {r.text[:200]}")
+            return r
+
     def place_order(self, symbol: str, side: str, volume: float,
                     price: Optional[float] = None,
                     order_type: str = 'MARKET',
@@ -366,22 +725,33 @@ class UnitraderHTTPChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'
+        coid = client_order_id or self.next_client_order_id()
         body = {'adapter_id': self.adapter_id, 'symbol': symbol,
                 'side': side_u, 'order_type': ot,
-                'volume': float(abs(volume))}
+                'volume': float(abs(volume)), 'client_order_id': coid}
         if price is not None:
             body['price'] = float(price)
         if pe:
             body['position_effect'] = pe
-        if client_order_id:
-            body['client_order_id'] = client_order_id
-        r = self._requests.post(f"{self.base_url}/api/v1/orders",
-                                json=body, timeout=self.timeout)
+        r = self._post_order(body)
         data = r.json() if r.headers.get('content-type', '').startswith('application/json') else {}
         if r.status_code != 200 or data.get('error_code'):
+            risk_code = data.get('risk_code')
+            if r.status_code == 422 or risk_code:
+                # 事前风控拒单：结构化码透传（执行器按码分支处置）
+                raise RiskLimitRejected(
+                    f"[ut-http] 风控拒单 {risk_code}: "
+                    f"{data.get('error_message') or r.text[:200]}",
+                    risk_code=risk_code, detail=data)
             # 交易所/服务侧错误透传（含 NOTIONAL/LOT_SIZE 过滤器拒单）
             raise RuntimeError(f"[ut-http] 下单失败: {data.get('error_details') or r.text[:200]}")
         oid = data.get('order_id')
+        import time as _t
+        self.orders[coid] = {'client_order_id': coid, 'order_id': oid,
+                             'symbol': symbol, 'side': side_u,
+                             'volume': float(abs(volume)), 'price': price,
+                             'status': data.get('status') or 'SUBMITTED',
+                             'order_type': ot, 'ts': _t.time()}
         if self._cb:
             self._cb('on_order_update', data)
         return oid
@@ -440,6 +810,59 @@ class UnitraderHTTPChannel(ExecutionChannel):
     def on_event(self, kind: str, payload: Dict[str, Any]) -> None:
         if self._cb:
             self._cb(kind, payload)
+
+    # ---- M10-T1/T2 新增：订单簿回填与成交拉取（执行器/对账用） ----
+    def refresh_orders(self) -> List[Dict[str, Any]]:
+        """拉当日全部订单，回填本地订单簿（order_id 关联）。"""
+        r = self._requests.get(
+            f"{self.base_url}/api/v1/accounts/{self.adapter_id}/orders",
+            params={'limit': 200}, timeout=self.timeout)
+        r.raise_for_status()
+        out = r.json().get('orders', [])
+        by_oid = {str(o.get('order_id')): o for o in out}
+        for rec in self.orders.values():
+            srv = by_oid.get(str(rec.get('order_id')))
+            if srv:
+                rec['status'] = srv.get('status') or rec.get('status')
+                rec['filled_volume'] = srv.get('filled_volume')
+                rec['avg_fill_price'] = srv.get('avg_fill_price') or 0.0
+        return out
+
+    def query_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """按幂等键查服务端订单（OrderTimeoutError 后的查单对账路径）。"""
+        for o in self.refresh_orders():
+            if str(o.get('client_order_id')) == str(client_order_id):
+                return o
+        return None
+
+    def get_trades(self, limit: int = 200) -> List[Dict[str, Any]]:
+        """拉当日成交（host 构建 VendorResult.trades_df 用）。"""
+        r = self._requests.get(
+            f"{self.base_url}/api/v1/accounts/{self.adapter_id}/trades",
+            params={'limit': limit}, timeout=self.timeout)
+        r.raise_for_status()
+        return r.json().get('trades', [])
+
+    # 风控限额镜像（finhack 侧预校验双保险，M10-T3 配套）
+    def get_risk_config(self) -> Optional[Dict[str, Any]]:
+        """拉服务端当前生效限额；服务不可达返回 None（预校验降级跳过）。"""
+        try:
+            r = self._requests.get(f"{self.base_url}/api/v1/risk/config",
+                                   timeout=min(self.timeout, 8.0))
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            return None
+
+    # ---- 回放驱动兼容（宿主 legacy 泵每 bar 调用；HTTP 通道不本地撮合，
+    #      仅记录参考价快照供策略/执行器取 limit 参考与行情展示）----
+    def on_bar_price(self, symbol: str, price: float) -> None:
+        """宿主回放收盘价：记录参考价（市价单估价/三态对账口径）。"""
+        self._last_price[str(symbol)] = float(price)
+
+    @property
+    def last_prices(self) -> Dict[str, float]:
+        return dict(getattr(self, '_last_price', None) or {})
 
 
 # 通道注册表（--vendor=unitrader channel=<name>）

@@ -41,18 +41,24 @@ class Trainer:
 
     def getTrainData(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                      end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
-                     filter_name='', dropna=False, norm=False, pred_date=""):
+                     filter_name='', dropna=False, norm=False, pred_date="", fill_zero=False,
+                     processors=None, code_list=None):
         data_path = DATA_DIR
         if pred_date == "":
             end_year = int(end_date[:4]) + 3
             pred_date = str(end_year) + end_date[4:]
-        df = factorManager.loadFactors(market=market, freq=freq,
+        df = factorManager.loadFactors(market=market, freq=freq, code_list=code_list or None,
                                         matrix_list=matrix_list + ['open', 'close', 'high', 'low'],
                                         vector_list=vector_list, start_date=start_date, end_date=pred_date)
         if df is None or df.empty:
             return None, None, None, None, pd.DataFrame(), data_path
         # ffill 按 code 分组：某股票的 NaN 不能被另一只股票的值填充（原 reset_index+sort_values('time').ffill() 跨股票污染）
-        df = df.groupby(level='code').ffill().fillna(0).reset_index()
+        # 【P1-B6】缺失默认保留 NaN：原 fillna(0) 会把"上市前/停牌/因子缺失"洗成中性值 0，
+        # LightGBM 原生支持 NaN 缺失方向学习；SklearnTrainer.train()/pred() 内部已有
+        # inf→NaN→0 兜底，不受影响。需要旧行为传 fill_zero=True。
+        df = df.groupby(level='code').ffill().reset_index()
+        if fill_zero:
+            df = df.fillna(0)
 
         # 过滤器（项目级 strategies/filters.py）
         if filter_name != '':
@@ -63,16 +69,17 @@ class Trainer:
             except Exception as e:
                 print(f"filter {filter_name} 加载失败(跳过): {e}")
 
-        # 标签 Y：未来收益
-        if label == 'abs':
-            df['label'] = df.groupby('code', group_keys=False).apply(
-                lambda x: x['close'].shift(-1 * shift) / x['open'].shift(-1))
-        elif label == 'mv':
-            from finhack.factor.default.alphaEngine import alphaEngine
-            formula = ("mean(shift($close,%s),%s)/mean(shift($close,%s),%s)/shift($open,1)+1"
-                       % (str(-1 * shift), str(shift - 1), str(-1 * shift), str(shift - 1)))
-            df_tmp = df.set_index(['time', 'code'])[['open', 'close']]
-            df['label'] = alphaEngine.calc(formula=formula, df=df_tmp, market=market, freq=freq)
+        # 特征预处理链（M5-D）：全部为无状态截面型/前向型处理器，对整帧一次性执行——
+        # train/valid/pred 三段变换口径天然一致（逐日截面独立或仅用历史），无时点泄漏。
+        # 放在标签构造前：标签用原始价格计算不受影响。
+        if processors:
+            from finhack.trainer.processors import run_processors
+            feat_cols = [c for c in (matrix_list + vector_list) if c in df.columns]
+            df = run_processors(df, feat_cols, processors)
+
+        # 标签 Y（M5-E 标签注册表：'abs'/'mv' 为原内置语义迁出，新标签免改框架）
+        from finhack.trainer.labels import get_label_fn
+        df['label'] = get_label_fn(label)(df, shift, market, freq)
 
         df = df[df['high'] != df['low']]  # 剔除一字板
         if 'high' not in matrix_list and 'high' in df.columns:
@@ -86,12 +93,25 @@ class Trainer:
         df_valid = df[(df.time_str >= valid_date) & (df.time_str < end_date)]
         df_pred = df[df.time_str >= end_date]
 
-        # embargo：train/valid 段末尾丢弃 shift 行——label(T)=close(T+shift)/open(T+1) 的窗口
-        # 越过段边界用到下一段价格，造成信息泄漏（train 尾部标签看得到 valid，valid 尾部看得到 pred）
-        if shift and len(df_train) > shift:
-            df_train = df_train.iloc[:-shift]
-        if shift and len(df_valid) > shift:
-            df_valid = df_valid.iloc[:-shift]
+        # embargo：train/valid 段末尾丢弃 shift 个交易日——label(T)=close(T+shift)/open(T+1)
+        # 的窗口越过段边界用到下一段价格，造成信息泄漏（train 尾部标签看得到 valid，valid 尾部看得到 pred）。
+        # 【P1-B5 修正】原 iloc[:-shift] 按"明细行"切：df 是 (time,code) 混排明细，shift=10 只删
+        # 10 行(不足 1 个交易日截面)，防泄漏实质失效；改为按唯一交易日丢尾部 shift 天(整截面丢弃)。
+        if shift:
+            def _drop_tail_days(seg):
+                if seg is None or seg.empty:
+                    return seg
+                if pd.api.types.is_datetime64_any_dtype(seg['time']):
+                    _days = sorted(pd.Series(seg['time'].dt.normalize().unique()))
+                else:
+                    _days = sorted(seg['time_str'].unique())  # YYYYMMDD 字符串同样字典有序
+                if len(_days) > shift:
+                    _cut = _days[-shift]
+                    _keep_col = 'time' if pd.api.types.is_datetime64_any_dtype(seg['time']) else 'time_str'
+                    return seg[seg[_keep_col] < _cut]
+                return seg
+            df_train = _drop_tail_days(df_train)
+            df_valid = _drop_tail_days(df_valid)
 
         # label 清洗：NaN（尾部 shift 行）/ inf（open 被 fillna(0)）不进训练集
         df_train = df_train.replace({'label': [np.inf, -np.inf]}, np.nan).dropna(subset=['label'])

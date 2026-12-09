@@ -270,6 +270,10 @@ _STRATEGY_API_METHODS = [
     'close_long', 'sell_all_stocks',
     'set_benchmark', 'set_option', 'set_order_cost', 'set_slippage',
     'set_funding_rate',
+    # M10-T2：目标持仓执行域高层 API（unitrader host 提供——内部走
+    # ReconcileExecutor；native/其他 vendor 缺号进 capability_gaps，
+    # 策略侧 getattr 探测后走逐单 fallback，通道无关）
+    'reconcile_positions',
 ]
 
 
@@ -321,5 +325,8 @@ def capability_matrix(vendor: str) -> Dict[str, bool]:
         'zipline':    dict(modify=False, partial_fill=True,  liquidity=True,  t_plus_1=True,  next_bar_open=True),
         'lean':       dict(modify=True,  partial_fill=True,  liquidity=False, t_plus_1=False, next_bar_open=True),
         'freqtrade':  dict(modify=False, partial_fill=False, liquidity=False, t_plus_1=False, next_bar_open=True),
+        # unitrader paper：bar_replay 上限语义（T+1 逐 bar、量比部分成交、fees 可开）；
+        # legacy 模式为当日收盘零摩擦（实际语义随 match_mode 记入 meta.fill_semantics）
+        'unitrader':  dict(modify=False, partial_fill=True,  liquidity=True,  t_plus_1=True,  next_bar_open=True),
     }
     return m.get(vendor, dict())

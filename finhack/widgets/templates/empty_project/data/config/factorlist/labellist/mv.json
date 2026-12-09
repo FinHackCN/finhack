@@ -1,0 +1,8 @@
+{
+  "name": "mv",
+  "decision_t": "T",
+  "entry_t": "T+1",
+  "exit_t": "T+shift",
+  "formula": "mean(fwd($close,shift),shift-1)/mean(fwd($close,shift),shift-1)/delay($open,1)+1",
+  "desc": "均值波动比（与旧内置 mv 等价，含原式 X/X 段口径）"
+}

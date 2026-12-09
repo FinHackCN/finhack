@@ -1,0 +1,8 @@
+{
+  "name": "rank_ret",
+  "decision_t": "T",
+  "entry_t": "T+1",
+  "exit_t": "T+shift",
+  "formula": "rank($exit_close/$entry_open)",
+  "desc": "未来 shift 日收益的截面排名（pct 0~1）：学排名不学幅度"
+}
