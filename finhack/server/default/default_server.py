@@ -1,6 +1,7 @@
 from runtime.constant import *
 import runtime.global_var as global_var
 from finhack.core.loader.class_loader import ClassLoader
+from finhack.library.utils import Utils
 import threading
 import json
 import os
@@ -23,6 +24,19 @@ class DefaultServer:
 
         root_directory = REPORTS_DIR
 
+        # 【2026-12-09 开箱即用修复】dashboard 页面（dashboard.html + static/）原来只存在于生产项目的
+        # data/reports/ 里，框架自带的模板没有——新建项目 finhack server run 后打开 /dashboard 是 404。
+        # 现在框架内置一份（finhack/widgets/dashboard/），项目里没有时回退到它；项目里有的仍优先用项目的。
+        framework_web = os.path.join(Utils.get_framework_path(), 'widgets', 'dashboard')
+
+        def _web_file(*parts):
+            """按「项目 reports → 框架内置」的顺序找一个 Web 资源文件，返回 (目录, 相对路径) 或 None。"""
+            rel = os.path.join(*parts)
+            for root in (root_directory, framework_web):
+                if root and os.path.isfile(os.path.join(root, rel)):
+                    return root, rel
+            return None
+
         # 挂载 REST API（finhack dashboard 用：/api/markets /api/factors /api/run/* 等）
         try:
             from finhack.server.default.api import api_bp
@@ -33,8 +47,28 @@ class DefaultServer:
 
         @app.route('/dashboard')
         def dashboard():
-            """finhack 量化全流程 Dashboard（Vue3 + ECharts SPA）"""
-            return send_from_directory(root_directory, 'dashboard.html')
+            """finhack 量化全流程 Dashboard（Vue3 + ECharts SPA）
+            no-cache：HTML 每次重取（部署新版后浏览器不再用旧缓存——S2 时代实测
+            缓存旧版导致 mount 空渲染白屏且难排查）；静态 js/css 自身带版本哈希可缓存。"""
+            found = _web_file('dashboard.html')
+            if not found:
+                return ("未找到 dashboard 页面：项目 data/reports/dashboard.html 与框架内置副本都不存在。"
+                        "请确认安装完整（finhack/widgets/dashboard/）。"), 404
+            resp = send_from_directory(found[0], found[1])
+            resp.headers['Cache-Control'] = 'no-cache, must-revalidate'
+            return resp
+
+        # /static/<file>：项目 reports/static 优先，没有再用框架内置的（Flask 自带的 static 视图只会找项目目录）
+        def static_with_fallback(filename):
+            if os.path.isfile(os.path.join(root_directory, 'static', filename)) or \
+                    not os.path.isfile(os.path.join(framework_web, 'static', filename)):
+                # 走 Flask 自己的静态文件处理（只找项目的 static 文件夹；找不到给 404）。
+                # 【2026-12-09 23:23 重启前预检发现】不能去调 app.view_functions['static']：Flask 3.1 里它是个
+                # 只收关键字参数的 lambda，按位置传参会 TypeError → 项目里有的静态文件全部 500、dashboard 白屏。
+                return app.send_static_file(filename)
+            return send_from_directory(os.path.join(framework_web, 'static'), filename)
+
+        app.view_functions['static'] = static_with_fallback
 
         # @app.route('/<path:path>')
         # def static_proxy(path):

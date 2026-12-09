@@ -800,3 +800,84 @@ class TestTemplateMatchesDockerSh:
         assert m and tuple(map(int, m.group(1).split('.'))) >= (3, 10)
         assert not re.search(r'^\s*RUN\s+.*pip install finhack\s*$', dockerfile, re.M)   # PyPI 是旧包
         assert 'finhack/' not in _read(os.path.join(ROOT, '.dockerignore')).split()   # 源码要进镜像
+
+
+# ---------------------------------------------------------------------------
+# finhack server 的 /dashboard、/static 回退（2026-12-09 23:23 重启 dashboard 前预检发现）
+# ---------------------------------------------------------------------------
+
+class TestServerWebFallback:
+    """/dashboard 与 /static/<file> 按「项目 data/reports → 框架内置 finhack/widgets/dashboard」查找。
+
+    预检实测：生产项目自己的静态文件（/static/vue.global.js）全部 500——「项目优先」分支当时去调
+    app.view_functions['static']，而 Flask 3.1 里那是个只收关键字参数的 lambda，按位置传参就 TypeError。
+    全新环境走查时新建项目没有 static 目录，这条分支从没被触发；这里是它的回归。
+    """
+
+    @pytest.fixture
+    def web(self, monkeypatch, tmp_path):
+        import flask
+        import finhack.library.utils as U
+        import finhack.server.default.default_server as ds
+        proj = tmp_path / 'proj' / 'data' / 'reports'
+        fw_web = tmp_path / 'framework' / 'widgets' / 'dashboard'
+        for base in (proj, fw_web):
+            (base / 'static').mkdir(parents=True)
+        (proj / 'dashboard.html').write_text('<html>project dashboard</html>', encoding='utf-8')
+        (fw_web / 'dashboard.html').write_text('<html>framework dashboard</html>', encoding='utf-8')
+        (proj / 'static' / 'both.js').write_text('project', encoding='utf-8')
+        (proj / 'static' / 'proj_only.js').write_text('project-only', encoding='utf-8')
+        (fw_web / 'static' / 'both.js').write_text('framework', encoding='utf-8')
+        (fw_web / 'static' / 'fw_only.js').write_text('framework-only', encoding='utf-8')
+        # 不 import 真实 api 模块（会连数据库）；拦住 Flask.run 只留下 app 对象
+        fake_api = types.ModuleType('finhack.server.default.api')
+        fake_api.api_bp = flask.Blueprint('api', 'finhack')
+        monkeypatch.setitem(sys.modules, 'finhack.server.default.api', fake_api)
+        monkeypatch.setattr(ds, 'REPORTS_DIR', str(proj) + '/', raising=False)
+        monkeypatch.setattr(U.Utils, 'get_framework_path', lambda: str(tmp_path / 'framework'))
+        seen = {}
+        monkeypatch.setattr(flask.Flask, 'run', lambda self, *a, **k: seen.setdefault('app', self))
+        ds.DefaultServer(types.SimpleNamespace(host='127.0.0.1', port=5057)).run()
+        return seen['app'].test_client(), proj, fw_web
+
+    def test_static_project_first(self, web):
+        """项目里有的静态文件必须 200 且是项目的版本（预检时这里是 500）。"""
+        client, proj, fw_web = web
+        r = client.get('/static/both.js')
+        assert r.status_code == 200 and r.get_data() == b'project'
+        r = client.get('/static/proj_only.js')
+        assert r.status_code == 200 and r.get_data() == b'project-only'
+
+    def test_static_falls_back_to_framework(self, web):
+        client, proj, fw_web = web
+        r = client.get('/static/fw_only.js')
+        assert r.status_code == 200 and r.get_data() == b'framework-only'
+
+    def test_static_subdirectory_fallback(self, web):
+        """带子目录的路径（如 monaco/vs/loader.js）也走同一条回退。"""
+        client, proj, fw_web = web
+        (fw_web / 'static' / 'monaco' / 'vs').mkdir(parents=True)
+        (fw_web / 'static' / 'monaco' / 'vs' / 'loader.js').write_text('loader', encoding='utf-8')
+        r = client.get('/static/monaco/vs/loader.js')
+        assert r.status_code == 200 and r.get_data() == b'loader'
+
+    def test_static_missing_everywhere_is_404(self, web):
+        """两边都没有的文件给 404（预检时这里是 500）。"""
+        client, proj, fw_web = web
+        assert client.get('/static/__nope__.js').status_code == 404
+
+    def test_dashboard_project_first_then_framework(self, web):
+        client, proj, fw_web = web
+        r = client.get('/dashboard')
+        assert r.status_code == 200 and b'project dashboard' in r.data
+        assert r.headers['Cache-Control'] == 'no-cache, must-revalidate'
+        (proj / 'dashboard.html').unlink()
+        r = client.get('/dashboard')
+        assert r.status_code == 200 and b'framework dashboard' in r.data
+
+    def test_dashboard_missing_everywhere_is_404_with_hint(self, web):
+        client, proj, fw_web = web
+        (proj / 'dashboard.html').unlink()
+        (fw_web / 'dashboard.html').unlink()
+        r = client.get('/dashboard')
+        assert r.status_code == 404 and 'finhack/widgets/dashboard' in r.get_data(as_text=True)
