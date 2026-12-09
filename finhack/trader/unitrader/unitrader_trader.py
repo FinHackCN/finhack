@@ -46,7 +46,10 @@ class UnitraderTrader:
         strategy_path = os.path.join(base_dir, 'strategies', ctx.market,
                                      f"{ctx.strategy_name}.py")
         if not os.path.exists(strategy_path):
-            raise FileNotFoundError(f"策略文件不存在: {strategy_path}")
+            raise FileNotFoundError(
+                f"策略文件不存在: {strategy_path}。策略按市场分目录存放，路径约定为 "
+                f"strategies/{{market}}/{{strategy}}.py（当前 market={ctx.market!r}、"
+                f"strategy={ctx.strategy_name!r}）")
         spec = importlib.util.spec_from_file_location('strategy', strategy_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

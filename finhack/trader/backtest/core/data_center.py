@@ -119,7 +119,9 @@ class DataCenter:
         self.reference_data_dir = os.path.join(self.base_data_dir, 'market', 'reference')
 
         # 多频率数据缓存
-        self.kline_cache = {}  # 格式: {market: {freq: {symbol: DataFrame}}}
+        # 月度K线缓存，键形（见 _kline_cache_key）：
+        #   不复权 {market}_{freq}_{年-月}；复权 {market}_{freq}@{front|back}_{年-月}
+        self.kline_cache = {}  # 格式: {cache_key: DataFrame(MultiIndex(time, code))}
         self.factor_cache = {}  # 格式: {market: {freq: {factor_name: DataFrame}}}
 
         # 【新增】缓存线程锁（确保线程安全）
@@ -170,6 +172,10 @@ class DataCenter:
         # 加载后确认该月确无数据的标的（退市/停牌/未上市）。_get_from_cache 的
         # 覆盖校验排除负缓存成员，避免"永远缺标的→永远 miss→每次走磁盘"退化。
         self._cache_missing_codes = {}
+
+        # 【快照自愈配套·B01b】日线快照逐标的去抖：{日期: {(code, 复权口径)}}。
+        # 同一标的同一天最多直连重载一次当日 bar（停牌股不会每笔查询都走磁盘）。
+        self._stale_reload_done = {}
 
         # 【性能优化】每代码首根分钟K线索引 - 解决crypto 00:00(UTC+8)查询时首根K线在08:01的时差问题
         self._daily_price_first_minute = {}  # {code: minute_key_str}
@@ -843,6 +849,11 @@ class DataCenter:
             # 同时保留日线数据
             daily_key = f"{market}_1d_{year}-{month:02d}"
             keep_keys.add(daily_key)
+            # 同月的复权口径缓存（{market}_{freq}@{front|back}_{年-月}）一并保留，
+            # 否则下面按前缀清理会把保留月份的复权缓存也删掉（每次都重载）
+            for _adj in ('front', 'back'):
+                keep_keys.add(self._kline_cache_key(market, frequency, _adj, f"{year}-{month:02d}"))
+                keep_keys.add(self._kline_cache_key(market, '1d', _adj, f"{year}-{month:02d}"))
             # 保留preloaded_months标记（防止重复加载）
             preloaded_1m_key = f"{year}-{month:02d}"
             preloaded_1d_key = f"{market}_1d_{year}"
@@ -852,8 +863,9 @@ class DataCenter:
         # 找出需要删除的缓存key
         keys_to_delete = []
         for cache_key in list(self.kline_cache.keys()):
-            # 检查是否属于当前市场且不在保留列表中
-            if cache_key.startswith(f"{market}_{frequency}_") or cache_key.startswith(f"{market}_1d_"):
+            # 检查是否属于当前市场且不在保留列表中（含复权口径键 …@front_/…@back_）
+            if cache_key.startswith((f"{market}_{frequency}_", f"{market}_{frequency}@",
+                                     f"{market}_1d_", f"{market}_1d@")):
                 if cache_key not in keep_keys:
                     keys_to_delete.append(cache_key)
 
@@ -1958,6 +1970,137 @@ class DataCenter:
         except Exception as e:
             logger.debug(f"[价格字典] 构建{code}价格字典失败: {e}")
 
+    def _bar_of_date_may_be_visible(self, target_date: date, query_time: datetime) -> bool:
+        """target_date 当日的日线 bar 在回测当前是否可能已可见。
+
+        与 _filter_future_data 的日线收盘守卫同口径。只做「是否值得去重载」的预检，
+        重载结果仍会过 _filter_future_data 这把尺子。
+        """
+        bt_ts = pd.Timestamp(self._get_backtest_time() or query_time)
+        if bt_ts.date() > target_date:
+            return True       # 历史日期：必然可见
+        if bt_ts.date() < target_date:
+            return False      # 未来日期：不可见
+        close_t = self._get_daily_close_time()
+        if not close_t:
+            return False      # 无收盘守卫配置：无可见性依据（只能靠「已有标的拿到当日 bar」佐证）
+        bt_t = bt_ts.strftime('%H:%M:%S')
+        _delta = pd.Timestamp(f'2000-01-01 {close_t}') - pd.Timestamp(f'2000-01-01 {bt_t}')
+        return bool(bt_t > close_t) or _delta <= pd.Timedelta(seconds=60)
+
+    def _reload_today_bars(self, codes: List[str], market: str, freq: str, target_date: date,
+                           adj_type: str, fields: List[str]) -> Optional[pd.DataFrame]:
+        """按「当日」窗口直连数据接口重载指定标的的日线 bar（绕过可能陈旧的月缓存快照）。
+
+        结果并入**已存在**的月缓存（不新建：单日窗口的几行数据建不成月缓存，否则
+        后续宽查询覆盖校验放行却拿到被截断的历史）；不记负缓存（单日查不到 ≠ 该月
+        无数据）。
+        """
+        query_codes = codes
+        if market == 'cn_future':
+            query_codes = [_normalize_future_code(c) if isinstance(c, str) else c for c in codes]
+        day_start = pd.Timestamp(target_date)
+        day_end = day_start + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        try:
+            result = self.data_interface.get_klines(
+                codes=query_codes, market=market, freq=freq,
+                start_date=day_start.strftime('%Y-%m-%d %H:%M:%S'),
+                end_date=day_end.strftime('%Y-%m-%d %H:%M:%S'),
+                fields=fields, adj_type=adj_type, use_cache=True)
+        except Exception as e:
+            logger.debug(f"[快照自愈] 重载当日bar失败（沿用缓存快照）: {e}")
+            return None
+        if result is None or not isinstance(result, pd.DataFrame) or result.empty:
+            return None
+        if not hasattr(result.index, 'names') or 'time' not in (getattr(result.index, 'names') or []):
+            if {'time', 'code'} <= set(result.columns):
+                result = result.set_index(['time', 'code'])
+            else:
+                return None
+        result = result[~result.index.duplicated(keep='last')]
+        self._write_back_to_cache(result, market, freq, adj_type=adj_type,
+                                  create_if_missing=False)
+        logger.info(f"[快照自愈] {target_date} 缺当日bar的{len(codes)}只标的直连重载得到{len(result)}行"
+                   f"（如{sorted(codes)[:3]}），已并入月缓存")
+        return result
+
+    def _heal_stale_today_bars(self, klines_df: pd.DataFrame, codes: List[str], market: str,
+                               freq: str, target_date: date, adj_type: str,
+                               query_time: datetime):
+        """日线快照的逐标的新鲜度自愈（B01b）。
+
+        月缓存的新鲜度是按「整月最大时间」判断的（见 _get_from_cache 的快照滞后
+        检查）：盘前重载只覆盖持仓/挂单标的，这些行一更新整月就被判为新鲜，其余
+        标的的行仍停在旧日期。撮合取快照时这些标的拿不到当日 bar，回退成「最近的
+        一根历史 bar」——以昨日收盘价成交（实测 01-16 15:00 对 002590/002277/000663
+        返回 01-15 的 bar；287 笔市价单中 55 笔成交于前一日价）。
+
+        做法：当日 bar 已可见、而请求标的中有人缺当日 bar 时，只对这些标的按
+        「当日」窗口直连数据接口重载并并入月缓存；重载仍无 bar 的（停牌/未上市/
+        数据缺口）保持原回退语义，停牌过滤（_filter_market_data_today）照常生效。
+        按（标的, 日期, 复权口径）去抖，同一标的同一天最多重载一次。
+
+        Args:
+            klines_df: get_klines 返回的（已过滤未来数据的）窗口数据，MultiIndex(time, code)
+            codes: 本次请求的标的
+            target_date: 快照目标日（回测当日）
+            query_time: get_quotes 的查询时刻（可见性预检用）
+
+        Returns:
+            (klines_df, time_index)：自愈后的数据与其 time 索引；无事发生/任何异常时原样返回。
+        """
+        try:
+            time_index = klines_df.index.get_level_values('time')
+            today_codes = {str(c) for c in klines_df[time_index.date == target_date]
+                           .index.get_level_values('code').unique()}
+            today_bases = {c.split('.')[0] for c in today_codes}
+            stale = []
+            for c in dict.fromkeys(codes):
+                c = str(c)
+                if c in today_codes or ('.' in c and c.split('.')[0] in today_bases):
+                    continue
+                stale.append(c)
+            if not stale:
+                return klines_df, time_index
+            # 可见性预检：当日 bar 尚不可见（盘前/盘中）时缺当日 bar 是正常的，不重载。
+            # 已有标的拿到当日 bar 即为可见证据；否则按收盘守卫判断。
+            if not today_codes and not self._bar_of_date_may_be_visible(target_date, query_time):
+                return klines_df, time_index
+
+            adj = self._normalize_adj_type(adj_type)
+            with self._kline_cache_lock:
+                done = self._stale_reload_done.setdefault(str(target_date), set())
+                if len(self._stale_reload_done) > 32:   # 只保留最近若干日期
+                    for _k in sorted(self._stale_reload_done)[:-16]:
+                        self._stale_reload_done.pop(_k, None)
+                todo = [c for c in stale if (c, adj) not in done]
+                done.update((c, adj) for c in todo)
+            if not todo:
+                return klines_df, time_index
+
+            want_cols = list(klines_df.columns)
+            fields = list(dict.fromkeys(want_cols + ['open', 'high', 'low', 'close', 'volume']))
+            fresh = self._reload_today_bars(todo, market, freq, target_date, adj_type, fields)
+            if fresh is None or fresh.empty:
+                return klines_df, time_index
+            # 可见性以引擎同一把尺子为准（与 get_klines 缓存路径一致）
+            fresh = self._filter_future_data(fresh, self._get_backtest_time() or query_time, freq=freq)
+            if fresh is None or fresh.empty:
+                return klines_df, time_index
+            # 只并入「确为当日、且缓存快照里尚无当日行」的标的，避免重复行
+            f_time = fresh.index.get_level_values('time')
+            keep = (f_time.date == target_date) & (~fresh.index.get_level_values('code')
+                                                       .astype(str).isin(today_codes))
+            fresh = fresh[keep]
+            if fresh.empty:
+                return klines_df, time_index
+            merged = pd.concat([klines_df, fresh[[c for c in want_cols if c in fresh.columns]]])
+            merged = merged[~merged.index.duplicated(keep='first')].sort_index()
+            return merged, merged.index.get_level_values('time')
+        except Exception as e:
+            logger.debug(f"[快照自愈] 逐标的当日bar自愈跳过（不影响撮合）: {e}")
+            return klines_df, klines_df.index.get_level_values('time')
+
     def _get_quotes_from_cache(self, codes: Union[str, List[str]], market: str,
                                 freq: str, time: datetime, fields: List[str],
                                 adj_type: str) -> Optional[pd.DataFrame]:
@@ -1997,6 +2140,11 @@ class DataCenter:
             if freq == '1d':
                 target_date = time.date()
                 if hasattr(time_index, 'date'):
+                    # 【B01b 修复】请求标的里有人缺当日 bar 且当日 bar 已可见 → 直连重载。
+                    # 月缓存的新鲜度按整月最大时间判断，非持仓/挂单标的的行可能仍是旧的，
+                    # 否则下面的回退分支会让撮合拿到前一日收盘价。
+                    klines_df, time_index = self._heal_stale_today_bars(
+                        klines_df, codes, market, freq, target_date, adj_type, time)
                     exact_match = klines_df[time_index.date == target_date]
                 else:
                     exact_match = klines_df[time_index == pd.Timestamp(time)]
@@ -2138,9 +2286,49 @@ class DataCenter:
 
         return result
 
+    # 复权别名（与 DataInterface._normalize_adj_type 一致）
+    _ADJ_ALIASES = {'qfq': 'front', 'hfq': 'back'}
+
+    @classmethod
+    def _normalize_adj_type(cls, adj_type) -> str:
+        """复权类型标准化：None/'' → 'none'；qfq/hfq → front/back；其余原样返回。"""
+        return cls._ADJ_ALIASES.get(adj_type or 'none', adj_type or 'none')
+
+    @staticmethod
+    def _adjustment_applies(market: str) -> bool:
+        """DataInterface.get_klines 是否会对该市场做复权（取不到配置时保守返回 True）。"""
+        if market not in ('cn_stock', 'cn_fund'):
+            return False
+        try:
+            from finhack.library.market_context import supports_adj
+            return bool(supports_adj(market))
+        except Exception:
+            return True
+
+    @classmethod
+    def _kline_cache_key(cls, market: str, freq: str, adj_type, month_key: str) -> str:
+        """月度行情缓存键（复权口径隔离）。
+
+        - 不复权：{market}_{freq}_{年-月}（预加载与引擎撮合用的原始价，沿用历史键形）
+        - 复权：{market}_{freq}@{front|back}_{年-月}
+
+        键原先不含复权类型：按 adj_type 处理过的查询结果会写回同一个键，「谁最后
+        写缓存，撮合就用谁的口径」——策略按后复权取信号并触发重载后，撮合/估值按
+        none 查询命中后复权价（B02 实证：002590.SZ 成交 52.98，真实价 11.27）。
+        分键后两类数据互不覆盖；带 `@` 的键也不会被 `startswith("{market}_{freq}_")`
+        的原始价兜底方（_quotes_from_preloaded / get_minute_prices）误读。
+
+        仅对 DataInterface 真正做复权的市场分键；其余市场的复权请求返回的就是原始
+        价，沿用原始键，避免同数据占两份内存。
+        """
+        adj = cls._normalize_adj_type(adj_type)
+        if adj in ('front', 'back') and cls._adjustment_applies(market):
+            return f"{market}_{freq}@{adj}_{month_key}"
+        return f"{market}_{freq}_{month_key}"
+
     def _get_from_cache(self, codes: Union[str, List[str]], market: str, freq: str,
                        start_time: Union[str, datetime], end_time: Union[str, datetime],
-                       fields: List[str]) -> pd.DataFrame:
+                       fields: List[str], adj_type: str = 'none') -> pd.DataFrame:
         """从预加载缓存中获取K线数据
 
         Args:
@@ -2150,6 +2338,7 @@ class DataCenter:
             start_time: 开始时间
             end_time: 结束时间
             fields: 需要的字段列表
+            adj_type: 复权类型（决定读哪个口径的月缓存键，见 _kline_cache_key）
 
         Returns:
             pd.DataFrame: 如果缓存命中返回数据，否则返回None
@@ -2172,7 +2361,7 @@ class DataCenter:
         current = start_time
         while current <= end_time:
             month_key = current.strftime('%Y-%m')
-            cache_key = f"{market}_{freq}_{month_key}"
+            cache_key = self._kline_cache_key(market, freq, adj_type, month_key)
 
             # 【线程安全】使用锁保护缓存读取和检查
             with self._kline_cache_lock:
@@ -2308,7 +2497,8 @@ class DataCenter:
         return result
 
     def _write_back_to_cache(self, data: pd.DataFrame, market: str, freq: str,
-                             requested_codes=None):
+                             requested_codes=None, adj_type: str = 'none',
+                             create_if_missing: bool = True):
         """【O1优化】将按需加载的数据写回月度缓存，避免后续重复从磁盘加载
 
         场景：crypto 1m 预加载跳过（>100标的），导致每次 get_klines 缓存未命中，
@@ -2320,6 +2510,9 @@ class DataCenter:
             freq: 数据频率
             requested_codes: 本次加载请求的 codes（用于负缓存记录：确认该月
                 确无数据的标的，避免 _get_from_cache 覆盖校验永远 miss）
+            adj_type: data 的复权口径（必须与取数时的 adj_type 一致，见 _kline_cache_key）
+            create_if_missing: 月缓存不存在时是否允许新建（单日窗口的重载结果应传 False——
+                只含当日几行，建成的月缓存会让后续宽查询拿到被截断的历史）
         """
         if data.empty:
             return
@@ -2334,7 +2527,7 @@ class DataCenter:
 
             for period in unique_months:
                 month_key = f"{period.year}-{period.month:02d}"
-                cache_key = f"{market}_{freq}_{month_key}"
+                cache_key = self._kline_cache_key(market, freq, adj_type, month_key)
 
                 month_mask = (periods == period)
 
@@ -2386,6 +2579,8 @@ class DataCenter:
                         logger.debug(f"[缓存回写] 合并: {cache_key}, "
                                    f"新增{len(month_data)}行, 总计{len(combined)}行")
                     else:
+                        if not create_if_missing:
+                            continue
                         # 新建分支的窄字段保护：fields=['close'] 之类窄查询的数据不建缓存——
                         # 否则该月后续宽查询命中"列名并集齐全但部分行缺列"的缓存
                         # （concat 宽月+窄月后 volume=NaN），撮合 volume=NaN 永不成交。
@@ -2553,7 +2748,8 @@ class DataCenter:
                 return self._aggregate_klines(codes, '1m', freq, start_time, end_time, fields, adj_type)
 
         # 【新增】先检查预加载缓存
-        cached_result = self._get_from_cache(codes, market, freq, start_time, end_time, fields)
+        cached_result = self._get_from_cache(codes, market, freq, start_time, end_time, fields,
+                                           adj_type=adj_type)
         if cached_result is not None:
             # 【性能优化】改为debug级别，避免高频IO
             logger.debug(f"[DataCenter] 从缓存获取数据: shape={cached_result.shape}")
@@ -2671,12 +2867,15 @@ class DataCenter:
                 logger.info(f"[get_klines] #13 timebased 日文件回退命中: "
                             f"{len(tb)} 行 codes={display_codes}")
                 result = tb
-                self._write_back_to_cache(result, market, freq, requested_codes=query_codes)
+                self._write_back_to_cache(result, market, freq, requested_codes=query_codes,
+                                          adj_type=adj_type)
 
         # 【O1优化】将加载的数据写回月度缓存，避免后续重复从磁盘加载
-        # 注意：使用未过滤的result，因为缓存应包含完整月份数据
+        # 注意：使用未过滤的result，因为缓存应包含完整月份数据；回写键按本次取数的
+        # 复权口径隔离（B02），否则复权结果会污染撮合用的原始价月缓存
         if not result.empty:
-            self._write_back_to_cache(result, market, freq, requested_codes=query_codes)
+            self._write_back_to_cache(result, market, freq, requested_codes=query_codes,
+                                      adj_type=adj_type)
 
         # 双重保险：过滤可能超过回测时间的数据
         filtered = self._filter_future_data(result, backtest_time, freq=freq)
@@ -2695,7 +2894,8 @@ class DataCenter:
                     # 【O1优化】盘前回退数据也写回缓存
                     if not retry_result.empty:
                         self._write_back_to_cache(retry_result, market, freq,
-                                                  requested_codes=query_codes)
+                                                  requested_codes=query_codes,
+                                                  adj_type=adj_type)
                     retry_filtered = self._filter_future_data(retry_result, backtest_time, freq=freq)
                     if not retry_filtered.empty:
                         logger.info(f"[get_klines] 盘前回退成功: 获取到{len(retry_filtered)}行历史K线")
@@ -3341,6 +3541,9 @@ class DataCenter:
             if hasattr(self, 'preloaded_months'):
                 self.preloaded_months.clear()
                 logger.debug("预加载记录已清空")
+
+            if hasattr(self, '_stale_reload_done'):
+                self._stale_reload_done.clear()
 
             logger.info("数据中心已关闭，所有资源已释放")
 

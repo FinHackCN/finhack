@@ -7,7 +7,50 @@
 
 例如 volume=0.01, step=1e-8 时，0.01 % 1e-8 在浮点运算中
 可能产生非零余数，导致正确的订单被拒绝。
+
+除校验外还提供按最小交易单位向下取整的 round_volume_to_lot（浮点安全）。
 """
+import math
+
+
+def decimals_of_unit(unit: float) -> int:
+    """最小变动单位的小数位数（1e-08 → 8，0.001 → 3，100 → 0）。"""
+    s = f"{float(unit):.15g}"
+    mant, _, exp = s.lower().partition('e')
+    frac = mant.partition('.')[2].rstrip('0')
+    return max(0, len(frac) - (int(exp) if exp else 0))
+
+
+def round_volume_to_lot(volume: float, lot_size: float, rel_tol: float = 1e-12) -> float:
+    """把 volume 向下取整到 lot_size 的整数倍（浮点安全）。
+
+    与 ``volume // lot_size * lot_size`` 的差别（float 的 // 是先取模再除，
+    100 // 1e-8 = 9999999999，而 100 / 1e-8 = 1e10 是精确的）：
+    - 相对容差：volume / lot_size 距上一个整数只差浮点噪声时（如持仓可用量
+      299.99999999999994 / 100 = 2.9999999999999996）视为已对齐，不再多吃掉
+      一个最小交易单位；
+    - 按 lot_size 的小数位取整，清掉乘法留下的尾数。
+
+    真不足一个单位的余量照旧截掉（lot=100 时 150 → 100、50 → 0）。
+
+    Args:
+        volume: 待取整的数量
+        lot_size: 最小交易单位（<=0 表示不限制，原样返回）
+        rel_tol: volume 的相对误差容差（默认 1e-12——比浮点累加噪声高两三个
+            数量级，比任何有业务含义的差额低若干个数量级）
+
+    Returns:
+        取整后的数量
+    """
+    if lot_size is None or lot_size <= 0:
+        return volume
+    n = volume / lot_size
+    if not math.isfinite(n):
+        return volume
+    k = math.floor(n)
+    if 0 < k + 1 - n <= n * rel_tol:   # 距上一个整数只差浮点噪声
+        k += 1
+    return round(k * lot_size, decimals_of_unit(lot_size))
 
 
 def is_valid_volume(volume: float, step: float, tolerance: float = 1e-6) -> bool:

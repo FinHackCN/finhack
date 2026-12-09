@@ -131,6 +131,22 @@ def pick_strategy_class(strategy_module):
     return None, None
 
 
+def exec_strategy_source(strategy_module, auto_imports, strategy_code, strategy_path):
+    """在策略模块命名空间里执行「自动注入段 + 策略原文」（纯函数，可单测）。
+
+    分两次 exec（B25 修复）：`from __future__ import ...` 只能出现在文件开头，
+    原实现把注入段拼在策略源码前面再整体 exec，策略文件一旦含
+    `from __future__ import annotations` 即 SyntaxError（lotprobe 实锤）。
+    注入段只定义名字，先执行它；策略原文单独编译执行（带真实文件名，语法错误
+    与回溯指向策略文件本身）。两个 exec 共用同一模块字典，策略里的模块级名字
+    仍能看到注入段定义的内容，行为与原先一致。
+    """
+    strategy_module.__file__ = strategy_path
+    exec(compile(auto_imports, '<finhack auto imports>', 'exec'), strategy_module.__dict__)
+    exec(compile(strategy_code, strategy_path, 'exec'), strategy_module.__dict__)
+    return strategy_module
+
+
 class BacktestTrader:
     """回测交易器主入口类"""
 
@@ -486,11 +502,15 @@ class BacktestTrader:
         strategy_name = self.context['settings']['strategy_name']
         market = self.context['settings']['market']
 
-        # 构建策略文件路径
+        # 构建策略文件路径（约定：strategies/{market}/{strategy}.py）
         strategy_path = f"{BASE_DIR}/strategies/{market}/{strategy_name}.py"
 
         if not os.path.exists(strategy_path):
-            raise FileNotFoundError(f"策略文件不存在: {strategy_path}")
+            raise FileNotFoundError(
+                f"策略文件不存在: {strategy_path}。策略按市场分目录存放，路径约定为 "
+                f"strategies/{{market}}/{{strategy}}.py（当前 market={market!r}、"
+                f"strategy={strategy_name!r}）；请确认 strategies/{market}/ 目录下有 "
+                f"{strategy_name}.py，或修改配置/命令行的 market 与 strategy。")
 
         # 读取策略代码
         with open(strategy_path, 'r', encoding='utf-8') as f:
@@ -569,15 +589,13 @@ class PriceRelatedSlippage:
 
 '''
 
-        # 将自动注入的代码添加到策略代码前面
-        modified_code = auto_imports + strategy_code
-
         # 创建一个新的模块来执行修改后的代码
         module_spec = importlib.util.spec_from_file_location('strategy', strategy_path)
         strategy_module = importlib.util.module_from_spec(module_spec)
 
-        # 执行修改后的代码而不是原始文件
-        exec(modified_code, strategy_module.__dict__)
+        # 先执行自动注入段，再单独执行策略原文（B25：两者拼在一起 exec 会让策略里的
+        # from __future__ import 报 SyntaxError）
+        exec_strategy_source(strategy_module, auto_imports, strategy_code, strategy_path)
         
         # 实例化策略类 - 查找策略模块中的策略类并实例化
         # 类解析规则见 pick_strategy_class（__strategy__ 导出优先，类名扫描回退）。

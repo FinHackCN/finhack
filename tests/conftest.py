@@ -4,13 +4,17 @@ Solves the import problem: the __init__.py chain imports DataCenter -> runtime.c
 which only exists in demo_project. We add the package root to sys.path and stub
 runtime.constant so the full import chain works.
 """
+import os
 import sys
 import types
 import pytest
+import pandas as pd
 from datetime import datetime
 
 # Add finhack package root BEFORE any finhack imports
-_PKG_ROOT = '/mnt/ssd2/finhack-dev/finhack'
+# 相对本文件定位仓库根（tests/conftest.py 的上上级）：源码树被拷贝/换挂载路径时，
+# 被测对象仍是「本树」而非硬编码的生产树。
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
@@ -99,3 +103,114 @@ def limit_buy_order():
         order_type=OrderType.LIMIT, volume=100, order_id='test_limit_001',
         price=10.0,
     )
+
+
+# ---------------------------------------------------------------------------
+# DataCenter 单测基建：假数据接口 + 构造夹具（零磁盘、零生产配置）
+# ---------------------------------------------------------------------------
+
+def make_daily_bars(closes, at='09:30'):
+    """生成日线 bar（与真实数据同构：MultiIndex(time, code)，时间戳为当日 at 时刻）。
+
+    Args:
+        closes: {code: [(date, close), ...]}，日期可重复于不同 code；
+                代表「磁盘上的全部 bar」，含回测时刻之后的（可见性由被测代码把关）。
+    """
+    rows = []
+    for code, series in closes.items():
+        for day, close in series:
+            t = pd.Timestamp(f"{day} {at}")
+            rows.append((t, code, close, close, close, close, 1000.0, close * 1000.0))
+    df = pd.DataFrame(
+        rows, columns=['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount'])
+    return df.set_index(['time', 'code']).sort_index()
+
+
+class FakeDataInterface:
+    """DataCenter 的假数据接口：内存持有全量 bar，按窗口切片返回。
+
+    复权用固定倍率缩放价格列（后复权 ×ADJ_SCALE / 前复权 ÷ADJ_SCALE），仅对
+    cn_stock / cn_fund 生效——与 finhack.library.data.DataInterface.get_klines 的
+    复权生效条件一致。每次调用记入 self.calls，供断言「重载了几次、什么口径」。
+    """
+
+    ADJ_SCALE = 10.0
+    adjustable_markets = ('cn_stock', 'cn_fund')
+
+    def __init__(self, bars):
+        self.bars = bars
+        self.calls = []  # [{'codes', 'market', 'freq', 'adj_type'}]
+        self.market_data_dir = '/tmp/dummy/market'
+        self.project_path = '/tmp/dummy'
+
+    def get_klines(self, codes, market='cn_stock', freq='1d', start_date=None,
+                   end_date=None, fields=None, adj_type='none', use_cache=True):
+        if isinstance(codes, str):
+            codes = [codes]
+        codes = list(codes)
+        self.calls.append({'codes': codes, 'market': market, 'freq': freq,
+                           'adj_type': adj_type or 'none',
+                           'start': str(start_date), 'end': str(end_date)})
+        df = self.bars
+        if df.empty or freq != '1d':
+            return df.iloc[0:0].copy()
+        df = df[df.index.get_level_values('code').isin(codes)]
+        if start_date is not None:
+            df = df[df.index.get_level_values('time') >= pd.to_datetime(start_date)]
+        if end_date is not None:
+            df = df[df.index.get_level_values('time') <= pd.to_datetime(end_date)]
+        df = df.copy()
+        if adj_type in ('front', 'back') and market in self.adjustable_markets:
+            k = self.ADJ_SCALE if adj_type == 'back' else 1.0 / self.ADJ_SCALE
+            for col in ('open', 'high', 'low', 'close'):
+                if col in df.columns:
+                    df[col] = df[col] * k
+        if fields:
+            df = df[[f for f in fields if f in df.columns]]
+        return df
+
+    def get_quotes(self, codes, market='cn_stock', freq=None, time=None, fields=None,
+                   adj_type='none', use_cache=True):
+        df = self.get_klines(codes, market, freq or '1d', '1900-01-01', time,
+                             fields, adj_type, use_cache)
+        if df.empty:
+            return df
+        tail = df.groupby(level='code').tail(1).reset_index(level='time', drop=True)
+        return tail
+
+    def get_trading_calendar(self, market='cn_stock', start_date=None, end_date=None, **kw):
+        days = sorted({t.date() for t in self.bars.index.get_level_values('time')})
+        lo = pd.to_datetime(start_date).date() if start_date else days[0]
+        hi = pd.to_datetime(end_date).date() if end_date else days[-1]
+        return [d for d in days if lo <= d <= hi]
+
+    def get_stock_list(self, market='cn_stock', use_cache=False):
+        return pd.DataFrame({'code': sorted(set(self.bars.index.get_level_values('code')))})
+
+    def get_adj_factors(self, market='cn_stock', codes=None, start_date=None,
+                        end_date=None, use_cache=True):
+        return pd.DataFrame(columns=['code', 'date', 'adj_factor'])
+
+
+@pytest.fixture
+def dc_factory(monkeypatch):
+    """构造 DataCenter（假数据接口）。
+
+    用法::
+
+        dc, fake = dc_factory(bars, market='cn_stock', current_dt=datetime(2024, 1, 16, 15, 0))
+    """
+    import finhack.trader.backtest.core.data_center as dc_mod
+    created = []
+
+    def _make(bars, market='cn_stock', freq='1d', current_dt=None):
+        fake = FakeDataInterface(bars)
+        monkeypatch.setattr(dc_mod, 'get_data_interface', lambda project_path: fake)
+        dc = dc_mod.DataCenter('/tmp/dummy-project', market, freq)
+        created.append(dc)
+        dc.set_context({'settings': {'market': market, 'freq': freq}, 'current_dt': current_dt})
+        return dc, fake
+
+    yield _make
+    for dc in created:
+        dc.close()

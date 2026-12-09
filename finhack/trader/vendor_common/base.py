@@ -68,7 +68,10 @@ class VendorContext:
             strategy_name=g('strategy', ''),
             cash=float(g('cash', 1_000_000)),
             account_type=g('account_type', 'stock'),
-            project_path=g('project_path', os.getcwd()),
+            # 【B13 修复】CLI 不传 --project_path 时该属性是 None（argparse 默认值），
+            # getattr(args, 'project_path', os.getcwd()) 的默认值只在属性缺失时生效，
+            # 对 None 无效 → 下游 os.path.join(None, ...) TypeError。改为对假值兜底。
+            project_path=g('project_path') or os.getcwd(),
         )
 
     def snapshot(self) -> Dict[str, Any]:

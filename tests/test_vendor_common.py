@@ -241,6 +241,19 @@ def test_vendor_context_from_args():
     assert snap['vendor'] == 'nautilus' and snap['cash'] == 500000.0
 
 
+@pytest.mark.parametrize('project_path', [None, ''])
+def test_vendor_context_project_path_fallback(project_path):
+    """B13：args.project_path 为 None/''（不传 --project_path 时 argparse 的默认值）须兜底到
+    当前目录——原写法 g('project_path', os.getcwd()) 只在属性缺失时生效，对 None 无效，
+    下游 os.path.join(None, ...) 直接 TypeError。"""
+    import argparse
+    import os
+    args = argparse.Namespace(market='cn_stock', project_path=project_path)
+    ctx = VendorContext.from_args(args, vendor='backtest')
+    assert ctx.project_path == os.getcwd()
+    assert os.path.join(ctx.project_path, 'strategies', 'cn_stock').startswith(os.getcwd())
+
+
 # ---------- native_host：CLI 子进程模式（不实际拉子进程，只测纯函数） ----------
 
 def test_native_host_build_argv():

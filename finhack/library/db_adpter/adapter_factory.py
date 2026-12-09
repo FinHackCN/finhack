@@ -5,6 +5,10 @@ from finhack.library.db_adpter.duckdb_adapter import DuckDBAdapter
 from finhack.library.db_adpter.sqlite_adapter import SQLiteAdapter
 
 
+class _MissingDbTypeError(Exception):
+    """内部信号：连接节不存在或未配置 type（工厂把它转成对外的 ValueError）。"""
+
+
 class DbAdapterFactory:
     """数据库适配器工厂，负责创建适配器实例"""
     
@@ -48,10 +52,14 @@ class DbAdapterFactory:
             # 读取数据库配置
             dbcfg = Config.get_config('db', connection_name)
             if 'type' not in dbcfg:
-                Log.logger.error(f"数据库配置 '{connection_name}' 中缺少 'type' 字段。")
-                import sys
-                sys.exit(1)
-                raise ValueError(f"数据库配置 '{connection_name}' 中缺少 'type' 字段。")
+                # 【B05/B24 修复】原实现在这里 sys.exit(1)：库代码直接杀进程，调用方无法
+                # 处理，其后的 raise 也是永远到不了的死代码（Config.get_config 对缺失的
+                # 节返回 {}，所以「节不存在」与「缺 type」是同一形态）。改为一等异常，
+                # 且不落入下面的「回退内存 SQLite」——缺 type 是配置错误，静默回退会让
+                # 入库/查询"成功"却什么都没存下。模板 db.conf 的三个 MySQL 节已补 type。
+                raise _MissingDbTypeError(
+                    f"数据库配置 '{connection_name}' 不存在或缺少 'type' 字段"
+                    f"（请在 db.conf 的 [{connection_name}] 节指定 type=mysql/sqlite/duckdb）")
             db_type = dbcfg['type'].lower()
             
             # 根据数据库类型创建适配器
@@ -82,6 +90,9 @@ class DbAdapterFactory:
             # 缓存适配器实例
             DbAdapterFactory._adapters[connection_name] = adapter
             return adapter
+        except _MissingDbTypeError as e:
+            Log.logger.error(str(e))
+            raise ValueError(str(e)) from None
         except Exception as e:
             Log.logger.error(f"创建数据库适配器异常: {str(e)}")
             # 返回内存SQLite适配器作为回退选项

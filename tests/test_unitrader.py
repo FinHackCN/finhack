@@ -38,8 +38,15 @@ class TestPaperChannel:
         # 资金不足 → 拒单
         oid = ch.place_order('X', 'BUY', 100)  # 需 10000 > 1000
         assert ch.get_order_status(oid)['status'] == 'REJECTED'
-        # 无行情拒单
-        assert ch.place_order('NO_PRICE', 'BUY', 1) is None
+        # 无行情拒单：返回订单号且可查到 REJECTED /「无行情快照」——与实盘通道的
+        # 「行情未就绪拒单」同语义（拒单要留痕可查，而不是静默返回 None）；零成交量仍返回 None
+        oid_np = ch.place_order('NO_PRICE', 'BUY', 1)
+        assert oid_np is not None
+        st = ch.get_order_status(oid_np)
+        assert st['status'] == 'REJECTED'
+        assert st['reason'] == '无行情快照'
+        assert st['symbol'] == 'NO_PRICE' and st['filled_volume'] == 0.0
+        assert ch.fills == []
         # 卖出无持仓 → 拒单
         ch2 = PaperChannel(cash=1_000)
         ch2.on_bar_price('Y', 10.0)

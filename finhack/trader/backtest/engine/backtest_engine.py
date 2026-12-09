@@ -2533,8 +2533,12 @@ class BacktestEngine:
             # （短持仓窗日收益近全零 → -408 之类极端值）——低波动 guard 置 0。
             _net_pnl = daily_history[-1]['total_assets'] - initial_capital
             _sharpe_disp = sharpe_ratio if annual_volatility > 1e-4 else 0.0
-            Log.logger.info(f"回测绩效 - 总收益: {total_return:.4%} (净盈亏 {_net_pnl:+,.2f} 元, "
-                          f"期末权益 {daily_history[-1]['total_assets']:,.2f}), 年化收益: {annual_return:.2%}, "
+            # 【B21 修复】盈亏与权益的计价单位取自账户币种——原硬编码「元」把 crypto /
+            # 港股 / 美股回测的净盈亏也标成元（实为 USD/HKD）。CNY 显示「元」，其余显示币种代码。
+            _ccy = str(((self.context or {}).get('account') or {}).get('currency') or 'CNY').upper()
+            _unit = '元' if _ccy == 'CNY' else _ccy
+            Log.logger.info(f"回测绩效 - 总收益: {total_return:.4%} (净盈亏 {_net_pnl:+,.2f} {_unit}, "
+                          f"期末权益 {daily_history[-1]['total_assets']:,.2f} {_unit}), 年化收益: {annual_return:.2%}, "
                           f"夏普比率: {_sharpe_disp:.2f}, 最大回撤: {max_drawdown:.2%}, "
                           f"盈利日占比: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}")
 

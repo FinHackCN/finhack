@@ -11,10 +11,141 @@ from finhack.core.version import get_version
 import sys
 
 
+# 不带值的开关（action='store_true' / 帮助）：其后的 token 不是它的值
+CLI_FLAG_OPTIONS = frozenset({'--background', '-h', '--help'})
+
+
+def _cli_debug_enabled() -> bool:
+    """命令行参数解析的调试输出开关（环境变量 FINHACK_CLI_DEBUG=1 开启，默认关）。
+
+    默认关闭的原因：[append_args] 调试行会污染每一条命令的标准输出（B19）。
+    与库日志级别的 FINHACK_LOG_LEVEL 同一风格——平时安静，排障时打开。
+    """
+    v = (os.environ.get('FINHACK_CLI_DEBUG') or '').strip().lower()
+    return v not in ('', '0', 'false', 'no', 'off')
+
+
+def split_bare_kv(argv):
+    """拆出裸 key=value 写法（不含 '--' 前缀）。
+
+    Returns:
+        (overrides, rest): overrides 为 {key: value}（同一键后者覆盖前者），
+        rest 为去掉这些 token 后的参数列表（保持原顺序）。
+    """
+    overrides, rest = {}, []
+    for tok in argv:
+        if '=' in tok and not tok.startswith('-'):
+            key, value = tok.split('=', 1)
+            overrides[key] = value
+        else:
+            rest.append(tok)
+    return overrides, rest
+
+
+def collect_cli_overrides(argv, value_keys, flag_options=CLI_FLAG_OPTIONS):
+    """识别命令行里的参数覆盖项——三种写法一视同仁（B12）。
+
+    - 裸 key=value
+    - --key=value（等号写法无歧义：任何键都收，未在配置里声明的键不再被静默丢弃）
+    - --key value（仅当 key 是「取值的键」——已注册的取值选项 / 配置里的键 / 等号写法
+      出现过的键；且下一个 token 存在、不以 '-' 开头。未知的 '--xxx' 不成对吞 token，
+      以免把位置参数或拼错的开关当成它的值）
+
+    Args:
+        argv: 不含程序名的参数列表（含裸 key=value）
+        value_keys: 允许使用「--key value」写法的键集合
+        flag_options: 不带值的开关（原样跳过）
+
+    Returns:
+        [(pos, key, value)]：pos 为该覆盖项首个 token 在 argv 中的下标，升序。
+        只识别不删除——原 token 的去留由调用方决定。
+    """
+    out = []
+    n = len(argv)
+    for i, tok in enumerate(argv):
+        if '=' in tok and not tok.startswith('-'):
+            key, value = tok.split('=', 1)
+            out.append((i, key, value))
+            continue
+        if not tok.startswith('--'):
+            continue
+        body = tok[2:]
+        if '=' in body:
+            key, value = body.split('=', 1)
+            out.append((i, key, value))
+        elif (body in value_keys and tok not in flag_options
+              and i + 1 < n and not argv[i + 1].startswith('-')):
+            out.append((i, body, argv[i + 1]))
+    return out
+
+
+def registered_value_options(parser):
+    """parser 上已注册的「取值选项」键名（去掉 '--' 前缀；不带值的开关不算）。"""
+    keys = set()
+    for action in getattr(parser, '_actions', []):
+        if getattr(action, 'nargs', None) == 0:
+            continue
+        for opt in getattr(action, 'option_strings', []) or []:
+            if opt.startswith('--'):
+                keys.add(opt[2:])
+    return keys
+
+
+def build_namespace(parser, argv, cfg_items):
+    """把「配置默认值 + 命令行覆盖项」合成最终参数命名空间（纯函数，可单测）。
+
+    - 配置键注册为 --key（default=配置值），命令行没给的键最终取配置值；
+    - 三种命令行写法统一进 cmdline_args（按出现顺序，后出现者覆盖先出现者），并以
+      最高优先级落到 args——下游用 args._cmdline_args 判定「这是命令行显式传参」，
+      此前带 -- 的写法不进这个字典，会被下游当成配置值再用配置盖回去；
+    - 已注册的保留参数（--vendor/--project_path/--section）不重复 add_argument
+      （原实现遇裸 vendor=x 会 ArgumentError；配置里给了值而命令行没给时沿用配置值）。
+
+    Args:
+        parser: generate_args 建好的 parser（含 module/action 位置参数与保留选项；会被追加参数组）
+        argv: 不含程序名的完整参数列表（含裸 key=value）
+        cfg_items: [(key, default)]，按配置叠加顺序（后者覆盖前者）
+
+    Returns:
+        (args, cmdline_args)
+    """
+    _bare, rest = split_bare_kv(argv)
+    registered = registered_value_options(parser)
+    # 第一遍只认等号写法（裸 / -- 均无歧义），据此得到「取值的键」，再认「--key value」
+    eq_keys = {k for _p, k, _v in collect_cli_overrides(argv, set())}
+    value_keys = registered | {k for k, _d in cfg_items} | eq_keys
+    cmdline_args = {}
+    for _pos, key, value in collect_cli_overrides(argv, value_keys):
+        cmdline_args[key] = value          # 按出现顺序，后者覆盖前者
+
+    args_list = {}
+    for key, default in cfg_items:         # 命令行没给的键才用配置值
+        if key not in cmdline_args:
+            args_list[key] = default
+    args_list.update(cmdline_args)         # 命令行参数（优先级最高）
+
+    group = parser.add_argument_group('config')
+    for key, default in args_list.items():
+        if key in registered:
+            continue
+        group.add_argument('--' + key, metavar='', default=default)
+        registered.add(key)
+
+    args, _unknown = parser.parse_known_args(rest)
+    for key in registered_value_options(parser) & set(args_list):
+        if key not in cmdline_args:
+            setattr(args, key, args_list[key])   # 保留参数取配置值（命令行没给时）
+    for key, value in cmdline_args.items():
+        setattr(args, key, value)
+    args._cmdline_args = cmdline_args
+    return args, cmdline_args
+
+
 class Core:
     def __init__(self,project_path='',args=True):
         self.project_path=project_path
-        print(project_path)
+        if _cli_debug_enabled():
+            print(f"[core] project_path={project_path!r}", flush=True)
         self.usage=self.load_help_text()
         if args:
             self.generate_args()
@@ -66,114 +197,47 @@ class Core:
         sys.path.append(self.project_path+'/data/cache/')
         from finhack.library.config import Config
 
-
-        #待添加的args列表
-        args_list={
-
-        }
-
+        debug = _cli_debug_enabled()
         #读取args文件下所有分区
         my_args_group_list=Config.get_section_list('args')
-        # 移除 argv 的 key=value（含=），避免被 argparse 当 module/action 位置参数
-        _kv = [a for a in sys.argv[1:] if '=' in a and not a.startswith('-')]
-        _argv = [a for a in sys.argv[1:] if a not in _kv]
-        args, unknown = self.parser.parse_known_args(_argv)
 
-        # 处理命令行传递的额外参数（支持 key=value 格式）
-        # 保存命令行参数，用于后续覆盖配置文件参数
-        cmdline_args = {}
-        for arg_str in _kv:
-            if '=' in arg_str:
-                key, value = arg_str.split('=', 1)
-                # 移除开头的 --（如果有）
-                key = key.lstrip('-')
-                cmdline_args[key] = value
-
-        print(f"[append_args] sys.argv={sys.argv}", flush=True)
-        print(f"[append_args] unknown={unknown}", flush=True)
-        print(f"[append_args] cmdline_args={cmdline_args}", flush=True)
-
-        #[global]
-        for my_args_group in my_args_group_list:
-            if my_args_group=='global':
-                my_args_list=Config.get_config('args',my_args_group)
-                for arg,default in my_args_list.items():
-                    # 只有命令行没有指定时，才使用配置文件的值
-                    if arg not in cmdline_args:
-                        args_list[arg]=default
+        # 先做一次预解析，只为得知 module/action/vendor（选配置分区用）。裸 key=value
+        # 先摘出来，避免被 argparse 当成 module/action 位置参数。
+        _argv = sys.argv[1:]
+        args, unknown = self.parser.parse_known_args(split_bare_kv(_argv)[1])
+        if debug:
+            print(f"[append_args] sys.argv={sys.argv}", flush=True)
+            print(f"[append_args] unknown={unknown}", flush=True)
 
         vendor="default" if args.vendor is None else args.vendor
-        #[model]
-        for my_args_group in my_args_group_list:
-            if my_args_group==args.module:
-                my_args_list=Config.get_config('args',my_args_group)
-                for arg,default in my_args_list.items():
-                    if arg not in cmdline_args:
-                        args_list[arg]=default
+        model = args.module
 
-        #[model-vendor]
-        for my_args_group in my_args_group_list:
-            if my_args_group==args.module+'-'+vendor:
-                my_args_list=Config.get_config('args',my_args_group)
-                for arg,default in my_args_list.items():
-                    if arg not in cmdline_args:
-                        args_list[arg]=default
+        # 配置键按叠加顺序收集（后者覆盖前者）：[global] → [module] → [module-vendor]
+        # → [module-vendor-action] → model.conf [args] → model.conf [args.section]
+        section_arg = getattr(args, 'section', None)
+        cfg_items = []
+        for section in ('global', model, f"{model}-{vendor}", f"{model}-{vendor}-{args.action}"):
+            if section in my_args_group_list:
+                cfg_items.extend(Config.get_config('args', section).items())
+        cfg_items.extend(Config.get_config(model, 'args').items())
+        if section_arg is not None and section_arg != '':
+            cfg_items.extend(Config.get_config(model, section_arg).items())
 
-        #[model-vendor-action]
-        for my_args_group in my_args_group_list:
-            if my_args_group==args.module+'-'+vendor+'-'+args.action:
-                my_args_list=Config.get_config('args',my_args_group)
-                for arg,default in my_args_list.items():
-                    if arg not in cmdline_args:
-                        args_list[arg]=default
+        # 合成最终参数：配置默认值注册为 --key；三种命令行写法统一进 cmdline_args
+        # 并以最高优先级落到 args（细节见 build_namespace）
+        self.args, cmdline_args = build_namespace(self.parser, _argv, cfg_items)
+        args = self.args
+        if debug:
+            print(f"[append_args] cmdline_args={cmdline_args}", flush=True)
+            for debug_key in ['freq', 'cash', 'strategy', 'market']:
+                if debug_key in args.__dict__:
+                    print(f"[append_args] args_list['{debug_key}']={args.__dict__[debug_key]}", flush=True)
+                    print(f"[append_args] 最终 args.{debug_key}={getattr(args, debug_key)}", flush=True)
 
-        #model.conf [args]
-        my_args_list=Config.get_config(args.module,'args')
-        for arg,default in my_args_list.items():
-            if arg not in cmdline_args:
-                args_list[arg]=default
-
-
-        #model.conf [args.section]
-        if args.section!=None and args.section!='':
-            my_args_list=Config.get_config(args.module,args.section)
-            for arg,default in my_args_list.items():
-                if arg not in cmdline_args:
-                    args_list[arg]=default
-
-        # 添加命令行参数（优先级最高）
-        for key, value in cmdline_args.items():
-            args_list[key] = value
-
-        # 调试：args_list中freq/cash/strategy的值
-        for debug_key in ['freq', 'cash', 'strategy', 'market']:
-            if debug_key in args_list:
-                print(f"[append_args] args_list['{debug_key}']={args_list[debug_key]}", flush=True)
-
-
-        for arg,default in args_list.items():
-                group = self.parser.add_argument_group(my_args_group)
-                group.add_argument('--'+arg,metavar='', default=default)
-        args=self.parse_args(_argv)
-
-        # 【关键】手动设置命令行参数到args对象
-        # 因为parse_args只处理--key value格式，不处理key=value格式
-        for key, value in cmdline_args.items():
-            setattr(args, key, value)
-
-        # 将cmdline_args存储到args对象中，供下游代码直接使用
-        args._cmdline_args = cmdline_args
-
-        # 调试：最终args值
-        for debug_key in ['freq', 'cash', 'strategy']:
-            print(f"[append_args] 最终 args.{debug_key}={getattr(args, debug_key, 'NOT_SET')}", flush=True)
-
-        self.args=args
 
         import runtime.global_var as global_var
         global_var.args=args
-        
-        
+
     def generate_global(self):
         import runtime.global_var as global_var 
         global_var.pid = os.getpid()
@@ -244,6 +308,8 @@ class Core:
             return True
         args, unknown = self.parser.parse_known_args() 
         project_path=args.project_path
+        # 裸 project_path=x 写法同样生效（与 --project_path=x / --project_path x 一致）
+        project_path=split_bare_kv(sys.argv[1:])[0].get('project_path') or project_path
         if project_path==None:
             project_path=os.getcwd()
         project_file=project_path+"/.proj"
@@ -294,8 +360,13 @@ FinHack 量化框架 - 完整命令帮助
 
 用法: finhack {module} {action} [参数...]
 
+参数写法（三种等价，按出现顺序后者覆盖前者；优先级高于配置文件）:
+  key=value      --key=value      --key value
+  例: finhack trader run --vendor=backtest market=cn_stock strategy=buyhold
+  调试参数解析: FINHACK_CLI_DEBUG=1 finhack ...   （输出 [append_args] 明细）
+
 全局参数:
-  --vendor={vendor}      模块供应商 (如: tushare, lightgbm, backtest等)
+  --vendor={vendor}      模块的供给侧（如 tushare / default / backtest / unitrader）
   --background           后台运行
   --project_path={path}  项目路径
   --section={section}    配置文件section
@@ -304,8 +375,7 @@ FinHack 量化框架 - 完整命令帮助
 ================================
 项目模块 (project)
 ================================
-finhack project create --project_path={project_path}    # 创建新项目
-finhack project renew                                   # 更新项目结构
+finhack project create --project_path={project_path}    # 创建新项目（模板自带 strategies/cn_stock/buyhold.py 冒烟策略）
 
 ================================
 数据采集模块 (collector)
@@ -314,102 +384,76 @@ finhack collector run --vendor=tushare                  # 采集tushare数据
 finhack collector fix --vendor=tushare                  # 修复数据缺失和异常
 finhack collector fix --vendor=tushare --start_date=20250601 --end_date=20250630
 finhack collector fix --vendor=tushare --auto=true      # 自动修复质量异常数据
-finhack collector stop --vendor=tushare                  # 停止采集
-finhack collector save --vendor=tushare                  # 导出数据到CSV
-finhack collector count --vendor=tushare                 # 数据库统计
+finhack collector stop --vendor=tushare                 # 停止采集
+finhack collector save --vendor=tushare                 # 导出数据到CSV
+finhack collector count --vendor=tushare                # 数据库统计
 
 ================================
 检查模块 (check)
 ================================
 finhack check                                           # 检查全部（data, cache, factors）
-finhack check --target=all                              # 检查全部
-finhack check --target=data,cache                       # 检查数据和缓存
-finhack check --target=data                             # 只检查数据
-finhack check --target=cache                            # 只检查缓存
-finhack check --target=factors                          # 只检查因子
-
-================================
-定时任务管理 (cron) —— 扫描/状态/手动运行/增删
-================================
-finhack cron list                                       # 扫描 root crontab + /etc/cron.d, 显示项目相关任务(含运行状态)
-finhack cron list all=true                              # 显示全部(含非项目)
-finhack cron run id=N                                   # 手动运行第 N 个任务
-finhack cron add schedule='0 2 * * *' cmd='cd /mnt/... && ./x.sh' to=cron.d  # 新增(to=cron.d 或 root)
-finhack cron rm id=N                                    # 删除第 N 个任务
+finhack check --target=data                             # 只检查数据（可选 data/cache/factors，逗号分隔组合）
 
 ================================
 K线模块 (kline)
 ================================
-finhack kline cache                                     # K线数据缓存（默认所有市场、所有频率）
-finhack kline cache --market=cn_stock                   # 缓存指定市场
-finhack kline cache --freq=1m                           # 缓存指定频率
-finhack kline cache --year=2024                         # 缓存指定年份
-finhack kline cache --force=true                        # 强制重建缓存（忽略文件时间）
-finhack kline cache --market=all --freq=all             # 显式指定所有市场和频率
+finhack kline cache --market=cn_stock --freq=1d         # 缓存指定市场与频率
 finhack kline stop                                      # 停止任务
+# 注意: 不带 market/freq（缺省 all）时当前版本会报 AttributeError（已知问题 B10，未修），请显式指定
 
 ================================
 因子模块 (factor)
 ================================
-finhack factor run                                      # 计算所有因子
+finhack factor run                                      # 计算因子（task_list 为 alphalist 文件名；需先有基础字段数据）
 finhack factor list                                     # 查看可用因子列表
 finhack factor show --factor=pe_0                       # 查看因子信息
 finhack factor analys --factor=pe_0                     # 分析因子
 finhack factor analys_all                               # 分析所有因子
-finhack factor compute --code=002624.sz --factor=rimv_0 # 单个股票因子计算
 finhack factor mining --method=gplearn                  # 使用gplearn因子挖掘
 finhack factor mining --method=chatgpt --prompt=autoalpha --model=gpt-4-1106-preview
-finhack factor calc --formula="close/open"              # 计算自定义公式
+# 未列出: factor compute（未实现，抛 NotImplementedError）、factor calc（当前版本参数解析报错）
 
 ================================
 交易模块 (trader)
 ================================
+策略按市场分目录存放: strategies/{market}/{strategy}.py
+
 # 回测 (vendor=backtest)
-finhack trader run --vendor=backtest --strategy=demoStrategy
-finhack trader run --vendor=backtest --strategy=demoStrategy \\
-  --start_time=2024-01-01 --end_time=2024-12-31 --cash=1000000
+finhack trader run --vendor=backtest market=cn_stock strategy=buyhold \\
+  start_time=2024-01-02 end_time=2024-01-10 cash=1000000
 
-# 模拟交易 (vendor=sim)
-finhack trader run --vendor=sim --strategy=demoStrategy
+# 模拟盘 (vendor=unitrader；channel=paper 为本地模拟盘，其余 channel 对接交易网关)
+finhack trader run --vendor=unitrader channel=paper market=global_cryptospot strategy=buyhold \\
+  start_time=2024-01-01 end_time=2024-01-15
 
-# 实盘交易 (vendor=qmt/miniqmt)
-finhack trader run --vendor=qmt --strategy=demoStrategy
-finhack trader run --vendor=miniqmt --strategy=demoStrategy
+# 外部回测引擎 vendor（目录已注册：backtrader/rqalpha/zipline/veighna/nautilus/lean/freqtrade；未逐一验证）
+finhack trader run --vendor=backtrader market=cn_stock strategy=buyhold
 
 # 其他
 finhack trader show --id={instance_id}                  # 显示回测结果
-finhack trader auto                                    # 自动交易(多进程)
+finhack trader auto                                    # 自动交易(多进程)——涉及真实通道，确认配置后再用
 
 ================================
 模型训练模块 (trainer)
 ================================
 finhack trainer auto --vendor=lightgbm                  # 自动训练lightgbm
-finhack trainer run --vendor=lightgbm --market=cn_stock --freq=1d \\
-  --start_date=20200101 --valid_date=20210101 --end_date=20220101
+finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \\
+  start_date=20200101 valid_date=20210101 end_date=20220101
 
 ================================
 Web 服务模块 (server)
 ================================
-finhack server run port=5055                               # 启动 Flask server + dashboard
+finhack server run port=5055                           # 启动 Flask server + dashboard
 # 浏览器打开 http://localhost:5055/dashboard → 因子管理/分析/ML训练/回测/数据管理
 
 ================================
 常用流程
 ================================
-# 数据采集
-finhack collector run --vendor=tushare
-finhack collector fix --vendor=tushare --auto=true
-
-# 数据检查
-finhack check --target=data,cache                       # 检查数据和缓存完整性
-
-# 因子计算
-finhack factor run
-finhack factor analys --factor=pe_0
-
-# 训练与回测
-finhack trainer auto --vendor=lightgbm
-finhack trader run --vendor=backtest --strategy=xxx --model_id={hash}
+finhack collector run --vendor=tushare                 # 数据采集
+finhack check --target=data                            # 数据检查
+finhack factor run                                     # 因子计算
+finhack trainer auto --vendor=lightgbm                 # 训练
+finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
 
 更多文档: https://github.com/FinHackCN/FinHack
 """

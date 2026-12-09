@@ -141,11 +141,15 @@ class TradeCenter:
         return self._get_lot_size(symbol)
 
     def _normalize_volume(self, volume: float, symbol: str) -> float:
-        """标准化交易数量（按市场规则取整）"""
+        """标准化交易数量（按市场规则取整到最小交易单位的整数倍，浮点安全）"""
         lot_size = self._get_lot_size(symbol)
         if lot_size <= 0:
             return volume  # 支持小数（如加密货币）
-        return (volume // lot_size) * lot_size
+        # 【B03 修复】原 (volume // lot_size) * lot_size 有浮点噪声：
+        # 100 // 1e-8 = 9999999999 → 成交 99.99999999（每笔留一粒灰尘）；
+        # lot=100 时 299.99999999999994 // 100 = 2 → 被截成 200。
+        from ..utils.float_validation import round_volume_to_lot
+        return round_volume_to_lot(volume, lot_size)
 
     def _is_t_plus_one(self, symbol: str = None) -> bool:
         """判断当前市场是否T+1
