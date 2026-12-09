@@ -1,0 +1,52 @@
+#!/bin/bash
+# 全历史因子重算（除权事件驱动 v3）——scheduler: factors_full_rebuild
+# 触发条件（由 daily_adj_event_check 每日检测后经 API 触发；每月 1 号 cron 兜底直跑本脚本）：
+#   adj_factor 出现快照未覆盖的新跳变事件（真除权，非文件 mtime 变化）→ 全量重算；
+#   无新事件 → 跳过。
+# 全量内容：基础字段双套(前复权主名 + *_hfq) + 删旧 alpha191/101 → 全历史重算。
+# 快照策略：全部 rc=0 才写 adj_event_processed.txt（最后事件日期）+ touch adj_last_rebuild.txt。
+# 手动强制：./monthly_factors_rebuild.sh force
+# hk/crypto/future 不复权、无月度漂移，不在本任务范围（当年增量由 update_all 每日覆盖）。
+PY=/root/anaconda3/envs/finhack-dev/bin/python
+Y=$(date +%Y)
+F=/data/ssd2/finhack-dev/demo_project/data/factors/matrix/cn_stock/1d
+SNAP=/data/ssd2/finhack-dc/logs/adj_event_processed.txt
+REBUILD_STAMP=/data/ssd2/finhack-dc/logs/adj_last_rebuild.txt
+
+EV=$($PY /data/ssd2/finhack-dc/adj_event.py 45 2>/dev/null)
+LAST_EVENT=$(echo "$EV" | $PY -c "import json,sys; print(json.load(sys.stdin).get('last_event_date') or '')" 2>/dev/null)
+
+if [ "$1" != "force" ]; then
+    if [ -z "$LAST_EVENT" ]; then
+        echo "[factors_full_rebuild] 无除权事件(45天窗口)，跳过 $(date)"; exit 0
+    fi
+    if [ -f "$SNAP" ] && [ "$LAST_EVENT" = "$(cat "$SNAP")" ]; then
+        echo "[factors_full_rebuild] 最后事件 $LAST_EVENT 已处理，跳过 $(date)"; exit 0
+    fi
+fi
+echo "[factors_full_rebuild] 新除权事件: $LAST_EVENT (快照: $(cat "$SNAP" 2>/dev/null || echo 无))，开始全量重算 $(date)"
+
+echo "[factors_full_rebuild] cn_stock 基础字段(双套: front+_hfq) $(date)"
+$PY /data/ssd2/finhack-dev/test/setup_factors_parallel.py cn_stock 2010-01-01 ${Y}-12-31 0 0 1d front
+_rc1=$?
+echo "[factors_full_rebuild] cn_fund 基础字段(双套) $(date)"
+$PY /data/ssd2/finhack-dev/test/setup_factors_parallel.py cn_fund 2015-01-01 ${Y}-12-31 0 0 1d front
+_rc2=$?
+
+echo "[factors_full_rebuild] 删旧 alpha $(date)"
+find $F -name "alpha191_*.pkl" -delete
+find $F -name "alpha101_*.pkl" -delete
+
+echo "[factors_full_rebuild] alpha 全历史重算 $(date)"
+cd /data/ssd2/finhack-dev/demo_project
+$PY scripts/compute_alpha_step.py cn_stock 20100101 now alpha191,alpha101 12
+_rc3=$?
+
+if [ "$_rc1" = "0" ] && [ "$_rc2" = "0" ] && [ "$_rc3" = "0" ]; then
+    echo "$LAST_EVENT" > "$SNAP"
+    touch "$REBUILD_STAMP"
+    echo "[factors_full_rebuild] 完成 rc($_rc1/$_rc2/$_rc3)，快照已更新为事件 $LAST_EVENT $(date)"
+    exit 0
+fi
+echo "[factors_full_rebuild] 失败 rc($_rc1/$_rc2/$_rc3)，快照未更新(下次重试) $(date)"
+exit 1

@@ -1,0 +1,21 @@
+#!/bin/bash
+# 指标 1d 当年增量（scheduler: daily_indicators）——绕开 update_all.sh(demo_project 红线)的指标缺口
+# 每日 05:30 跑 cn_stock(189) + us_stock(171,_common)，当年区间幂等覆盖写
+PY=/root/anaconda3/envs/finhack-dev/bin/python
+Y=$(date +%Y)
+cd /data/ssd2/finhack-dev/demo_project
+$PY -c "
+import sys
+sys.path.insert(0, '/data/ssd2/finhack-dev/finhack')
+sys.path.insert(0, '/data/ssd2/finhack-dev/demo_project/data/cache')
+sys.argv = ['finhack']
+from finhack.api.functional import compute_factors
+for mkt, start in (('cn_stock', '${Y}0101'), ('us_stock', '${Y}0101')):
+    try:
+        compute_factors(task_list=['all'], market=mkt, freq='1d',
+                        start_date=start, end_date='now', process_num=8, kind='indicator')
+        print(f'[daily_indicators] {mkt} done', flush=True)
+    except Exception as e:
+        print(f'[daily_indicators] {mkt} FAILED: {e}', flush=True)
+        raise SystemExit(1)
+"

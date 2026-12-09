@@ -1,0 +1,2520 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>焚海 · 量化研究平台</title>
+<script src="/static/tailwind.play.js"></script>
+<script>
+tailwind.config={theme:{extend:{
+  colors:{
+    base:'#f5f6f9', surface:'#ffffff', 'surface-2':'#f1f3f8', 'surface-3':'#e8ecf2',
+    fg:'#1e2330', secondary:'#5a6478', muted:'#8a93a6',
+    accent:{DEFAULT:'#2563eb', light:'#3b82f6', dark:'#1d4ed8'},
+    up:'#059669', down:'#dc2626', warn:'#b45309', info:'#0891b2'
+  },
+  fontFamily:{sans:['Inter','system-ui','sans-serif'], mono:['JetBrains Mono','ui-monospace','monospace']}
+}}}
+</script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{background:#f5f6f9;color:#1e2330;font-family:Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:rgba(0,0,0,.16);border-radius:8px}
+::-webkit-scrollbar-thumb:hover{background:rgba(0,0,0,.28)}
+::-webkit-scrollbar-track{background:transparent}
+[v-cloak]{display:none}
+.tabular{font-variant-numeric:tabular-nums}
+.glass{background:rgba(255,255,255,.82);backdrop-filter:blur(14px) saturate(140%);-webkit-backdrop-filter:blur(14px) saturate(140%)}
+.card{background:#ffffff;border:1px solid rgba(0,0,0,.07);border-radius:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.card:hover{border-color:rgba(0,0,0,.12)}
+.inp{width:100%;background:#ffffff;border:1px solid rgba(0,0,0,.13);border-radius:11px;padding:9px 12px;font-size:13px;color:#1e2330;outline:none;transition:all .18s;font-family:inherit}
+.inp:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,142,230,.15)}
+.inp::placeholder{color:#9aa0b4}
+.btn{padding:9px 16px;border-radius:11px;font-size:13px;font-weight:500;cursor:pointer;transition:all .18s;border:none;display:inline-flex;align-items:center;gap:6px;font-family:inherit}
+.btn-primary{background:#2563eb;color:#fff}
+.btn-primary:hover{background:#1d4ed8}
+.btn-primary:disabled{opacity:.5;cursor:not-allowed}
+.btn-ghost{background:rgba(0,0,0,.04);color:#1e2330;border:1px solid rgba(0,0,0,.1)}
+.btn-ghost:hover{background:rgba(0,0,0,.08)}
+.pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:500}
+.pill-up{background:rgba(5,150,105,.12);color:#059669}.pill-down{background:rgba(220,38,38,.12);color:#dc2626}
+.pill-accent{background:rgba(37,142,230,.12);color:#2563eb}.pill-warn{background:rgba(180,83,9,.12);color:#b45309}
+.pill-info{background:rgba(8,145,178,.12);color:#0891b2}
+.nav-item{display:flex;align-items:center;gap:11px;padding:10px 13px;border-radius:12px;cursor:pointer;font-size:13.5px;color:#4b5563;transition:all .16s;position:relative}
+.nav-item:hover{color:#1e2330;background:rgba(0,0,0,.04)}
+.nav-item.active{color:#1e2330;background:rgba(37,142,230,.1)}
+.nav-item.active::before{content:'';position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:3px;background:#2563eb}
+.nav-item.active .ic{color:#2563eb}
+.nav-item svg{width:18px;height:18px;flex-shrink:0;color:#6b7280}
+.nav-item:hover svg{color:#4b5563}
+.nav-group-title{font-size:10px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.6px;padding:14px 13px 3px}
+.nav-item.active svg{color:#2563eb}
+table.dt{width:100%;border-collapse:collapse;font-size:13.5px;text-align:left}
+table.dt th{font-size:11px;font-weight:600;color:#8a93a6;text-transform:uppercase;letter-spacing:.6px;padding:13px 20px;cursor:pointer;user-select:none;white-space:nowrap;border-bottom:1px solid rgba(0,0,0,.08)}
+table.dt th:hover{color:#1e2330}
+table.dt td{padding:14px 20px;border-top:1px solid rgba(0,0,0,.05)}
+table.dt tbody tr{transition:background .12s}
+table.dt tbody tr:hover{background:rgba(37,142,230,.05)}
+.spin{width:14px;height:14px;border:2px solid rgba(0,0,0,.18);border-top-color:#2563eb;border-radius:50%;animation:sp 1s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.fade-enter-active,.fade-leave-active{transition:opacity .2s}
+.fade-enter-from,.fade-leave-to{opacity:0}
+.modal-bg{position:fixed;inset:0;background:rgba(82,88,102,.4);backdrop-filter:blur(6px);z-index:50;display:flex;align-items:center;justify-content:center}
+/* ===== 通用底部日志抽屉（回测/因子/训练/挖掘等所有任务共用） ===== */
+.logbar{position:relative;flex-shrink:0;border-top:1px solid rgba(0,0,0,.09);background:#fff;min-height:34px;display:flex;flex-direction:column}
+.loggrip{position:absolute;top:-4px;left:50%;transform:translateX(-50%);width:110px;height:9px;cursor:row-resize;z-index:3;display:flex;align-items:center;justify-content:center}
+.loggrip::after{content:'';width:46px;height:4px;border-radius:2px;background:rgba(0,0,0,.16);transition:background .15s}
+.loggrip:hover::after{background:#2563eb}
+/* ===== 策略库抽屉（详情页左侧滑出选策略） ===== */
+.strat-drawer{position:fixed;left:0;top:0;bottom:0;width:400px;max-width:88vw;background:#fff;z-index:60;display:flex;flex-direction:column;box-shadow:8px 0 32px rgba(15,23,42,.18);animation:sdin .18s ease}
+@keyframes sdin{from{transform:translateX(-24px);opacity:0}to{transform:none;opacity:1}}
+.strat-row{padding:10px 14px;cursor:pointer;border-left:3px solid transparent;transition:background .12s}
+.strat-row:hover{background:rgba(37,142,230,.06);border-left-color:#2563eb}
+.logbar-head{display:flex;align-items:center;gap:10px;height:34px;padding:0 14px;cursor:pointer;user-select:none;font-size:12px;color:#5a6478;flex-shrink:0}
+.logbar-head:hover{background:rgba(0,0,0,.015)}
+.logbar-body{height:236px;display:flex;flex-direction:column;border-top:1px solid rgba(0,0,0,.06)}
+.logtabs{display:flex;gap:2px;align-items:center;padding:5px 10px 0;border-bottom:1px solid rgba(0,0,0,.07);overflow-x:auto;flex-shrink:0;background:#fafbfc}
+.logtab{padding:4px 12px;font-size:11px;border-radius:7px 7px 0 0;cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:7px;color:#5a6478;border:1px solid transparent;border-bottom:none}
+.logtab:hover{background:rgba(0,0,0,.03)}
+.logtab.active{background:#0f172a;color:#e2e8f0}
+.logview{flex:1;overflow:auto;background:#0f172a;color:#cbd5e1;font:11px/1.75 'JetBrains Mono',ui-monospace,monospace;padding:8px 14px}
+.logline{white-space:pre-wrap;word-break:break-all}
+.logline.err{color:#fda4af}.logline.warn{color:#fcd34d}.logline.ok{color:#86efac}
+.logdot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.logdot.running{background:#3b82f6;animation:pulse 1.2s infinite}
+.logdot.pending{background:#94a3b8}
+.logdot.done{background:#10b981}
+.logdot.error{background:#f43f5e}
+@keyframes pulse{50%{opacity:.35}}
+.logprog{height:3px;background:#e6e9ef;flex-shrink:0;overflow:hidden}
+.logprog>div{height:100%;background:linear-gradient(90deg,#3b82f6,#8b5cf6);transition:width .8s}
+.skel{background:linear-gradient(90deg,#eef0f4,#e2e6ed,#eef0f4);background-size:200% 100%;animation:sk 1.3s infinite;border-radius:8px}
+@keyframes sk{to{background-position:-200% 0}}
+.tnum{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
+.fh-input{height:40px;padding:0 12px;border:1.5px solid rgba(0,0,0,.12);border-radius:10px;font-size:13px;background:#fff;color:#1e2330;transition:border-color .15s;box-sizing:border-box}
+.fh-input:focus{outline:none;border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.1)}
+select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%238a93a6'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;padding-right:28px}
+</style>
+</head>
+<body>
+<div id="app" v-cloak>
+
+<!-- 顶栏 -->
+<header class="glass border-b border-black/[0.06] sticky top-0 z-30 flex items-center px-5" style="height:58px">
+  <div class="flex items-center gap-3">
+    <div class="rounded-xl flex items-center justify-center" style="width:34px;height:34px;background:#3b82f6">
+      <span style="font-weight:800;color:#fff;font-size:15px">焚</span>
+    </div>
+    <div>
+      <div style="font-weight:700;font-size:16px;letter-spacing:.4px;line-height:1">焚海</div>
+    </div>
+    <span class="text-muted text-xs ml-2 hidden md:inline">量化研究平台</span>
+  </div>
+  <div class="flex items-center gap-2 ml-7">
+    <fselect v-model="g.market" :options="markets.map(m=>m.market)" @update="onGlobalMarket" w=140></fselect>
+    <fselect v-model="g.freq" :options="['1d','1m']" @update="onGlobalMarket" w=84></fselect>
+  </div>
+  <div class="ml-auto flex items-center gap-3">
+    <transition name="fade">
+      <div v-if="task" class="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs" :class="taskBg">
+        <span v-if="task.status==='pending'||task.status==='running'" class="spin"></span>
+        <span v-else>●</span>
+        <span>{{taskLabel}}</span>
+      </div>
+    </transition>
+  </div>
+</header>
+
+<div class="flex" style="height:calc(100vh - 58px)">
+  <!-- 侧边栏 -->
+  <aside class="border-r border-black/[0.06] py-4 px-3 flex flex-col gap-1" style="width:208px;background:#ffffff">
+    <template v-for="g in navGroups" :key="g.name">
+      <div class="nav-group-title">{{g.name}}</div>
+      <div v-for="n in g.items" :key="n.id" class="nav-item" :class="{active:navActive(n.id)}" @click="menu=n.id">
+        <i :data-lucide="n.icon" class="ic" style="width:17px;height:17px"></i><span>{{n.label}}</span>
+      </div>
+    </template>
+    <div class="mt-auto px-3 py-2 text-muted text-[11px]">v2 · modern</div>
+  </aside>
+
+  <!-- 主区 -->
+  <div class="flex-1 flex flex-col min-w-0">
+  <main class="flex-1 overflow-auto p-6">
+
+
+<!-- ============ 研究首页 ============ -->
+<section v-if="menu==='overview'">
+  <h1 class="text-2xl font-bold mb-1">研究首页</h1>
+  <p class="text-secondary text-sm mb-6">多市场量化研究的全局概览</p>
+  <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 mb-6">
+    <div class="card p-6">
+      <div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">市场</div>
+      <div class="text-4xl font-bold tabular">{{markets.length}}</div>
+    </div>
+    <div class="card p-6" style="border-color:rgba(59,130,246,.3);background:rgba(59,130,246,.08)">
+      <div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">已分析因子</div>
+      <div class="text-4xl font-bold tabular text-accent-light">{{analysis.length}}</div>
+    </div>
+    <div class="card p-6"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">ML 模型</div><div class="text-4xl font-bold tabular">{{models.length}}</div></div>
+    <div class="card p-6"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">回测记录</div><div class="text-4xl font-bold tabular">{{backtests.length}}</div></div>
+    <div class="card p-6"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">最佳夏普</div><div class="text-4xl font-bold tabular" :class="bestSharpe>=0?'text-up':'text-down'">{{fmt(bestSharpe,2)}}</div></div>
+  </div>
+  <div class="grid lg:grid-cols-2 gap-5">
+    <div class="card p-5">
+      <div class="flex items-center justify-between mb-3"><h3 class="font-semibold">最近回测</h3><span class="text-muted text-xs">点击查看</span></div>
+      <table class="dt">
+        <thead><tr><th class="!cursor-default">策略</th><th class="!cursor-default">市场</th><th class="!cursor-default text-right">收益</th><th class="!cursor-default text-right">夏普</th></tr></thead>
+        <tbody>
+          <tr v-for="b in backtests.slice(0,7)" :key="b.instance_id" @click="menu='strategy_edit';showBacktest(b.instance_id)" class="cursor-pointer">
+            <td>{{b.strategy}}</td><td class="text-secondary">{{b.market}}</td>
+            <td class="text-right tnum" :class="ret(b.total_return)>=0?'text-up':'text-down'">{{pct(ret(b.total_return))}}</td>
+            <td class="text-right tnum text-secondary">{{fmt(b.sharpe,2)}}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="card p-5">
+      <div class="flex items-center justify-between mb-3"><h3 class="font-semibold">Top 因子</h3><span class="text-muted text-xs">按 score</span></div>
+      <table class="dt">
+        <thead><tr><th class="!cursor-default">因子</th><th class="!cursor-default text-right">IC</th><th class="!cursor-default text-right">IR</th><th class="!cursor-default text-right">score</th></tr></thead>
+        <tbody>
+          <tr v-for="a in analysis.slice(0,7)" :key="a.factor_name" @click="menu='research';fd.name=a.factor_name;detailFactor()" class="cursor-pointer">
+            <td class="text-accent-light">{{a.factor_name}}</td>
+            <td class="text-right tnum">{{fmt(a.IC,3)}}</td><td class="text-right tnum">{{fmt(a.IR,3)}}</td>
+            <td class="text-right tnum font-semibold">{{fmt(a.score,2)}}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 因子研究（WorldQuant 式详情页） ============ -->
+<section v-if="menu==='research'">
+  <h1 class="text-2xl font-bold mb-1">因子研究</h1>
+  <p class="text-secondary text-sm mb-6">WorldQuant 式深度因子分析 · Testing 检查 / 年度明细 / 相关性</p>
+  <div v-if="g.freq==='1m'" class="card p-4 mb-5 flex items-start gap-3" style="background:rgba(245,158,11,.08);border-left:3px solid #f59e0b">
+    <i data-lucide="alert-triangle" style="width:18px;height:18px;color:#f59e0b;flex-shrink:0;margin-top:1px"></i>
+    <div class="text-sm"><strong>1m 频率暂不支持分析</strong> · 分析引擎为日频口径（IC/IR/Sharpe、forward return 全按"天"算），1m 会被降采样到日（每日仅取首 bar），结果等同 1d、不是分钟级。请把上方频率切到 <strong>1d</strong> 再做深度分析。</div>
+  </div>
+  <div class="card p-5 mb-5">
+    <div class="flex flex-wrap items-end gap-3">
+      <div><label class="text-xs text-muted block mb-1.5">因子名</label>
+        <input class="inp" v-model="fd.name" placeholder="alpha191_001" style="width:230px" @keyup.enter="detailFactor"></div>
+      <div><label class="text-xs text-muted block mb-1.5">起始</label><input class="inp" v-model="fd.start" style="width:130px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">截止</label><input class="inp" v-model="fd.end" style="width:130px"></div>
+      <button class="btn btn-primary" @click="detailFactor" :disabled="fd.loading">
+        <span v-if="fd.loading" class="spin"></span>{{fd.loading?'分析中…':'深度分析'}}</button>
+      <button class="btn btn-ghost" @click="showCutoffs=!showCutoffs" :class="{'btn-primary':showCutoffs}" title="检查项阈值配置"><i data-lucide="settings" style="width:14px;height:14px"></i></button>
+      <div class="text-xs text-muted ml-2 self-center">市场 {{g.market}} / {{g.freq}}</div>
+    </div>
+    <!-- 齿轮 cutoff 面板 -->
+    <div v-if="showCutoffs&&fd.data" class="mt-4 pt-4" style="border-top:1px solid rgba(0,0,0,.06)">
+      <div class="flex items-center mb-3"><span class="font-semibold text-sm">Testing 检查阈值（改后实时重算）</span>
+        <button class="btn btn-ghost !py-0.5 !px-2 ml-auto text-xs" @click="cutoffs=JSON.parse(JSON.stringify(fd.data.default_cutoffs||{}))">重置默认</button></div>
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        <div class="card p-2.5" v-for="(cm,key) in cutoffs" :key="key">
+          <div class="text-[10px] text-muted uppercase tracking-wider">{{key}}</div>
+          <div class="flex items-center gap-1.5 mt-1"><span class="text-xs text-muted">{{cm.op}}</span>
+            <input class="inp !py-1 !px-2 text-sm" type="number" step="0.01" v-model.number="cm.val" style="width:72px"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="fd.loading" class="card p-6"><div class="skel h-64"></div></div>
+
+  <div v-else-if="fd.data && !fd.data.error">
+    <!-- Testing 检查 -->
+    <div class="card p-5 mb-5">
+      <div class="flex items-center mb-3">
+        <h3 class="font-semibold">Testing 检查</h3>
+        <span class="ml-3 text-xs flex gap-1.5">
+          <span class="pill pill-up">{{checkGroups.pass.length}} PASS</span>
+          <span class="pill pill-warn">{{checkGroups.warning.length}} WARN</span>
+          <span class="pill pill-down">{{checkGroups.fail.length}} FAIL</span></span>
+      </div>
+      <div>
+        <div v-for="c in checks" :key="c.key" class="flex items-center py-1.5 text-sm" style="border-bottom:1px solid rgba(0,0,0,.04)">
+          <span class="w-1.5 h-1.5 rounded-full mr-2.5" :class="{'bg-emerald-500':c.status==='pass','bg-amber-500':c.status==='warning','bg-rose-500':c.status==='fail'}"></span>
+          <span class="text-secondary">{{c.name}}</span>
+          <span class="text-muted text-xs ml-2">{{c.desc}}</span>
+          <span class="ml-auto tnum">{{c.value}} <span class="text-muted">{{c.direction}} {{c.cutoff}}</span></span>
+          <span class="pill ml-2" :class="{'pill-up':c.status==='pass','pill-warn':c.status==='warning','pill-down':c.status==='fail'}">{{c.status.toUpperCase()}}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Period 切换（IS 全段 / OS 样本外） -->
+    <div class="flex flex-wrap items-center gap-3 mb-5 card p-3">
+      <span class="text-xs text-muted font-medium">Period</span>
+      <button class="btn btn-ghost !py-1 !px-3 text-sm" :class="{'btn-primary':stage==='is'}" @click="setStage('is')">IS（全段）</button>
+      <button class="btn btn-ghost !py-1 !px-3 text-sm" :class="{'btn-primary':stage==='os'}" @click="setStage('os')" :disabled="!fd.data.os" :title="fd.data.os?'':'OS 样本不足,调小 OS 占比'">OS（样本外）</button>
+      <div class="ml-auto flex items-center gap-1.5 text-xs text-muted">OS 占比
+        <input class="inp !py-1 !px-2 text-sm" type="number" step="0.05" min="0.05" max="0.95" v-model.number="osRatio" style="width:64px" @change="changeOsRatio" :disabled="fd.loading">
+      </div>
+      <span class="text-xs text-muted" v-if="fd.data.os_boundary_date">分界 <span class="text-accent-light font-medium">{{fd.data.os_boundary_date}}</span></span>
+      <span class="text-xs text-muted" v-else-if="stage==='is'">（OS 样本不足）</span>
+    </div>
+
+    <!-- 指标卡 -->
+    <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 mb-5">
+      <div class="card p-4 mb-2 lg:col-span-4 text-xs text-muted" v-if="stage==='os'" style="background:rgba(245,158,11,.06)">
+        OS（样本外）指标：仅在末尾 {{(osRatio*100).toFixed(0)}}% 交易日的子窗口上重算 · 分界 {{fd.data.os_boundary_date}}
+      </div>
+      <div class="card p-5" v-for="m in summaryCards" :key="m.l">
+        <div class="text-[11px] text-muted uppercase tracking-wider mb-2 font-medium">{{m.l}}</div>
+        <div class="text-2xl font-bold tabular" :class="m.c">{{m.v}}</div>
+      </div>
+    </div>
+
+    <!-- 主图 + navigator -->
+    <div class="card p-5 mb-5">
+      <div class="flex items-center gap-2 mb-3">
+        <button class="btn btn-ghost !py-1 !px-3 text-sm" :class="{'btn-primary':mainView==='ls'}" @click="switchMain('ls')">多空净值</button>
+        <button class="btn btn-ghost !py-1 !px-3 text-sm" :class="{'btn-primary':mainView==='q'}" @click="switchMain('q')">分位分层</button>
+        <button class="btn btn-ghost !py-1 !px-3 text-sm" :class="{'btn-primary':mainView==='ic'}" @click="switchMain('ic')">IC 时序</button>
+        <span class="text-xs text-muted ml-auto">{{fd.data.main_day}}d forward · 拖动下方滑块缩放</span>
+      </div>
+      <div ref="d_main" style="height:420px"></div>
+    </div>
+
+    <!-- IC衰减 + 分布 -->
+    <div class="grid lg:grid-cols-2 gap-5 mb-5">
+      <div class="card p-5"><h3 class="font-semibold mb-3">因子分布</h3><div ref="d_dist" style="height:240px"></div></div>
+      <div class="card p-5"><h3 class="font-semibold mb-3">IC 衰减 (horizon)</h3><div ref="d_decay" style="height:240px"></div></div>
+    </div>
+
+    <!-- 年度明细表 -->
+    <div class="card p-5 mb-5" v-if="yearlyRows.length">
+      <h3 class="font-semibold mb-3">年度明细<span class="text-xs text-muted font-normal ml-2" v-if="stage==='os'">（样本外）</span></h3>
+      <div class="overflow-auto">
+        <table class="dt">
+          <thead><tr>
+            <th @click="yearSort.toggle('year')">年份</th>
+            <th @click="yearSort.toggle('IC')">IC</th>
+            <th @click="yearSort.toggle('IR')">IR</th>
+            <th @click="yearSort.toggle('Sharpe')">Sharpe</th>
+            <th @click="yearSort.toggle('ls_return')">多空收益</th>
+            <th @click="yearSort.toggle('drawdown')">回撤</th>
+            <th @click="yearSort.toggle('win_rate')">胜率</th>
+            <th @click="yearSort.toggle('count')">样本</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="y in yearlyRows" :key="y.year">
+              <td class="font-semibold">{{y.year}}</td>
+              <td class="text-right tnum">{{fmt(y.IC,4)}}</td>
+              <td class="text-right tnum">{{fmt(y.IR,3)}}</td>
+              <td class="text-right tnum">{{fmt(y.Sharpe,3)}}</td>
+              <td class="text-right tnum" :class="y.ls_return>=0?'text-up':'text-down'">{{pct(y.ls_return)}}</td>
+              <td class="text-right tnum text-down">{{pct(y.drawdown)}}</td>
+              <td class="text-right tnum">{{pct(y.win_rate)}}</td>
+              <td class="text-right tnum text-muted">{{y.count}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 相关性 -->
+    <div class="grid lg:grid-cols-2 gap-5">
+      <div class="card p-5">
+        <h3 class="font-semibold mb-3">IC 自相关（信号稳定性）</h3>
+        <div class="grid grid-cols-3 gap-3 mb-3">
+          <div><div class="text-[10px] text-muted uppercase tracking-wider">换手率</div><div class="text-lg font-bold tabular mt-0.5">{{fmt(fd.data.turnover,3)}}</div></div>
+          <div><div class="text-[10px] text-muted uppercase tracking-wider">IC自相关</div><div class="text-lg font-bold tabular mt-0.5" :class="fd.data.ic_autocorr>=0?'text-up':'text-down'">{{fmt(fd.data.ic_autocorr,3)}}</div></div>
+          <div><div class="text-[10px] text-muted uppercase tracking-wider">胜率</div><div class="text-lg font-bold tabular mt-0.5">{{pct(fd.data.win_rate)}}</div></div>
+        </div>
+        <div ref="d_acf" style="height:200px"></div>
+      </div>
+      <div class="card p-5">
+        <h3 class="font-semibold mb-3">因子间相关性（top-10）</h3>
+        <div v-if="!corrLoaded" class="flex items-center justify-center" style="height:320px">
+          <button class="btn btn-primary" @click="loadCorr" :disabled="corrLoading"><span v-if="corrLoading" class="spin"></span>{{corrLoading?'计算中（~30-60s）…':'加载相关性分析'}}</button>
+        </div>
+        <template v-else>
+          <div ref="d_corr" style="height:320px"></div>
+          <table class="dt mt-3" v-if="corrData&&corrData.top_related&&corrData.top_related.length">
+            <thead><tr><th>最相关因子</th><th class="text-right">相关</th><th class="text-right">Sharpe</th><th class="text-right">IC</th></tr></thead>
+            <tbody>
+              <tr v-for="r in corrData.top_related" :key="r.name" class="cursor-pointer" @click="fd.name=r.name;detailFactor()">
+                <td class="text-accent-light">{{r.name}}</td>
+                <td class="text-right tnum" :class="r.corr>=0?'text-up':'text-down'">{{fmt(r.corr,3)}}</td>
+                <td class="text-right tnum">{{fmt(r.Sharpe,3)}}</td>
+                <td class="text-right tnum">{{fmt(r.IC,4)}}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </div>
+    </div>
+  </div>
+  <div v-else-if="fd.data && fd.data.error" class="card p-10 text-center text-secondary">{{fd.data.error}}</div>
+  <div v-else class="card p-12 text-center text-muted">输入因子名，点击「深度分析」</div>
+</section>
+
+<!-- ============ 因子分析榜 ============ -->
+<section v-if="menu==='analysis'">
+  <h1 class="text-2xl font-bold mb-1">因子分析榜</h1>
+  <p class="text-secondary text-sm mb-6">{{analysis.length}} 个已分析因子 · 点击表头排序 · 点击行深度分析</p>
+  <div v-if="g.freq==='1m'" class="card p-4 mb-5 flex items-start gap-3" style="background:rgba(245,158,11,.08);border-left:3px solid #f59e0b">
+    <i data-lucide="alert-triangle" style="width:18px;height:18px;color:#f59e0b;flex-shrink:0;margin-top:1px"></i>
+    <div class="text-sm"><strong>1m 频率暂不支持分析</strong> · 分析引擎为日频口径，1m 会被降采样到日（结果等同 1d）。下方榜单为空属正常，请把频率切到 <strong>1d</strong>。</div>
+  </div>
+  <div class="card p-5">
+    <div class="flex items-center gap-3 mb-4">
+      <input class="inp" v-model="anFilter" placeholder="🔍 过滤因子名" style="width:260px">
+      <span class="text-muted text-xs">{{filteredAnalysis.length}} 条</span>
+    </div>
+    <div class="overflow-auto" style="max-height:calc(100vh - 250px)">
+      <table class="dt">
+        <thead><tr>
+          <th @click="anSort.toggle('factor_name')">因子</th>
+          <th class="text-right" @click="anSort.toggle('IC')">IC</th>
+          <th class="text-right" @click="anSort.toggle('IR')">IR</th>
+          <th class="text-right" @click="anSort.toggle('Sharpe')">Sharpe</th>
+          <th class="text-right" @click="anSort.toggle('score')">score</th>
+          <th @click="anSort.toggle('source')">来源</th>
+          <th class="!cursor-default">区间</th>
+          <th class="!cursor-default">公式</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="a in paginated(sortedAnalysis, anPage, 30)" :key="a.factor_name+a.hash" @click="menu='research';fd.name=a.factor_name;detailFactor()" class="cursor-pointer">
+            <td class="text-accent-light">{{a.factor_name}}</td>
+            <td class="text-right tnum">{{fmt(a.IC,4)}}</td>
+            <td class="text-right tnum">{{fmt(a.IR,4)}}</td>
+            <td class="text-right tnum">{{fmt(a.Sharpe,4)}}</td>
+            <td class="text-right tnum font-semibold">{{fmt(a.score,3)}}</td>
+            <td><span class="pill" :class="a.source==='gplearn'?'pill-info':(a.source?'pill-accent':'')">{{a.source||'-'}}</span></td>
+            <td class="text-muted text-xs tnum">{{a.start_date}}~{{a.end_date}}</td>
+            <td class="text-muted text-xs truncate" style="max-width:240px">{{a.formula||'-'}}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="flex items-center justify-center gap-2 mt-4" v-if="sortedAnalysis.length>30">
+      <button class="btn btn-ghost" :disabled="anPage===1" @click="anPage--">‹</button>
+      <span class="text-xs text-muted">{{anPage}} / {{Math.ceil(sortedAnalysis.length/30)}}</span>
+      <button class="btn btn-ghost" :disabled="anPage>=Math.ceil(sortedAnalysis.length/30)" @click="anPage++">›</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 策略库列表页 ============ -->
+<section v-if="menu==='strategy'">
+  <div class="flex items-center mb-1">
+    <h1 class="text-2xl font-bold">策略库</h1>
+    <span class="text-muted text-xs ml-3 mt-1.5">{{stRows.length}} 个策略 · 点击进入编辑 / 回测</span>
+  </div>
+  <p class="text-secondary text-sm mb-3">全部市场的策略文件 · 属性一览 · 点击打开编辑器</p>
+  <div class="card p-5">
+    <div class="flex items-center gap-2 mb-4 flex-wrap">
+      <input class="inp" v-model="stFilter" placeholder="🔍 搜索策略名" style="width:220px">
+      <fselect v-model="stMarket" :options="stMarketOpts" w=150></fselect>
+      <fselect v-model="stFreq" :options="[{value:'',label:'全部频率'},{value:'1d',label:'1d'},{value:'1m',label:'1m'}]" w=110></fselect>
+      <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer"><input type="checkbox" v-model="stShowBase" class="accent-blue-600"> 显示基类</label>
+      <span class="flex-1"></span>
+      <button class="btn btn-primary" @click="menu='strategy_edit';ed.creating=true;ed.newName=''"><i data-lucide="plus" style="width:14px;height:14px"></i> 新建策略</button>
+      <button class="btn btn-ghost" @click="loadStList" title="刷新"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i></button>
+    </div>
+    <div class="overflow-auto" style="max-height:calc(100vh - 290px)">
+      <table class="dt">
+        <thead><tr>
+          <th @click="stSort.toggle('name')">策略</th>
+          <th @click="stSort.toggle('market')">市场</th>
+          <th @click="stSort.toggle('freq')">频率</th>
+          <th class="text-right" @click="stSort.toggle('size')">大小</th>
+          <th @click="stSort.toggle('mtime')">修改时间</th>
+          <th class="text-right" @click="stSort.toggle('bt_count')">回测</th>
+          <th class="text-right" @click="stSort.toggle('best_ret')">最佳收益</th>
+          <th class="text-right">最佳夏普</th>
+          <th></th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="s in stRows" :key="s.market+s.name" @click="openStDetail(s)" class="cursor-pointer">
+            <td>
+              <div class="text-accent-light font-medium">{{s.name}}</div>
+              <div v-if="s.name_cn||s.desc" class="text-[11px] text-muted truncate" style="max-width:300px" :title="s.desc">{{s.name_cn ? s.name_cn+' · ' : ''}}{{s.desc}}</div>
+            </td>
+            <td><span class="pill pill-info">{{s.market}}</span></td>
+            <td><span class="pill" :class="s.freq==='1m'?'pill-warn':(s.freq==='1d'?'pill-accent':'')">{{s.freq}}</span></td>
+            <td class="text-right text-muted text-xs tnum">{{fmtBytes(s.size)}}</td>
+            <td class="text-muted text-xs" :class="syncFresh(s.mtime)">{{fmtRel(s.mtime)}}</td>
+            <td class="text-right tnum">{{btStatOf(s).count}}</td>
+            <td class="text-right tnum font-semibold" :class="ret(btStatOf(s).best)>=0?'text-up':'text-down'">{{btStatOf(s).count?pct(ret(btStatOf(s).best)):'-'}}</td>
+            <td class="text-right tnum text-secondary">{{btStatOf(s).count?fmt(btStatOf(s).sharpe,2):'-'}}</td>
+            <td class="text-right"><button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click.stop="openStDetail(s)">打开 ›</button></td>
+          </tr>
+          <tr v-if="!stRows.length"><td colspan="9" class="text-center text-muted py-10">无匹配策略</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 策略详情（编辑 + 回测） ============ -->
+<section v-if="menu==='strategy_edit'">
+  <div class="flex items-center gap-2 mb-1">
+    <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="menu='strategy'" title="返回策略库"><i data-lucide="arrow-left" style="width:14px;height:14px"></i> 策略库</button>
+    <h1 class="text-2xl font-bold">{{ed.name||'策略详情'}}</h1>
+    <span class="pill pill-info mt-1">{{ed.market}}</span>
+    <span v-if="stMetaOf(ed.market,ed.name)" class="text-secondary text-sm mt-1.5 truncate" style="max-width:480px" :title="stMetaOf(ed.market,ed.name).desc">{{stMetaOf(ed.market,ed.name).name_cn}} · {{stMetaOf(ed.market,ed.name).desc}}</span>
+  </div>
+  <p class="text-secondary text-sm mb-3">编辑 → 一键回测（自动保存）· 实时权益曲线 · 完整报告</p>
+  <div class="grid gap-4" style="grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);height:calc(100vh - 130px)">
+    <!-- 左:编辑器 + 回测配置工具栏（策略选择走左侧策略库抽屉） -->
+    <div class="card p-4 flex flex-col" style="min-width:0">
+      <div class="flex items-center gap-1.5 mb-2 flex-wrap">
+        <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="openStratDrawer" title="打开策略库抽屉"><i data-lucide="library" style="width:13px;height:13px"></i> 策略库</button>
+        <div v-if="ed.creating" class="flex items-center gap-1">
+          <input class="inp !py-1 !px-2 text-xs" v-model="ed.newName" placeholder="策略名(字母数字_)" style="width:140px" @keyup.enter="newStrategy">
+          <button class="btn btn-primary !py-1 !px-2 text-xs" @click="newStrategy">创建</button>
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="ed.creating=false">取消</button>
+        </div>
+        <button v-else class="btn btn-ghost !py-1 !px-2 text-xs" @click="ed.creating=true;ed.newName=''" title="新建策略"><i data-lucide="plus" style="width:13px;height:13px"></i></button>
+        <span style="width:1px;height:18px;background:rgba(0,0,0,.1)"></span>
+        <input class="inp !py-1 !px-2 text-xs tnum" v-model="bt.start" style="width:84px" title="开始日期">
+        <input class="inp !py-1 !px-2 text-xs tnum" v-model="bt.end" style="width:84px" title="结束日期">
+        <input class="inp !py-1 !px-2 text-xs tnum" v-model="bt.cash" style="width:78px" title="资金">
+        <fselect v-model="bt.freq" :options="['1d','1m']" w=64></fselect>
+        <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="bt.showAdv=!bt.showAdv" :class="{'btn-primary':bt.showAdv}">高级</button>
+        <span class="flex-1"></span>
+        <button class="btn btn-ghost !py-1 !px-2.5 text-xs" @click="saveStrategy()" :disabled="!ed.name" title="保存"><i data-lucide="save" style="width:13px;height:13px"></i></button>
+        <button class="btn btn-primary !py-1 !px-3 text-xs" @click="runFromEditor" :disabled="btRun.running||!ed.name">
+          <span v-if="btRun.running" class="spin"></span>{{btRun.running?'回测中…':(bt.vendor!=='backtest'?'▶ '+bt.vendor+' 回测':'▶ 运行回测')}}</button>
+        <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="openVersions" :disabled="!ed.name" title="历史版本"><i data-lucide="history" style="width:13px;height:13px"></i></button>
+      </div>
+      <div v-if="bt.showAdv" class="grid grid-cols-3 gap-1.5 mb-2 p-2 rounded-lg" style="background:rgba(0,0,0,.03)">
+        <div class="flex items-center gap-1.5 col-span-1" :title="'回测引擎（vendor）：外部引擎结果落 '+bt.vendor+'_results，可在「多引擎对账」与 native 互证。注意：外部引擎窗口内基准/股票池等附加参数暂不生效（跟随策略默认语义）'">
+          <span class="text-[10px] text-muted whitespace-nowrap">引擎</span>
+          <fselect v-model="bt.vendor" :options="vendorOpts" w=150></fselect>
+          <span v-if="bt.vendor!=='backtest'" class="pill pill-warn !text-[10px]">{{vendorEnvOf(bt.vendor)}}</span>
+        </div>
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.benchmark" placeholder="基准 000300.SH">
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.universe" placeholder="股票池 000001.SZ,…">
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.params" placeholder='参数 {"fast":10}'>
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.adv.slip" placeholder="滑点 0.001">
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.adv.open_commission" placeholder="开仓佣金">
+        <input class="inp !py-1 !px-2 text-xs" v-model="bt.adv.close_commission" placeholder="平仓佣金">
+      </div>
+      <div class="flex items-center mb-2">
+        <span v-if="bt.showModel&&bt.model_id" class="text-xs"><span class="pill pill-info">AI模型</span> <code class="text-accent-light">{{bt.model_id.slice(0,12)}}…</code> <button class="text-xs text-muted hover:text-down" @click="bt.model_id='';bt.showModel=false" title="取消模型">×</button></span>
+        <span v-if="btRun.running" class="ml-auto text-xs text-accent">{{btRun.pct}}% ({{btRun.done}}/{{btRun.total||'?'}})</span>
+        <span v-else-if="btRun.error" class="ml-auto text-xs text-down">回测失败</span>
+        <span v-else class="ml-auto text-xs text-muted">{{strategies.length}} 个策略 · {{ed.market}}</span>
+      </div>
+      <transition name="fade">
+        <div v-if="ver.show" class="modal-bg" @click.self="ver.show=false">
+          <div class="card p-5" style="width:560px;max-height:80vh;overflow:auto">
+            <div class="flex items-center mb-3"><h3 class="font-semibold flex-1">{{ed.name}} · 历史版本 ({{ver.list.length}})</h3><button class="btn btn-ghost" @click="ver.show=false">关闭</button></div>
+            <div v-if="!ver.list.length" class="text-muted text-sm text-center py-6">暂无历史版本（保存后会自动存档）</div>
+            <div v-for="v in ver.list" :key="v.ts" class="flex items-center p-2.5 rounded-lg mb-1.5" style="background:rgba(0,0,0,.03)">
+              <div class="flex-1"><div class="text-sm tabular">{{v.ts}}</div><div class="text-xs text-muted">{{(v.size/1024).toFixed(1)}} KB</div></div>
+              <button class="btn btn-ghost" style="padding:4px 12px" @click="viewVersion(v.ts)">查看</button>
+              <button class="btn btn-primary ml-1.5" style="padding:4px 12px" @click="restoreVersion(v.ts)">恢复</button>
+            </div>
+          </div>
+        </div>
+      </transition>
+      <div v-if="btRun.error" class="text-xs text-down p-2 rounded-lg mb-2" style="background:rgba(220,38,38,.06)"><b>回测失败</b><pre style="white-space:pre-wrap;margin-top:4px;font-size:11px">{{btRun.error}}</pre></div>
+      <div class="relative flex-1 rounded-xl overflow-hidden" style="min-height:280px">
+        <div ref="monaco" class="absolute inset-0"></div>
+        <div v-if="edLoading" class="absolute inset-0 flex items-center justify-center text-muted text-sm" style="background:#fafbfc;z-index:5"><span class="spin"></span>&nbsp;编辑器加载中…</div>
+      </div>
+    </div>
+    <div class="overflow-auto" style="max-height:calc(100vh - 130px)">
+      <!-- 实时回测面板（运行中，右侧大区）；运行日志看底部全局日志抽屉 -->
+      <div v-if="btRun.running && !bt.report" class="space-y-5">
+        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div v-for="m in liveMetrics" :key="m.l" class="card p-3.5">
+            <div class="text-[10px] text-muted uppercase tracking-wider mb-1">{{m.l}}</div>
+            <div class="text-xl font-bold tabular" :class="m.c">{{m.v}}</div>
+          </div>
+        </div>
+        <div class="card p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="font-semibold">实时权益曲线</h3>
+            <span class="text-xs text-muted">{{btRun.done}}/{{btRun.total||'?'}} 天 · {{btRun.pct}}%</span>
+          </div>
+          <div class="h-2 rounded-full overflow-hidden mb-3" style="background:rgba(0,0,0,.08)"><div class="h-full" :style="{width:btRun.pct+'%',background:'#2563eb',transition:'width .3s'}"></div></div>
+          <div ref="btLiveChart" style="height:380px"></div>
+          <div v-if="btRun.equity.length<2" class="text-center text-muted text-sm" style="margin-top:-220px;position:relative;z-index:1;pointer-events:none">等待回测数据…（加载因子/撮合中）</div>
+        </div>
+      </div>
+      <div v-if="bt.report" class="space-y-5">
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div v-for="m in btMetrics" :key="m.l" class="card p-4">
+            <div class="text-xs text-muted uppercase tracking-wider mb-1.5">{{m.l}}</div>
+            <div class="text-2xl font-bold tabular" :class="m.c">{{m.v}}</div>
+          </div>
+        </div>
+        <!-- 完整绩效指标（W3 富指标分组） -->
+        <div class="card p-5">
+          <div class="flex items-center mb-3 gap-2">
+            <h3 class="font-semibold">完整绩效指标</h3>
+            <div class="ml-auto flex gap-1">
+              <button class="btn" :class="btTab==='chart'?'btn-primary':'btn-ghost'" style="padding:4px 12px" @click="btTab='chart'">图表</button>
+              <button class="btn" :class="btTab==='qs'?'btn-primary':'btn-ghost'" style="padding:4px 12px" @click="btTab='qs';loadQS()">quantstats 报告</button>
+            </div>
+          </div>
+          <div v-if="btTab==='chart'" class="grid md:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div v-for="g in richGroups" :key="g.group" class="p-3 rounded-xl" style="background:rgba(0,0,0,.03);border:1px solid rgba(0,0,0,.06)">
+              <div class="text-xs font-semibold text-accent mb-2">{{g.group}}</div>
+              <div v-for="it in g.items" :key="it.l" class="flex justify-between text-xs py-0.5"><span class="text-muted">{{it.l}}</span><span class="tabular">{{fmtMetric(it.v)}}</span></div>
+            </div>
+          </div>
+          <iframe v-else-if="btTab==='qs'" :src="`/api/backtest/${bt.report.instance_id}/quantstats`" style="width:100%;height:720px;border:0;background:#fff" v-show="qsLoaded"></iframe>
+          <div v-else-if="btTab==='qs'" class="text-center text-muted py-12 text-sm">加载 quantstats 报告…</div>
+        </div>
+        <div class="card p-5"><h3 class="font-semibold mb-3">净值曲线</h3><div ref="bt_nav" style="height:340px"></div></div>
+        <div class="card p-5"><h3 class="font-semibold mb-3">回撤 (Underwater)</h3><div ref="bt_dd" style="height:200px"></div></div>
+        <div class="card p-5" v-if="bt.report.daily_history&&bt.report.daily_history.length">
+          <h3 class="font-semibold mb-3">每日资产 / 持仓 / 盈亏</h3>
+          <div ref="bt_daily" style="height:260px"></div>
+        </div>
+        <div class="card p-5">
+          <div class="flex items-center justify-between mb-3"><h3 class="font-semibold">交易记录</h3><span class="text-muted text-xs">{{bt.report.trade_total}} 笔</span></div>
+          <div v-if="bt.report.trades.length" class="overflow-auto" style="max-height:300px">
+            <table class="dt">
+              <thead><tr><th class="!cursor-default">时间</th><th class="!cursor-default">代码</th><th class="!cursor-default">方向</th><th class="!cursor-default text-right">数量</th><th class="!cursor-default text-right">价格</th><th class="!cursor-default text-right">金额</th></tr></thead>
+              <tbody>
+                <tr v-for="(t,i) in bt.report.trades" :key="i">
+                  <td class="text-muted text-xs tnum">{{(t.trade_time||'').slice(0,19)}}</td>
+                  <td class="tnum">{{t.symbol}}</td>
+                  <td><span class="pill" :class="t.side==='buy'?'pill-up':(t.side==='sell'?'pill-down':'pill-warn')">{{t.side}}</span></td>
+                  <td class="text-right tnum">{{fmt(t.volume,0)}}</td>
+                  <td class="text-right tnum">{{fmt(t.price,3)}}</td>
+                  <td class="text-right tnum text-secondary">{{fmt(t.amount,0)}}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="text-center text-muted py-8 text-sm">该引擎路径暂未记录逐笔交易明细（trade_num={{bt.report.trade_num}}），请看上方「每日资产/持仓/盈亏」图</div>
+          <div v-if="bt.report.trade_total>bt.report.size" class="flex items-center justify-center gap-2 mt-3">
+            <button class="btn btn-ghost" :disabled="bt.page===1" @click="pageTrades(bt.page-1)">‹</button>
+            <span class="text-xs text-muted">第 {{bt.page}} / {{Math.ceil(bt.report.trade_total/bt.report.size)}} 页</span>
+            <button class="btn btn-ghost" :disabled="bt.page>=Math.ceil(bt.report.trade_total/bt.report.size)" @click="pageTrades(bt.page+1)">›</button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="card p-20 text-center text-muted">编辑策略 → 点「▶ 运行回测」<br>结果、实时曲线、报告都在这里展示</div>
+    </div>
+  </div>
+</section>
+
+<!-- 策略编辑已合并到「策略」面板（menu='strategy'），原独立 editor section 删除 -->
+
+<!-- 特征池选择器弹窗 -->
+<transition name="fade">
+  <div v-if="featPool.show" class="modal-bg" @click.self="featPool.show=false">
+    <div class="card p-5" style="width:640px;max-height:80vh;overflow:auto">
+      <div class="flex items-center mb-3">
+        <h3 class="font-semibold flex-1">特征池 · {{tr.market}} · {{featPoolList.length}} 个因子可选</h3>
+        <div class="flex gap-1.5">
+          <input class="inp !py-1 !px-2 text-xs" v-model="featPool.filter" placeholder="🔍 过滤" style="width:120px">
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="featSelectAll">全选</button>
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="featInvert">反选</button>
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="featRandom(10)">随机10</button>
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="featClear">清空</button>
+          <button class="btn btn-primary !py-1 !px-3 text-xs" @click="featConfirm">确定（{{trSel.length}}）</button>
+          <button class="btn btn-ghost !py-1 !px-2 text-xs" @click="featPool.show=false" title="关闭"><i data-lucide="x" style="width:13px;height:13px"></i></button>
+        </div>
+      </div>
+      <div class="grid grid-cols-3 md:grid-cols-4 gap-1.5 overflow-auto" style="max-height:50vh">
+        <label v-for="f in featFiltered" :key="f" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer text-xs transition"
+          :style="trSel.includes(f)?'background:rgba(37,142,230,.12);color:#2563eb':'background:rgba(0,0,0,.03);color:#4b5563'"
+          @mouseover="$event.currentTarget.style.background=trSel.includes(f)?'rgba(37,142,230,.16)':'rgba(0,0,0,.06)'"
+          @mouseout="$event.currentTarget.style.background=trSel.includes(f)?'rgba(37,142,230,.12)':'rgba(0,0,0,.03)'">
+          <input type="checkbox" :checked="trSel.includes(f)" @change="featToggle(f)" class="!w-3.5 !h-3.5">
+          <span class="truncate">{{f}}</span>
+        </label>
+      </div>
+      <div v-if="!featFiltered.length" class="text-center text-muted py-8 text-sm">无匹配因子</div>
+    </div>
+  </div>
+</transition>
+
+<!-- ============ 历史回测 ============ -->
+<section v-if="menu==='bt_history'">
+  <h1 class="text-2xl font-bold mb-1">历史回测</h1>
+  <p class="text-secondary text-sm mb-6">{{backtests.length}} 次回测记录 · 点击行查看完整报告（净值/回撤/交易）</p>
+  <div class="card p-5">
+    <div class="overflow-auto" style="max-height:calc(100vh - 220px)">
+      <table class="dt">
+        <thead><tr>
+          <th @click="mdSort.toggle('strategy')">策略</th>
+          <th>市场</th>
+          <th>频率</th>
+          <th class="text-right" @click="mdSort.toggle('total_return')">收益</th>
+          <th class="text-right" @click="mdSort.toggle('sharpe')">夏普</th>
+          <th class="text-right" @click="mdSort.toggle('max_drawdown')">最大回撤</th>
+          <th class="text-right">交易笔数</th>
+          <th>区间</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="b in backtests" :key="b.instance_id" @click="showBacktest(b.instance_id);menu='strategy_edit'" class="cursor-pointer hover:bg-black/[0.02]">
+            <td class="font-medium text-accent-light">{{b.strategy}}</td>
+            <td class="text-secondary text-xs">{{b.market}}</td>
+            <td class="text-secondary text-xs">{{b.freq||'1d'}}</td>
+            <td class="text-right tnum font-semibold" :class="ret(b.total_return)>=0?'text-up':'text-down'">{{pct(ret(b.total_return))}}</td>
+            <td class="text-right tnum">{{fmt(b.sharpe,2)}}</td>
+            <td class="text-right tnum text-down">{{pct(ret(b.max_drawdown))}}</td>
+            <td class="text-right tnum text-muted">{{b.trade_num||0}}</td>
+            <td class="text-muted text-xs tnum">{{(b.start_date||'').slice(0,10)}} ~ {{(b.end_date||'').slice(0,10)}}</td>
+          </tr>
+          <tr v-if="!backtests.length"><td colspan="8" class="text-center text-muted py-10">暂无回测记录 · 去「策略」面板编辑+运行回测</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 模型训练 ============ -->
+<section v-if="menu==='train'">
+  <h1 class="text-2xl font-bold mb-1">模型训练</h1>
+  <p class="text-secondary text-sm mb-6">LightGBM · 训练后 pred 入库为因子 · 训练完自动跳转模型管理</p>
+  <div class="card p-5 mb-5">
+    <!-- 基础配置 -->
+    <div class="flex flex-wrap items-end gap-3 mb-3">
+      <div><label class="text-xs text-muted block mb-1.5">特征因子（{{trSel.length}} 选）</label>
+        <div class="flex items-center gap-2">
+          <input class="inp" v-model="tr.factors" placeholder="手输或点选按钮" style="width:260px">
+          <button class="btn btn-ghost !py-1.5 !px-3 text-xs" @click="openFeatPool">📋 选择</button>
+          <button class="btn btn-ghost !py-1.5 !px-2 text-xs" @click="trSel=[];tr.factors=''" title="清空" v-if="trSel.length"><i data-lucide="x" style="width:13px;height:13px"></i></button>
+        </div>
+      </div>
+      <div><label class="text-xs text-muted block mb-1.5">模型</label>
+        <select class="inp" v-model="tr.model_type" style="height:38px;width:150px;-webkit-appearance:auto">
+          <option value="lightgbm">LightGBM 梯度提升</option>
+          <option value="xgboost">XGBoost 梯度提升</option>
+          <option value="random_forest">随机森林</option>
+          <option value="extra_trees">极端随机树</option>
+          <option value="ridge">岭回归 Ridge</option>
+          <option value="lasso">Lasso 稀疏线性</option>
+          <option value="linear">线性回归 OLS</option>
+          <option value="mlp">神经网络 MLP</option>
+        </select></div>
+      <div><label class="text-xs text-muted block mb-1.5">损失函数</label>
+        <select class="inp" v-model="tr.loss" :disabled="!MODEL_LOSS[tr.model_type]||!MODEL_LOSS[tr.model_type].length" style="height:38px;width:150px;-webkit-appearance:auto">
+          <option v-if="!(MODEL_LOSS[tr.model_type]||[]).length" value="mse">固定（模型内置）</option>
+          <option v-for="l in (MODEL_LOSS[tr.model_type]||[])" :key="l.v" :value="l.v">{{l.t}}</option>
+        </select></div>
+      <div><label class="text-xs text-muted block mb-1.5">市场</label>
+        <fselect v-model="tr.market" :options="markets.map(m=>m.market)" w=130></fselect></div>
+      <div><label class="text-xs text-muted block mb-1.5">开始</label><input class="inp tnum" v-model="tr.start" style="width:100px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">验证</label><input class="inp tnum" v-model="tr.valid" style="width:100px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">结束</label><input class="inp tnum" v-model="tr.end" style="width:100px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">shift</label><input class="inp tnum" v-model="tr.shift" style="width:60px"></div>
+    </div>
+    <!-- 超参配置（可折叠） -->
+    <div class="border-t pt-3 mt-2" style="border-color:rgba(0,0,0,.06)">
+      <button class="text-xs text-muted hover:text-accent flex items-center gap-1" @click="tr.showParam=!tr.showParam">
+        <i data-lucide="settings" style="width:13px;height:13px"></i> {{MODEL_NAMES[tr.model_type]||'模型'}} 超参
+        <i data-lucide="chevron-down" style="width:13px;height:13px;transition:transform .2s" :style="{transform:tr.showParam?'rotate(180deg)':''}"></i>
+      </button>
+      <div v-if="tr.showParam" class="grid grid-cols-2 md:grid-cols-4 gap-2.5 mt-3">
+          <div v-for="f in trParams" :key="tr.model_type+f.k">
+            <label class="text-[10px] text-muted block mb-1">{{f.k}} <span class="opacity-50">{{f.h}}</span></label>
+            <input class="inp !py-1.5 !px-2 text-sm tnum" :type="f.t||'number'" :step="f.s||1" v-model="tr.p[f.k]">
+          </div>
+          <div v-if="tr.loss==='quantile'||tr.loss==='huber'">
+            <label class="text-[10px] text-muted block mb-1">loss_alpha <span class="opacity-50">{{tr.loss==='quantile'?'分位数':'Huber delta'}}</span></label>
+            <input class="inp !py-1.5 !px-2 text-sm tnum" type="number" step="0.05" v-model.number="tr.loss_alpha">
+          </div>
+          <div v-if="!trParams.length && tr.loss!=='quantile' && tr.loss!=='huber'" class="text-xs text-muted self-center">该模型无可调超参（纯基线）</div>
+      </div>
+    </div>
+    <div class="flex items-center gap-3 mt-4">
+      <button class="btn btn-primary" @click="runTrain" :disabled="task?.status==='running'">
+        <span v-if="task?.status==='running'" class="spin"></span>{{task?.status==='running'?'训练中…':'开始训练'}}</button>
+      <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer select-none">
+        <input type="checkbox" v-model="tr.replace" class="!w-3.5 !h-3.5"> 强制重训（忽略同参数缓存）
+      </label>
+    </div>
+  </div>
+  <!-- 训练状态/日志 -->
+  <div v-if="task&&(task.status==='running'||task.status==='pending'||task.status==='error'||(task.log&&task.log.length))" class="card p-5 mb-5">
+    <div class="flex items-center mb-3">
+      <h3 class="font-semibold">训练进度</h3>
+      <span class="pill ml-2" :class="taskBg">{{taskLabel}}</span>
+      <span v-if="task.progress&&task.progress.total" class="ml-auto text-xs text-muted">{{task.progress.done}}/{{task.progress.total}} · {{task.progress.pct}}%</span>
+      <span v-else-if="task.status==='running'" class="ml-auto text-xs text-accent">{{task.log?.length||0}} 行日志</span>
+    </div>
+    <div v-if="task.status==='running'" class="h-2 rounded-full overflow-hidden mb-3" style="background:rgba(0,0,0,.08)">
+      <div class="h-full" :style="{width:(task.progress?.pct||(task.log?Math.min(task.log.length,100):0))+'%',background:'#2563eb',transition:'width .3s'}"></div>
+    </div>
+    <div v-if="task.log&&task.log.length" class="text-[11px] font-mono overflow-auto space-y-0.5" style="max-height:300px;background:rgba(0,0,0,.03);border-radius:8px;padding:12px">
+      <div v-for="(l,i) in task.log.slice(-80)" :key="i" :class="{'text-down':l.includes('错误')||l.includes('Error')||l.includes('失败'),'text-up':l.includes('完成')||l.includes('success')}">{{l}}</div>
+    </div>
+    <div v-if="task.status==='error'" class="text-xs text-down p-3 rounded-lg mt-3" style="background:rgba(220,38,38,.06)">
+      <b>训练失败</b><pre style="white-space:pre-wrap;margin-top:4px;font-size:11px">{{(task.error||'').slice(0,500)}}</pre>
+    </div>
+  </div>
+  <div v-if="!task||!task.status" class="card p-10 text-center text-muted">配置特征因子 + 日期后点「开始训练」<br>LightGBM 训练后 pred 自动入库为因子（pred_model_id）· 可在侧栏「模型管理」查看</div>
+</section>
+
+<!-- ============ 模型管理 ============ -->
+<section v-if="menu==='models'">
+  <h1 class="text-2xl font-bold mb-1">模型管理</h1>
+  <p class="text-secondary text-sm mb-6">{{models.length}} 个已训练模型 · 点击行查看预测曲线 · 操作列可一键回测</p>
+  <div class="card p-5">
+    <div class="overflow-auto" style="max-height:calc(100vh - 220px)">
+      <table class="dt">
+        <thead><tr>
+          <th @click="mdSort.toggle('model_id')">model_id</th>
+          <th class="text-right" @click="mdSort.toggle('score')">score(IC)</th>
+          <th>模型</th>
+          <th @click="mdSort.toggle('market')">市场</th>
+          <th @click="mdSort.toggle('label')">label</th>
+          <th class="text-right" @click="mdSort.toggle('shift')">shift</th>
+          <th @click="mdSort.toggle('loss')">loss</th>
+          <th class="!cursor-default">特征</th>
+          <th class="!cursor-default">区间</th>
+          <th @click="mdSort.toggle('created_at')">创建时间</th>
+          <th class="!cursor-default">操作</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="m in paginated(sortedModels, mdPage, 30)" :key="m.model_id" class="cursor-pointer hover:bg-black/[0.02]" @click="openModel(m)">
+            <td class="tnum text-accent-light">{{(m.model_id||'').slice(0,16)}}…</td>
+            <td class="text-right tnum font-semibold" :class="m.score==null?'text-muted':(m.score>=0?'text-up':'text-down')">{{m.score==null?'-':fmt(m.score,3)}}</td>
+            <td><span class="pill pill-info">{{MODEL_NAMES[m.algorithm]||(m.algorithm==='lgb'?'LightGBM':(m.algorithm||'-'))}}</span></td>
+            <td class="text-secondary text-xs">{{m.market||'-'}}</td>
+            <td class="text-secondary">{{m.label}}</td>
+            <td class="text-right tnum">{{m.shift}}</td>
+            <td class="text-secondary">{{m.loss}}</td>
+            <td class="text-muted text-xs truncate" style="max-width:200px">{{m.features}}</td>
+            <td class="text-muted text-xs tnum">{{m.start_date}}~{{m.end_date}}</td>
+            <td class="text-muted text-xs tnum">{{(m.created_at||'').slice(0,19)}}</td>
+            <td class="!cursor-default" @click.stop>
+              <div class="flex items-center gap-1">
+                <button class="btn btn-ghost !py-1 !px-2 text-xs" @click.stop="openModel(m)" title="预测曲线"><i data-lucide="activity" style="width:13px;height:13px"></i></button>
+                <button class="btn btn-ghost !py-1 !px-2 text-xs text-accent" @click.stop="backtestModel(m.model_id)" title="用此模型回测"><i data-lucide="trending-up" style="width:13px;height:13px"></i></button>
+                <button class="btn btn-ghost !py-1 !px-2 text-xs text-down" @click.stop="delModel(m.model_id)" title="删除模型"><i data-lucide="trash-2" style="width:13px;height:13px"></i></button>
+              </div>
+            </td>
+          </tr>
+          <tr v-if="!models.length"><td colspan="11" class="text-center text-muted py-10">暂无模型 · 去「模型训练」训练一个</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 因子挖掘 ============ -->
+<section v-if="menu==='mining'">
+  <h1 class="text-2xl font-bold mb-1">因子挖掘</h1>
+  <p class="text-secondary text-sm mb-6">LLM 自动生成 alpha 公式 · 计算并分析</p>
+  <div class="card p-5 mb-5">
+    <div class="flex flex-wrap items-end gap-3">
+      <div><label class="text-xs text-muted block mb-1.5">方法</label>
+        <fselect v-model="mn.method" :options="[{label:'GPT',value:'gpt'},{label:'Kimi',value:'kimi'}]" w=120></fselect></div>
+      <div><label class="text-xs text-muted block mb-1.5">市场</label>
+        <fselect v-model="mn.market" :options="markets.map(m=>m.market)" w=130></fselect></div>
+      <div><label class="text-xs text-muted block mb-1.5">prompt</label><input class="inp" v-model="mn.prompt" placeholder="可空" style="width:240px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">开始</label><input class="inp" v-model="mn.start" style="width:110px"></div>
+      <div><label class="text-xs text-muted block mb-1.5">结束</label><input class="inp" v-model="mn.end" style="width:110px"></div>
+      <button class="btn btn-primary" @click="runMine">开始挖掘</button>
+    </div>
+    <p class="text-xs text-warn mt-3">⚠️ LLM 循环任务，结果实时入 factors_mining 表</p>
+  </div>
+  <!-- 挖掘进度/日志（实时反馈） -->
+  <div v-if="task&&(task.status==='running'||task.status==='pending'||task.status==='error'||(task.log&&task.log.length))" class="card p-5 mb-5">
+    <div class="flex items-center mb-3">
+      <h3 class="font-semibold">挖掘进度</h3>
+      <span class="pill ml-2" :class="taskBg">{{taskLabel}}</span>
+      <span v-if="task.status==='running'" class="ml-auto text-xs text-accent">{{task.log?.length||0}} 行日志</span>
+    </div>
+    <div v-if="task.status==='running'" class="h-2 rounded-full overflow-hidden mb-3" style="background:rgba(0,0,0,.08)">
+      <div class="h-full" :style="{width:Math.min(task.log?.length||0,100)+'%',background:'#2563eb',transition:'width .3s'}"></div>
+    </div>
+    <div v-if="task.log&&task.log.length" class="text-[11px] font-mono overflow-auto space-y-0.5" style="max-height:300px;background:rgba(0,0,0,.03);border-radius:8px;padding:12px">
+      <div v-for="(l,i) in task.log.slice(-80)" :key="i" :class="{'text-down':l.includes('错误')||l.includes('Error')||l.includes('失败'),'text-up':l.includes('完成')||l.includes('success')}">{{l}}</div>
+    </div>
+    <div v-if="task.status==='error'" class="text-xs text-down p-3 rounded-lg mt-3" style="background:rgba(220,38,38,.06)">
+      <b>挖掘失败</b><pre style="white-space:pre-wrap;margin-top:4px;font-size:11px">{{(task.error||'').slice(0,500)}}</pre>
+    </div>
+  </div>
+  <div class="card p-5">
+    <h3 class="font-semibold mb-3">挖掘结果 · {{mining.length}}</h3>
+    <div class="overflow-auto" style="max-height:calc(100vh - 320px)">
+      <table class="dt">
+        <thead><tr><th>因子</th><th class="text-right">IC</th><th class="text-right">score</th><th>来源</th><th class="!cursor-default">公式</th></tr></thead>
+        <tbody>
+          <tr v-for="(a,i) in mining.slice(0,100)" :key="i" @click="menu='research';fd.name=a.factor_name;detailFactor()" class="cursor-pointer">
+            <td class="text-accent-light">{{a.factor_name}}</td>
+            <td class="text-right tnum">{{fmt(a.IC,4)}}</td>
+            <td class="text-right tnum font-semibold">{{fmt(a.score,3)}}</td>
+            <td><span class="pill pill-info">{{a.source}}</span></td>
+            <td class="text-muted text-xs truncate" style="max-width:320px">{{a.formula}}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 因子管理（已入库因子库：列表/删除/编辑/重算/覆盖度） ============ -->
+<section v-if="menu==='factors'">
+  <h1 class="text-2xl font-bold mb-1">因子管理</h1>
+  <p class="text-secondary text-sm mb-6">{{g.market}} · {{g.freq}} · {{factors.length}} 个已入库因子 · 纯目录扫描（不加载 pkl）<span v-if="factors.length" class="text-muted text-xs">· {{fcCached?'缓存命中（有变化才重扫）':'已重扫'}}</span></p>
+  <div class="card p-5">
+    <div class="flex items-center gap-3 mb-4">
+      <input class="inp" v-model="fcFilter" placeholder="🔍 过滤因子名" style="width:240px">
+      <span class="text-muted text-xs">{{filteredFactors.length}} 条</span>
+      <div class="ml-auto flex items-center gap-2">
+        <button class="btn btn-primary" @click="fcCreate.show=true"><i data-lucide="plus" style="width:14px;height:14px"></i> 新建因子</button>
+        <button class="btn btn-ghost" @click="loadFactors(true)" title="强制重扫（绕过缓存）"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i></button>
+        <button class="btn btn-ghost" :disabled="!fcSel.size" @click="recomputeByAlphalist">按 alphalist 重算</button>
+        <button class="btn btn-ghost text-down" :disabled="!fcSel.size" @click="delSelected">批量删除 ({{fcSel.size}})</button>
+      </div>
+    </div>
+    <div class="overflow-auto" style="max-height:calc(100vh - 250px)">
+      <table class="dt">
+        <thead><tr>
+          <th class="!cursor-default" style="width:28px"><input type="checkbox" :checked="fcAllChecked" @change="fcToggleAll"></th>
+          <th @click="fcSort.toggle('name')">因子</th>
+          <th @click="fcSort.toggle('type')">类型</th>
+          <th class="text-right" @click="fcSort.toggle('year_min')">起始年</th>
+          <th class="text-right" @click="fcSort.toggle('year_max')">结束年</th>
+          <th class="text-right" @click="fcSort.toggle('code_count')">代码数</th>
+          <th class="text-right" @click="fcSort.toggle('size_mb')">大小</th>
+          <th class="text-right" @click="fcSort.toggle('IC')">IC</th>
+          <th class="!cursor-default">操作</th>
+        </tr></thead>
+        <tbody>
+          <tr v-if="fcLoading"><td colspan="9" class="text-center text-muted py-8"><span class="spin"></span> 扫描目录中…</td></tr>
+          <tr v-for="f in paginated(sortedFactors, fcPage, 30)" :key="f.name+f.type">
+            <td><input type="checkbox" :checked="fcSel.has(f.name)" @change="fcToggle(f.name)"></td>
+            <td class="text-accent-light">{{f.name}}</td>
+            <td><span class="pill" :class="f.type==='matrix'?'pill-accent':'pill-info'">{{f.type}}</span></td>
+            <td class="text-right tnum text-secondary">{{f.year_min||'-'}}</td>
+            <td class="text-right tnum text-secondary">{{f.year_max||'-'}}</td>
+            <td class="text-right tnum">{{f.code_count}}</td>
+            <td class="text-right tnum text-secondary">{{f.size_mb}} MB</td>
+            <td class="text-right tnum">{{fcICOf(f.name)!=null?fmt(fcICOf(f.name),4):'-'}}</td>
+            <td>
+              <div class="flex items-center gap-1.5">
+                <button class="btn btn-ghost !py-1 !px-2" @click="deepAnalyzeFactor(f.name)" title="深度分析"><i data-lucide="activity" style="width:13px;height:13px"></i></button>
+                <button class="btn btn-ghost !py-1 !px-2" @click="recomputeFactorByName(f.name)" title="重算此因子"><i data-lucide="refresh-cw" style="width:13px;height:13px"></i></button>
+                <button class="btn btn-ghost !py-1 !px-2" @click="openFactorDetail(f.name)" title="详情/编辑"><i data-lucide="eye" style="width:13px;height:13px"></i></button>
+                <button class="btn btn-ghost !py-1 !px-2 text-down" @click="delFactor(f.name)" title="删除"><i data-lucide="trash-2" style="width:13px;height:13px"></i></button>
+              </div>
+            </td>
+          </tr>
+          <tr v-if="!fcLoading&&!sortedFactors.length"><td colspan="9" class="text-center text-muted py-8">无因子数据（检查市场/频率，或点刷新）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="flex items-center justify-center gap-2 mt-4" v-if="sortedFactors.length>30">
+      <button class="btn btn-ghost" :disabled="fcPage===1" @click="fcPage--">‹</button>
+      <span class="text-xs text-muted">{{fcPage}} / {{Math.ceil(sortedFactors.length/30)}}</span>
+      <button class="btn btn-ghost" :disabled="fcPage>=Math.ceil(sortedFactors.length/30)" @click="fcPage++">›</button>
+    </div>
+  </div>
+
+  <!-- 详情 / 编辑 modal -->
+  <transition name="fade">
+    <div v-if="fcDetail.show" class="modal-bg" @click.self="fcDetail.show=false">
+      <div class="card p-6" style="width:90%;max-width:820px;max-height:88vh;overflow:auto">
+        <div class="flex items-center mb-4">
+          <h3 class="font-semibold flex-1">因子详情 · <span class="text-accent-light">{{fcDetail.name}}</span>
+            <span v-if="fcDetail.kind" class="pill ml-2" :class="fcDetail.kind==='alpha'?'pill-accent':(fcDetail.kind==='indicator'?'pill-info':'pill-warn')">{{fcDetail.kind}}</span>
+          </h3>
+          <button class="btn btn-ghost" @click="fcDetail.show=false">关闭</button>
+        </div>
+        <div v-if="fcDetail.loading" class="text-center text-muted py-10"><span class="spin"></span> 加载中…</div>
+        <div v-else>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+            <div class="card p-3"><div class="text-[10px] text-muted uppercase tracking-wider">类型</div><div class="font-semibold mt-1">{{fcDetail.kind||'-'}}</div></div>
+            <div class="card p-3"><div class="text-[10px] text-muted uppercase tracking-wider">关联 IC</div><div class="font-semibold mt-1 tnum">{{fcDetail.ana?fmt(fcDetail.ana.IC,4):'-'}}</div></div>
+            <div class="card p-3"><div class="text-[10px] text-muted uppercase tracking-wider">Sharpe</div><div class="font-semibold mt-1 tnum">{{fcDetail.ana?fmt(fcDetail.ana.Sharpe,4):'-'}}</div></div>
+            <div class="card p-3"><div class="text-[10px] text-muted uppercase tracking-wider">score</div><div class="font-semibold mt-1 tnum">{{fcDetail.ana?fmt(fcDetail.ana.score,3):'-'}}</div></div>
+          </div>
+          <div class="card p-4 mb-4" v-if="fcDetail.coverage || fcDetail.covLoading">
+            <div class="flex items-center mb-2"><h4 class="font-semibold text-sm">覆盖度（年份 × 代码）</h4>
+              <span v-if="fcDetail.covLoading" class="text-muted text-xs ml-2"><span class="spin"></span> 统计中（大市场约 10s）…</span>
+              <span v-else class="text-muted text-xs ml-2">{{fcDetail.coverage.cell_total}} 单元 · {{fcDetail.coverage.code_total}} 代码<template v-if="fcDetail.coverage.code_total>fcDetail.coverage.codes.length">（仅显示前 {{fcDetail.coverage.codes.length}}）</template></span></div>
+            <div v-show="!fcDetail.covLoading" ref="fcCovChart" style="height:220px"></div>
+          </div>
+          <div class="card p-4">
+            <div class="flex items-center mb-2">
+              <h4 class="font-semibold text-sm">公式 / 定义</h4>
+              <span v-if="fcDetail.editable" class="text-muted text-xs ml-2">{{fcDetail.alphalist}} · 编辑只改行不增删（保住因子名映射）</span>
+              <span v-else class="text-warn text-xs ml-2">{{fcDetail.note||'只读'}}</span>
+            </div>
+            <textarea v-if="fcDetail.editable" class="inp" v-model="fcDetail.formula" rows="4" style="font-family:'JetBrains Mono',monospace;font-size:12px"></textarea>
+            <pre v-else class="text-xs text-secondary p-3 rounded-lg overflow-auto" style="background:rgba(0,0,0,.02);max-height:200px;white-space:pre-wrap">{{fcDetail.formula||'(无)'}}</pre>
+            <div v-if="fcDetail.editable" class="flex items-center gap-2 mt-3">
+              <button class="btn btn-primary" :disabled="fcDetail.saving" @click="saveFormula(false)"><span v-if="fcDetail.saving" class="spin"></span> 保存</button>
+              <button class="btn btn-primary" v-if="fcDetail.kind==='alpha'" @click="saveFormula(true)">保存并重算</button>
+              <button class="btn btn-ghost" v-if="fcDetail.kind==='alpha'" @click="recomputeFactor">重算（用文件当前公式）</button>
+              <span class="text-muted text-xs ml-auto">{{fcDetail.kind==='alpha'?'重算区间 = 该因子实际年份范围':'indicator 改源码后需重算此指标才生效'}}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <!-- 新建因子 modal -->
+  <transition name="fade">
+    <div v-if="fcCreate.show" class="modal-bg" @click.self="fcCreate.show=false">
+      <div class="card p-6" style="width:90%;max-width:640px">
+        <div class="flex items-center mb-4"><h3 class="font-semibold flex-1">新建因子</h3><button class="btn btn-ghost" @click="fcCreate.show=false">关闭</button></div>
+        <div class="space-y-3">
+          <div><label class="text-xs text-muted block mb-1.5">alphalist（追加到此文件末尾，自动命名 {alphalist}_NNN）</label>
+            <fselect v-model="fcCreate.alphalist" :options="fcAlphalists" w=220></fselect>
+            <input class="inp mt-2" v-if="fcCreate.alphalist==='__new__'" v-model="fcCreate.newName" placeholder="新 alphalist 名（仅字母数字下划线）" style="width:260px">
+          </div>
+          <div><label class="text-xs text-muted block mb-1.5">公式（WorldQuant 语法，如 <span class="tnum">-1*corr(rank(delta(log($volume),1)),rank(($close-$open)/$open),6)</span>）</label>
+            <textarea class="inp" v-model="fcCreate.formula" rows="3" style="font-family:'JetBrains Mono',monospace;font-size:12px"></textarea>
+          </div>
+          <div class="flex gap-3">
+            <div><label class="text-xs text-muted block mb-1.5">起始日期</label><input class="inp" v-model="fcCreate.start" style="width:140px"></div>
+            <div><label class="text-xs text-muted block mb-1.5">结束日期</label><input class="inp" v-model="fcCreate.end" style="width:140px"></div>
+          </div>
+          <p class="text-xs text-warn">⚠️ 先试算校验公式（全市场 min-max 年份），通过后追加到 alphalist 并异步重算入库（顶栏看进度）。</p>
+          <div class="flex justify-end gap-2 pt-2">
+            <button class="btn btn-ghost" @click="fcCreate.show=false">取消</button>
+            <button class="btn btn-primary" :disabled="fcCreate.creating" @click="createFactor"><span v-if="fcCreate.creating" class="spin"></span> 创建并重算</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </transition>
+</section>
+
+<!-- ============ 指标管理（indicator：因子之源） ============ -->
+<section v-if="menu==='indicators'">
+  <div class="flex items-center mb-1">
+    <h1 class="text-2xl font-bold">指标管理</h1>
+    <span class="text-muted text-xs ml-3 mt-1.5">指标是函数式派生字段，计算产物即因子（{func}_0 入因子库）</span>
+  </div>
+  <p class="text-secondary text-sm mb-3">指标模块 / 函数清单 / 源码编辑 / 批量计算 / 作为因子深度分析 · 市场 {{ind.market}} · {{ind.freq}}</p>
+
+  <!-- 计算入口（indicatorlist 批量计算） -->
+  <div class="card p-4 mb-5">
+    <div class="flex flex-wrap items-center gap-2 mb-2">
+      <h3 class="font-semibold">批量计算</h3>
+      <span class="text-xs text-muted">按 indicatorlist 清单计算并入库为 {func}_0 因子</span>
+      <span class="flex-1"></span>
+      <input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ind.computeStart" style="width:88px" title="起始日期">
+      <input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ind.computeEnd" style="width:88px" title="结束日期">
+      <button class="btn btn-primary !py-1.5 !px-3 text-xs" @click="computeIndicators" :disabled="!ind.selLists.length||task?.status==='running'">
+        <span v-if="task?.status==='running'" class="spin"></span>计算 {{ind.selLists.length}} 个清单</button>
+    </div>
+    <div class="flex flex-wrap gap-1.5">
+      <button v-for="l in ind.lists" :key="l.name" @click="toggleList(l.name)"
+        class="pill cursor-pointer" :class="ind.selLists.includes(l.name)?'pill-accent':'pill-info'">
+        {{l.name}} <span class="opacity-60">{{l.count}}</span></button>
+      <span v-if="!ind.lists.length" class="text-xs text-muted">无 indicatorlist 清单</span>
+    </div>
+  </div>
+
+  <div class="grid gap-4" style="grid-template-columns:minmax(0,0.9fr) minmax(0,1.5fr)">
+    <!-- 左：模块列表 -->
+    <div class="card p-4">
+      <div class="flex items-center gap-2 mb-3">
+        <h3 class="font-semibold">模块 ({{ind.modules.length}})</h3>
+        <span class="flex-1"></span>
+        <button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="loadIndicators" title="刷新"><i data-lucide="refresh-cw" style="width:13px;height:13px"></i></button>
+        <button class="btn btn-primary !py-0.5 !px-2.5 text-xs" @click="ind.creating=!ind.creating;ind.newName=''"><i data-lucide="plus" style="width:13px;height:13px"></i> 新建</button>
+      </div>
+      <div v-if="ind.creating" class="flex items-center gap-1.5 mb-3 p-2 rounded-lg" style="background:rgba(0,0,0,.03)">
+        <input class="inp !py-1 !px-2 text-xs" v-model="ind.newName" placeholder="模块名(字母数字_)" style="width:130px" @keyup.enter="createIndicatorModule">
+        <button class="btn btn-primary !py-0.5 !px-2 text-xs" @click="createIndicatorModule">创建</button>
+        <button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="ind.creating=false">取消</button>
+      </div>
+      <div class="overflow-auto" style="max-height:calc(100vh - 380px)">
+        <table class="dt">
+          <thead><tr><th class="!cursor-default">模块</th><th class="!cursor-default">目录</th><th class="text-right !cursor-default">函数</th><th class="text-right !cursor-default">入库</th><th class="!cursor-default">修改</th></tr></thead>
+          <tbody>
+            <tr v-for="m in ind.modules" :key="m.module" @click="openIndicatorModule(m)" class="cursor-pointer" :style="ind.module===m.module?'background:rgba(37,142,230,.08)':''">
+              <td class="font-medium" :class="ind.module===m.module?'text-accent-light':''">{{m.module}}</td>
+              <td class="text-xs text-muted">{{m.dir}}</td>
+              <td class="text-right tnum">{{m.func_count}}</td>
+              <td class="text-right tnum" :class="m.in_lib_count?'text-up':'text-muted'">{{m.in_lib_count}}</td>
+              <td class="text-muted text-xs">{{fmtRel(m.mtime)}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 右：函数清单 + 源码编辑 -->
+    <div class="card p-4" style="min-width:0">
+      <template v-if="ind.module">
+        <div class="flex items-center gap-2 mb-3 flex-wrap">
+          <h3 class="font-semibold">{{ind.module}}</h3>
+          <span class="pill pill-info">{{ind.curModule?.dir}}</span>
+          <span class="text-xs text-muted">{{ind.curModule?.func_count}} 函数 · {{ind.curModule?.in_lib_count}} 已入库</span>
+          <span class="flex-1"></span>
+          <button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="saveIndicatorFile" :disabled="ind.saving">
+            <span v-if="ind.saving" class="spin"></span>保存源码</button>
+        </div>
+        <!-- 函数清单 -->
+        <div class="overflow-auto mb-3" style="max-height:220px" v-if="ind.curModule?.funcs?.length">
+          <table class="dt">
+            <thead><tr><th class="!cursor-default">函数</th><th class="!cursor-default">产出因子</th><th class="!cursor-default">输出字段</th><th class="!cursor-default">入库</th><th></th></tr></thead>
+            <tbody>
+              <tr v-for="f in ind.curModule.funcs" :key="f.name">
+                <td><span class="font-medium">{{f.name}}</span><div v-if="f.doc" class="text-[11px] text-muted truncate" style="max-width:260px">{{f.doc}}</div></td>
+                <td><code class="text-accent-light text-xs">{{f.factor}}</code></td>
+                <td><div class="flex flex-wrap gap-1" v-if="f.fields&&f.fields.length"><span v-for="fd in f.fields.slice(0,4)" :key="fd" class="pill !text-[10px] pill-info">{{fd}}</span><span v-if="f.fields.length>4" class="text-[10px] text-muted">+{{f.fields.length-4}}</span></div><span v-else class="text-xs text-muted">-</span></td>
+                <td><span class="pill" :class="f.in_lib?'pill-up':'pill-warn'">{{f.in_lib?'已入库':'未入库'}}</span></td>
+                <td class="text-right"><button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="analyzeIndicatorFactor(f)" :disabled="!f.in_lib" title="跳转因子研究深度分析">分析 ›</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <!-- 源码编辑器 -->
+        <div class="text-xs text-muted mb-1.5">源码（func(df,p) → df；保存时语法校验 + 快照到 .versions/；改完需重算才生效）</div>
+        <textarea class="inp" v-model="ind.code" spellcheck="false"
+          style="width:100%;min-height:300px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.55"></textarea>
+        <div class="text-[11px] text-muted mt-1.5" v-if="ind.file">{{ind.file}}</div>
+      </template>
+      <div v-else class="text-muted text-sm text-center py-16">← 选择左侧模块查看函数与源码</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 多引擎对账（vendor engines + compare） ============ -->
+<section v-if="menu==='vendors'">
+  <div class="flex items-center mb-1">
+    <h1 class="text-2xl font-bold">多引擎对账</h1>
+    <span class="text-muted text-xs ml-3 mt-1.5">8 个回测引擎零改动切换 · 跨引擎互证（MATCH / KNOWN_DIFF / MISMATCH 归因）</span>
+  </div>
+  <p class="text-secondary text-sm mb-3">外部引擎在策略编辑器「高级 → 引擎」选择后运行，结果在此查看与对账</p>
+
+  <!-- 引擎卡片 -->
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
+    <div class="card p-4" v-for="v in vnd.engines" :key="v.vendor" :style="v.native?'border-color:rgba(37,142,230,.35)':''">
+      <div class="flex items-center gap-2 mb-2">
+        <span class="font-semibold">{{v.label}}</span>
+        <span v-if="v.native" class="pill pill-accent !text-[10px]">基线</span>
+        <span class="pill !text-[10px]" :class="v.ready?'pill-up':'pill-down'">{{v.ready?v.env:'不可用'}}</span>
+        <span class="ml-auto text-xs text-muted tnum">{{v.results}} 结果</span>
+      </div>
+      <div class="flex flex-wrap gap-1" v-if="v.capability&&Object.keys(v.capability).length">
+        <span v-for="(on,k) in v.capability" :key="k" class="pill !text-[10px]" :class="on?'pill-up':'pill-warn'" :title="CAP_DESC[k]||k">{{k}}</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 对账报告列表 -->
+  <div class="card p-4 mb-5">
+    <div class="flex items-center gap-2 mb-3">
+      <h3 class="font-semibold">对账报告 ({{vnd.compares.length}})</h3>
+      <span class="text-xs text-muted">native 基线现跑模式：取目标结果同窗口重跑内置引擎 → 逐笔订单/成交/权益对齐</span>
+      <span class="flex-1"></span>
+      <button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="loadVendorPage" title="刷新"><i data-lucide="refresh-cw" style="width:13px;height:13px"></i></button>
+    </div>
+    <div class="overflow-auto" v-if="vnd.compares.length" style="max-height:240px">
+      <table class="dt">
+        <thead><tr><th class="!cursor-default">时间</th><th class="!cursor-default">基线(A)</th><th class="!cursor-default">对比(B)</th><th class="!cursor-default">verdict</th><th class="text-right !cursor-default">权益差</th><th class="text-right !cursor-default">订单差</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="c in vnd.compares" :key="c.file" class="cursor-pointer" @click="showCompare(c)">
+            <td class="text-xs text-muted tnum">{{c.ts}}</td>
+            <td class="text-xs">{{c.a}}</td>
+            <td class="text-xs">{{c.b}}</td>
+            <td><span class="pill" :class="VERDICT_PILL[c.report?.verdict]||'pill-info'">{{c.report?.verdict||'-'}}</span></td>
+            <td class="text-right tnum" :class="(c.report?.equity_gap_bp||0)>200?'text-down':'text-up'">{{fmt(c.report?.equity_gap_bp,1)}}bp</td>
+            <td class="text-right tnum">{{(c.report?.order_diffs||[]).length}}</td>
+            <td class="text-right"><button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click.stop="showCompare(c)">报告 ›</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="text-muted text-sm text-center py-6">暂无对账报告（下方结果列表点「vs Native 对账」生成）</div>
+  </div>
+
+  <!-- 引擎结果列表 -->
+  <div class="card p-4">
+    <div class="flex items-center gap-2 mb-3">
+      <h3 class="font-semibold">引擎结果 ({{vnd.results.length}})</h3>
+      <span class="text-xs text-muted">data/backtest/{vendor}_results/ · VendorResult 标准五表</span>
+    </div>
+    <div class="overflow-auto" v-if="vnd.results.length" style="max-height:360px">
+      <table class="dt">
+        <thead><tr><th class="!cursor-default">引擎</th><th class="!cursor-default">策略/窗口</th><th class="text-right !cursor-default">收益</th><th class="text-right !cursor-default">期末权益</th><th class="text-right !cursor-default">交易</th><th class="!cursor-default">时间</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="r in vnd.results" :key="r.prefix">
+            <td><span class="pill pill-info">{{r.vendor}}</span></td>
+            <td class="text-xs">{{r.ctx?.strategy||r.name}}<div class="text-muted text-[11px]">{{r.ctx?.market}} · {{r.ctx?.start_time}}~{{r.ctx?.end_time}}</div></td>
+            <td class="text-right tnum" :class="(r.summary?.total_return||0)>=0?'text-up':'text-down'">{{r.summary?.total_return!=null?fmt(r.summary.total_return,2)+'%':'-'}}</td>
+            <td class="text-right tnum text-secondary">{{r.summary?.final_equity!=null?Math.round(r.summary.final_equity).toLocaleString():'-'}}</td>
+            <td class="text-right tnum text-secondary">{{r.summary?.trades_count??'-'}}</td>
+            <td class="text-xs text-muted">{{fmtRel(r.mtime)}}</td>
+            <td class="text-right whitespace-nowrap">
+              <button class="btn btn-ghost !py-0.5 !px-2 text-xs" @click="showVendorResult(r.prefix)">详情 ›</button>
+              <button class="btn btn-primary !py-0.5 !px-2 text-xs" @click="runCompareNative(r)" :disabled="vnd.comparing">vs Native 对账</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="text-muted text-sm text-center py-8">暂无外部引擎结果 —— 到「策略 → 编辑器 → 高级 → 引擎」选外部引擎跑一次回测</div>
+  </div>
+
+  <!-- 引擎结果详情弹窗 -->
+  <transition name="fade">
+    <div v-if="vnd.detail" class="modal-bg" @click.self="vnd.detail=null">
+      <div class="card p-5" style="width:860px;max-height:86vh;overflow:auto">
+        <div class="flex items-center gap-2 mb-3">
+          <h3 class="font-semibold">{{vnd.detail.vendor}} · {{vnd.detail.meta?.ctx?.strategy||'结果'}}</h3>
+          <span class="pill pill-info">{{vnd.detail.meta?.ctx?.market}} {{vnd.detail.meta?.ctx?.freq}}</span>
+          <span class="text-xs text-muted">{{vnd.detail.meta?.ctx?.start_time}} ~ {{vnd.detail.meta?.ctx?.end_time}}</span>
+          <button class="btn btn-ghost ml-auto" @click="vnd.detail=null">关闭</button>
+        </div>
+        <div class="grid grid-cols-4 gap-3 mb-4">
+          <div class="card p-3"><div class="text-[10px] text-muted">总收益</div><div class="text-lg font-bold tabular" :class="(vnd.detail.summary?.total_return||0)>=0?'text-up':'text-down'">{{fmt(vnd.detail.summary?.total_return,2)}}%</div></div>
+          <div class="card p-3"><div class="text-[10px] text-muted">期末权益</div><div class="text-lg font-bold tabular">{{vnd.detail.summary?.final_equity!=null?Math.round(vnd.detail.summary.final_equity).toLocaleString():'-'}}</div></div>
+          <div class="card p-3"><div class="text-[10px] text-muted">交易数</div><div class="text-lg font-bold tabular">{{vnd.detail.summary?.trades_count??'-'}}</div></div>
+          <div class="card p-3"><div class="text-[10px] text-muted">最大回撤</div><div class="text-lg font-bold tabular text-down">{{vnd.detail.summary?.max_drawdown!=null?fmt(vnd.detail.summary.max_drawdown,2)+'%':'-'}}</div></div>
+        </div>
+        <div ref="vnd_chart" style="height:260px" class="mb-4"></div>
+        <div class="overflow-auto" style="max-height:220px" v-if="vnd.detail.trades?.length">
+          <table class="dt">
+            <thead><tr><th class="!cursor-default">时间</th><th class="!cursor-default">代码</th><th class="!cursor-default">方向</th><th class="text-right !cursor-default">量</th><th class="text-right !cursor-default">价</th></tr></thead>
+            <tbody><tr v-for="(t,i) in vnd.detail.trades.slice(0,100)" :key="i">
+              <td class="text-xs tnum">{{String(t.ts||t.trade_time||'').slice(0,19)}}</td><td class="text-xs">{{t.symbol}}</td>
+              <td><span class="pill !text-[10px]" :class="String(t.side).toUpperCase().includes('BUY')?'pill-up':'pill-down'">{{t.side}}</span></td>
+              <td class="text-right tnum">{{t.volume}}</td><td class="text-right tnum">{{t.price}}</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </transition>
+
+  <!-- 对账报告弹窗 -->
+  <transition name="fade">
+    <div v-if="vnd.cmpShow" class="modal-bg" @click.self="vnd.cmpShow=false">
+      <div class="card p-5" style="width:720px;max-height:86vh;overflow:auto">
+        <div class="flex items-center gap-2 mb-3">
+          <h3 class="font-semibold">对账报告</h3>
+          <span class="pill" :class="VERDICT_PILL[vnd.cmpShow.report?.verdict]||'pill-info'">{{vnd.cmpShow.report?.verdict}}</span>
+          <button class="btn btn-ghost ml-auto" @click="vnd.cmpShow=false">关闭</button>
+        </div>
+        <pre class="text-xs" style="white-space:pre-wrap;font-family:'JetBrains Mono',monospace;background:rgba(0,0,0,.03);border-radius:8px;padding:14px">{{vnd.cmpShow.text}}</pre>
+      </div>
+    </div>
+  </transition>
+</section>
+
+<!-- ============ 数据管理（对标 check：磁盘/存储/同步） ============ -->
+<section v-if="menu==='data'">
+  <div class="flex items-center mb-1">
+    <h1 class="text-2xl font-bold">数据管理</h1>
+    <div class="ml-auto flex items-center gap-3">
+      <span v-if="dd.stats" class="text-muted text-xs">上次更新 {{fmtRel(dd.stats.computed_at)}} · 耗时 {{dd.stats.elapsed}}s</span>
+      <span v-else-if="dd.computing" class="text-muted text-xs flex items-center gap-1.5"><span class="spin"></span>统计中…</span>
+      <button class="btn btn-ghost" @click="refreshDataDetail" :disabled="dd.computing">
+        <span v-if="dd.computing" class="spin"></span>刷新统计</button>
+    </div>
+  </div>
+  <p class="text-secondary text-sm mb-6">健康度检查 / 异常 / 同步检查点 / 存储 & 文件类型（基于 <code class="text-accent">finhack check</code> 报告 + 实时扫描）</p>
+
+  <!-- ===== 数据运维动作（collector 采集/修复 + kline 缓存重建）===== -->
+  <div class="grid lg:grid-cols-2 gap-4 mb-5">
+    <div class="card p-4">
+      <div class="flex items-center gap-2 mb-2">
+        <i data-lucide="cloud-download" style="width:15px;height:15px;color:#2563eb"></i>
+        <h3 class="font-semibold">数据采集（tushare collector）</h3>
+        <span class="text-xs text-muted ml-auto">增量采集行情/财务 · 子进程运行，日志见底部抽屉</span>
+      </div>
+      <div class="flex flex-wrap items-end gap-2">
+        <div><label class="text-[10px] text-muted block mb-1">起始</label><input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ops.colStart" placeholder="20250101" style="width:92px"></div>
+        <div><label class="text-[10px] text-muted block mb-1">截止</label><input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ops.colEnd" placeholder="留空=至今" style="width:92px"></div>
+        <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer pb-2"><input type="checkbox" v-model="ops.colAuto" class="!w-3.5 !h-3.5"> auto 自动修复</label>
+        <span class="flex-1"></span>
+        <button class="btn btn-primary !py-1.5 !px-3 text-xs" @click="runCollectorAction('run')" :disabled="task?.status==='running'"><i data-lucide="play" style="width:12px;height:12px"></i> 增量采集</button>
+        <button class="btn btn-ghost !py-1.5 !px-3 text-xs" @click="runCollectorAction('fix')" :disabled="task?.status==='running'"><i data-lucide="wrench" style="width:12px;height:12px"></i> 修复缺失</button>
+      </div>
+    </div>
+    <div class="card p-4">
+      <div class="flex items-center gap-2 mb-2">
+        <i data-lucide="database-backup" style="width:15px;height:15px;color:#0891b2"></i>
+        <h3 class="font-semibold">K线缓存重建（kline cache）</h3>
+        <span class="text-xs text-muted ml-auto">缺省=全市场全频率 · 耗时任务，日志见底部抽屉</span>
+      </div>
+      <div class="flex flex-wrap items-end gap-2">
+        <div><label class="text-[10px] text-muted block mb-1">市场</label><input class="inp !py-1.5 !px-2 text-xs" v-model="ops.kcMarket" placeholder="all" style="width:88px"></div>
+        <div><label class="text-[10px] text-muted block mb-1">频率</label><input class="inp !py-1.5 !px-2 text-xs" v-model="ops.kcFreq" placeholder="all" style="width:70px"></div>
+        <div><label class="text-[10px] text-muted block mb-1">年份</label><input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ops.kcYear" placeholder="空=全部" style="width:76px"></div>
+        <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer pb-2"><input type="checkbox" v-model="ops.kcForce" class="!w-3.5 !h-3.5"> 强制重建</label>
+        <span class="flex-1"></span>
+        <button class="btn btn-primary !py-1.5 !px-3 text-xs" @click="runKlineCache" :disabled="task?.status==='running'"><i data-lucide="refresh-cw" style="width:12px;height:12px"></i> 重建缓存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== 健康检查（check 报告）===== -->
+  <div v-if="chk.report" class="mb-5">
+    <div class="card p-5 mb-4 flex items-center gap-5">
+      <div class="text-center" style="min-width:80px">
+        <div class="text-4xl font-bold tabular" :class="healthColor">{{chk.report.health_score}}</div>
+        <div class="text-xs text-muted mt-1">健康分 / 100</div>
+      </div>
+      <div class="flex-1">
+        <div class="font-semibold text-lg" :class="healthColor">{{healthStatus}}</div>
+        <div class="text-xs text-muted mt-0.5">检查时间 {{chk.report.check_time}}<span v-if="chk.stale" class="text-warn ml-2">· 数据已过期，建议重新检查</span></div>
+      </div>
+      <button class="btn btn-primary" @click="refreshCheck" :disabled="chk.running">
+        <span v-if="chk.running" class="spin"></span>{{chk.running?'检查中…约2分钟':'重新检查'}}
+      </button>
+    </div>
+    <div class="grid lg:grid-cols-2 gap-4">
+      <!-- 异常 -->
+      <div class="card p-5">
+        <h3 class="font-semibold mb-3">数据异常 ({{(chk.report.anomalies||[]).length}})</h3>
+        <div class="space-y-2 overflow-auto" style="max-height:300px">
+          <div v-for="(a,i) in (chk.report.anomalies||[])" :key="i" class="p-3 rounded-lg" :style="{background:anomalyBg(a.level)}">
+            <div class="flex items-center gap-2 mb-1">
+              <span class="pill" :class="anomalyPill(a.level)">{{anomalyLevel(a.level)}}</span>
+              <span class="text-xs text-muted">{{a.category}}</span>
+              <span class="text-sm font-medium ml-auto">{{a.item}}</span>
+            </div>
+            <div class="text-xs text-secondary">{{a.message}}</div>
+          </div>
+          <div v-if="!(chk.report.anomalies||[]).length" class="text-up text-sm text-center py-6">✅ 无异常</div>
+        </div>
+      </div>
+      <!-- 同步检查点 -->
+      <div class="card p-5">
+        <h3 class="font-semibold mb-3">同步检查点 ({{chk.checkpoints.length}})</h3>
+        <div class="overflow-auto" style="max-height:300px">
+          <table class="dt">
+            <thead><tr><th class="!cursor-default">数据表</th><th class="text-right !cursor-default">最后日期</th><th class="text-right !cursor-default">滞后天</th><th class="!cursor-default">状态</th></tr></thead>
+            <tbody>
+              <tr v-for="cp in chk.checkpoints" :key="cp.table">
+                <td class="text-xs">{{cp.table}}</td>
+                <td class="text-right tnum text-xs">{{cp.last_date}}</td>
+                <td class="text-right tnum" :class="cp.days_behind>3?'text-down':(cp.days_behind>1?'text-warn':'text-up')">{{cp.days_behind}}</td>
+                <td><span class="pill" :class="cp.status==='ok'?'pill-up':'pill-warn'">{{cp.status}}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <!-- 市场对比矩阵（DB/缓存/因子/健康，按频率） -->
+    <div class="card p-5 mt-4">
+      <div class="flex items-center mb-3 gap-3">
+        <h3 class="font-semibold">市场对比矩阵</h3>
+        <div class="flex gap-1 ml-auto">
+          <button v-for="f in ['1d','1m','all']" :key="f" @click="chkFreq=f" class="btn" :class="chkFreq===f?'btn-primary':'btn-ghost'" style="padding:4px 12px">{{f}}</button>
+        </div>
+      </div>
+      <div class="overflow-auto">
+        <table class="dt">
+          <thead><tr>
+            <th class="!cursor-default">市场</th>
+            <th class="text-right !cursor-default">DB表</th><th class="text-right !cursor-default">DB记录(万)</th>
+            <th class="!cursor-default">数据起始</th><th class="!cursor-default">数据结束</th><th class="text-right !cursor-default">新鲜度(天)</th>
+            <th class="text-right !cursor-default">缓存文件</th><th class="text-right !cursor-default">缓存MB</th>
+            <th class="text-right !cursor-default">因子文件</th><th class="text-right !cursor-default">因子MB</th>
+            <th class="text-right !cursor-default">健康</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in matrixRows" :key="r.market">
+              <td class="font-medium">{{r.market}}</td>
+              <td class="text-right tnum">{{r.dbt||'-'}}</td>
+              <td class="text-right tnum">{{r.dbr?(r.dbr/10000).toFixed(1):'-'}}</td>
+              <td class="text-muted text-xs tnum">{{r.mind||'-'}}</td>
+              <td class="text-muted text-xs tnum">{{r.maxd||'-'}}</td>
+              <td class="text-right tnum" :class="r.fresh==='-'?'text-muted':(r.fresh>7?'text-down':(r.fresh>3?'text-warn':'text-up'))">{{r.fresh}}</td>
+              <td class="text-right tnum">{{r.cf||'-'}}</td>
+              <td class="text-right tnum">{{r.cm||'-'}}</td>
+              <td class="text-right tnum">{{r.ff||'-'}}</td>
+              <td class="text-right tnum">{{r.fm||'-'}}</td>
+              <td class="text-right tnum font-semibold" :class="r.hs>=80?'text-up':(r.hs>=60?'text-warn':'text-down')">{{r.hs||'-'}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <div v-else-if="!chk.running" class="card p-8 mb-5 text-center">
+    <p class="text-secondary mb-3">{{chk.error||'未找到 check 报告'}}</p>
+    <button class="btn btn-primary" @click="refreshCheck">运行健康检查（约 2 分钟）</button>
+  </div>
+  <div v-else class="card p-8 mb-5 text-center">
+    <span class="spin" style="width:20px;height:20px"></span>
+    <p class="text-secondary mt-3">正在运行 finhack check，约 2 分钟…</p>
+  </div>
+
+
+  <div v-if="!dd.stats && !dd.computing" class="card p-12 text-center">
+    <p class="text-secondary mb-3">首次加载需全盘扫描，约 30 秒</p>
+    <button class="btn btn-primary" @click="refreshDataDetail">开始统计</button>
+  </div>
+
+  <div v-else-if="dd.stats">
+    <!-- 磁盘概览 -->
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-5">
+      <div class="card p-5"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">数据总占用</div><div class="text-3xl font-bold tabular text-accent">{{fmtBytes(dd.stats.total)}}</div></div>
+      <div class="card p-5"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">磁盘已用</div><div class="text-3xl font-bold tabular">{{fmtBytes(dd.stats.disk.used)}}</div><div class="text-xs text-muted mt-1">/ {{fmtBytes(dd.stats.disk.total)}}</div></div>
+      <div class="card p-5"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">磁盘剩余</div><div class="text-3xl font-bold tabular text-up">{{fmtBytes(dd.stats.disk.free)}}</div><div class="text-xs text-muted mt-1">{{(dd.stats.disk.free/dd.stats.disk.total*100).toFixed(0)}}% 可用</div></div>
+      <div class="card p-5"><div class="text-[11px] text-muted uppercase tracking-wider mb-2.5 font-medium">市场数</div><div class="text-3xl font-bold tabular">{{dd.stats.markets.length}}</div><div class="text-xs text-muted mt-1">{{dd.stats.markets.filter(m=>m.kline_size>0).length}} 个有数据</div></div>
+    </div>
+    <!-- 磁盘使用条 -->
+    <div class="card p-5 mb-5">
+      <h3 class="font-semibold mb-3">磁盘使用</h3>
+      <div class="h-3 rounded-full overflow-hidden flex" style="background:rgba(0,0,0,.08)">
+        <div :style="{width:(dd.stats.disk.used/dd.stats.disk.total*100)+'%',background:'#2563eb'}"></div>
+      </div>
+      <div class="flex justify-between text-xs text-muted mt-1.5"><span>已用 {{fmtBytes(dd.stats.disk.used)}}</span><span>剩余 {{fmtBytes(dd.stats.disk.free)}}</span></div>
+    </div>
+    <!-- 数据明细（市场×频率×类型，健康度检查主表） -->
+    <div class="card p-5 mb-5">
+      <div class="flex items-center mb-3 gap-3 flex-wrap">
+        <h3 class="font-semibold">数据明细（{{detailRows.length}}）</h3>
+        <select v-model="dtMarket" class="inp" style="width:150px;padding:5px 10px">
+          <option value="">全部市场</option><option v-for="m in detailMarkets" :key="m" :value="m">{{m}}</option>
+        </select>
+        <select v-model="dtType" class="inp" style="width:160px;padding:5px 10px">
+          <option value="">全部类型</option><option value="kline_cb">K线 codebased</option><option value="kline_tb">K线 timebased</option><option value="factors">因子</option>
+        </select>
+        <label class="text-xs text-muted flex items-center gap-1.5 ml-auto"><input type="checkbox" v-model="dtOnlyData">仅看有数据</label>
+      </div>
+      <div class="overflow-auto" style="max-height:560px">
+        <table class="dt">
+          <thead><tr>
+            <th class="!cursor-default">市场</th><th class="!cursor-default">频率</th><th class="!cursor-default">数据类型</th>
+            <th class="text-right !cursor-default">大小</th><th class="!cursor-default">区间</th>
+            <th class="text-right !cursor-default">代码/因子</th><th class="!cursor-default">最近更新</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="(r,i) in detailRows" :key="i">
+              <td class="font-medium">{{r.market}}</td>
+              <td class="text-secondary">{{r.freq}}</td>
+              <td><span class="pill" :class="typePill(r.type)">{{typeLabel(r.type)}}</span></td>
+              <td class="text-right tnum" :class="r.size>0?'':'text-muted'">{{r.size>0?fmtBytes(r.size):'-'}}</td>
+              <td class="text-muted text-xs tnum">{{r.year_range?r.year_range.join('~'):''}}</td>
+              <td class="text-right tnum">{{r.type==='factors'?(r.factor_count+' 因子'):r.codes+' 代码'}}</td>
+              <td class="text-xs" :class="syncFresh(r.latest_sync)">{{r.latest_sync?fmtRel(r.latest_sync):'-'}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <!-- 存储构成 -->
+    <div class="card p-5 mb-5">
+      <h3 class="font-semibold mb-3">存储构成（按目录）</h3>
+      <div class="space-y-2">
+        <div v-for="s in subdirRows" :key="s.name" class="flex items-center gap-3">
+          <div class="text-xs text-secondary" style="width:80px">{{s.name}}</div>
+          <div class="flex-1 h-5 rounded-md overflow-hidden" style="background:rgba(0,0,0,.06)">
+            <div class="h-full rounded-md" :style="{width:s.pct+'%',background:s.color,minWidth:s.pct>0?'4px':'0'}"></div>
+          </div>
+          <div class="text-xs tabular text-right" style="width:80px">{{fmtBytes(s.size)}}</div>
+          <div class="text-xs tabular text-muted" style="width:48px">{{s.pct}}%</div>
+        </div>
+      </div>
+    </div>
+    <!-- 文件类型 -->
+    <div class="card p-5 mb-5">
+      <h3 class="font-semibold mb-3">文件类型（按扩展名）</h3>
+      <div class="space-y-2">
+        <div v-for="f in fileTypeRows" :key="f.ext" class="flex items-center gap-3">
+          <div class="text-xs font-medium" style="width:80px">.{{f.ext}}</div>
+          <div class="flex-1 h-5 rounded-md overflow-hidden" style="background:rgba(0,0,0,.06)">
+            <div class="h-full rounded-md" :style="{width:f.pct+'%',background:f.color,minWidth:f.pct>0?'4px':'0'}"></div>
+          </div>
+          <div class="text-xs tabular text-right text-muted" style="width:110px">{{f.count.toLocaleString()}} 个</div>
+          <div class="text-xs tabular text-right" style="width:80px">{{fmtBytes(f.size)}}</div>
+          <div class="text-xs tabular text-muted" style="width:48px">{{f.pct}}%</div>
+        </div>
+      </div>
+    </div>
+    <!-- 每市场明细已并入上方「数据明细」表 -->
+  </div>
+</section>
+
+<!-- ============ 定时任务管理 ============ -->
+<section v-if="menu==='cron'">
+  <div class="flex items-center mb-1">
+    <h1 class="text-2xl font-bold">定时任务</h1>
+    <span v-if="schedH.ok" class="pill pill-up ml-3">调度器在线 · pid {{schedH.pid}} · {{Math.round(schedH.uptime_s/60)}}分钟</span>
+    <span v-else class="pill pill-down ml-3">调度器离线</span>
+    <div class="ml-auto flex items-center gap-3">
+      <button class="btn btn-ghost" @click="schedLoad"><i data-lucide="refresh-cw" style="width:14px;height:14px"></i> 刷新</button>
+      <button class="btn btn-primary" @click="schedEdit(null)"><i data-lucide="plus" style="width:14px;height:14px"></i> 新增任务</button>
+    </div>
+  </div>
+  <p class="text-secondary text-sm mb-4">统一调度器管理（tasks.yaml 持久化 · systemd 守护+watchdog · 失败自动重试 · 飞书告警），crontab 已退役</p>
+  <div class="card overflow-hidden">
+    <table class="w-full text-sm">
+      <thead class="bg-black/[0.02] text-muted text-xs uppercase tracking-wide">
+        <tr>
+          <th class="text-left px-4 py-2.5" style="width:150px">任务</th>
+          <th class="text-left px-4 py-2.5" style="width:110px">调度</th>
+          <th class="text-left px-4 py-2.5">命令</th>
+          <th class="text-left px-4 py-2.5" style="width:130px">组/超时</th>
+          <th class="text-left px-4 py-2.5" style="width:86px">上次状态</th>
+          <th class="text-left px-4 py-2.5" style="width:130px">上次结束</th>
+          <th class="text-right px-4 py-2.5" style="width:250px">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="t in schedTasks" :key="t.name" class="border-t border-black/[0.05] hover:bg-black/[0.015]">
+          <td class="px-4 py-2"><span class="font-medium">{{t.name}}</span><br><span v-if="!t.enabled" class="pill" style="background:#e5e7eb;color:#6b7280">停用</span><span v-if="t.retry_once" class="pill pill-info ml-1">重试</span></td>
+          <td class="px-4 py-2 tabular text-secondary font-mono text-xs">{{t.cron}}</td>
+          <td class="px-4 py-2 font-mono text-xs text-secondary" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="t.cmd">{{t.cmd}}</td>
+          <td class="px-4 py-2 text-xs text-secondary">{{t.group?t.group+' / '+t.group_policy:'—'}}<br>{{t.timeout||3600}}s</td>
+          <td class="px-4 py-2"><span :class="'pill '+(t.state.status==='ok'?'pill-up':(t.state.status==='running'?'pill-info':(t.state.status&&t.state.status!=='skipped_group'?'pill-down':'')))" style="text-transform:none">{{t.state.status||'—'}}</span></td>
+          <td class="px-4 py-2 text-xs text-secondary tabular">{{t.state.last_end||'—'}}<br><span v-if="t.state.last_duration!=null" class="text-muted">{{t.state.last_duration}}s</span></td>
+          <td class="px-4 py-2 text-right whitespace-nowrap">
+            <button class="btn btn-ghost" style="padding:3px 9px;font-size:12px" @click="schedRun(t.name)" :disabled="t.state.status==='running'">▶ 运行</button>
+            <button class="btn btn-ghost" style="padding:3px 9px;font-size:12px" @click="schedToggle(t)">{{t.enabled?'停用':'启用'}}</button>
+            <button class="btn btn-ghost" style="padding:3px 9px;font-size:12px" @click="schedEdit(t)">编辑</button>
+            <button class="btn btn-ghost" style="padding:3px 9px;font-size:12px" @click="schedLog(t.name)">日志</button>
+            <button class="btn btn-ghost" style="padding:3px 9px;font-size:12px;color:#f43f5e" @click="schedDel(t.name)">删除</button>
+          </td>
+        </tr>
+        <tr v-if="!schedTasks.length"><td colspan="7" class="px-4 py-8 text-center text-muted">无任务</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 新增/编辑 弹窗 -->
+  <div class="modal-bg" v-if="schedDlg" @click.self="schedDlg=false">
+    <div class="card" style="width:min(680px,94vw);padding:22px 26px;max-height:92vh;overflow:auto">
+      <div class="flex items-center gap-2 mb-4"><i data-lucide="calendar-clock" style="width:18px;height:18px;color:#2563eb"></i>
+        <span class="font-semibold">{{schedF._edit?'编辑任务 '+schedF._edit:'新增定时任务'}}</span></div>
+      <div class="flex gap-3 flex-wrap mb-3">
+        <div style="width:180px"><label class="text-[11px] text-muted block mb-1.5 font-medium">任务名(英文)</label>
+          <input v-model="schedF.name" class="fh-input font-mono text-xs" :disabled="!!schedF._edit" placeholder="my_task"></div>
+        <div style="width:150px"><label class="text-[11px] text-muted block mb-1.5 font-medium">调度方式</label>
+          <select v-model="schedF.mode" class="fh-input" @change="schedCronSync()">
+            <option value="daily">每天 HH:MM</option><option value="weekly">每周几</option>
+            <option value="hourly">每小时第N分</option><option value="raw">原始 cron</option></select></div>
+        <div style="width:120px" v-if="schedF.mode!=='hourly'&&schedF.mode!=='raw'"><label class="text-[11px] text-muted block mb-1.5 font-medium">时间</label>
+          <input v-model="schedF.hm" type="time" class="fh-input tabular" @change="schedCronSync()"></div>
+        <div style="width:110px" v-if="schedF.mode==='weekly'"><label class="text-[11px] text-muted block mb-1.5 font-medium">星期</label>
+          <select v-model="schedF.wd" class="fh-input" @change="schedCronSync()"><option value="1">周一</option><option value="2">周二</option><option value="3">周三</option><option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="0">周日</option></select></div>
+        <div style="width:110px" v-if="schedF.mode==='hourly'"><label class="text-[11px] text-muted block mb-1.5 font-medium">第几分钟</label>
+          <input v-model="schedF.min" type="number" min="0" max="59" class="fh-input tabular" @change="schedCronSync()"></div>
+        <div style="flex:1;min-width:150px" v-if="schedF.mode==='raw'"><label class="text-[11px] text-muted block mb-1.5 font-medium">cron 五段(分 时 日 月 周)</label>
+          <input v-model="schedF.cron" class="fh-input font-mono text-xs tabular" placeholder="30 8 * * *"></div>
+        <div style="width:130px" v-if="schedF.mode!=='raw'"><label class="text-[11px] text-muted block mb-1.5 font-medium">→ 表达式</label>
+          <input v-model="schedF.cron" class="fh-input font-mono text-xs tabular" readonly style="background:#f6f8fa"></div>
+      </div>
+      <div class="mb-3"><label class="text-[11px] text-muted block mb-1.5 font-medium">执行命令(任意 shell：脚本 / python -m / 管道)</label>
+        <textarea v-model="schedF.cmd" class="fh-input font-mono text-xs" rows="3" style="width:100%" placeholder="cd /data/ssd2/finhack-dc && /root/anaconda3/bin/python -u -m source.ds_xxx 7"></textarea></div>
+      <div class="flex gap-3 flex-wrap mb-4">
+        <div style="width:110px"><label class="text-[11px] text-muted block mb-1.5 font-medium">超时(秒)</label><input v-model.number="schedF.timeout" type="number" class="fh-input tabular"></div>
+        <div style="width:130px"><label class="text-[11px] text-muted block mb-1.5 font-medium">互斥组(可空)</label><input v-model="schedF.group" class="fh-input font-mono text-xs" placeholder="yf_net"></div>
+        <div style="width:100px"><label class="text-[11px] text-muted block mb-1.5 font-medium">组策略</label><select v-model="schedF.group_policy" class="fh-input"><option>skip</option><option>wait</option></select></div>
+        <div style="width:90px"><label class="text-[11px] text-muted block mb-1.5 font-medium">失败重试</label><select v-model="schedF.retry_once" class="fh-input"><option :value="true">开</option><option :value="false">关</option></select></div>
+        <div style="width:90px"><label class="text-[11px] text-muted block mb-1.5 font-medium">飞书告警</label><select v-model="schedF.alert" class="fh-input"><option :value="true">开</option><option :value="false">关</option></select></div>
+        <div style="width:90px"><label class="text-[11px] text-muted block mb-1.5 font-medium">启用</label><select v-model="schedF.enabled" class="fh-input"><option :value="true">开</option><option :value="false">关</option></select></div>
+      </div>
+      <div class="flex items-center gap-3">
+        <button class="btn btn-primary" style="height:38px;padding:0 20px" @click="schedSave">保存(立即生效)</button>
+        <button class="btn btn-ghost" @click="schedDlg=false">取消</button>
+        <span class="text-[11px] text-muted ml-auto">写入 tasks.yaml 并热加载，无需重启任何服务</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 日志弹窗 -->
+  <div class="modal-bg" v-if="schedLogName" @click.self="schedLogName=''">
+    <div class="card" style="width:min(860px,94vw);padding:18px 20px">
+      <div class="flex items-center mb-3"><span class="font-semibold font-mono text-sm">{{schedLogName}} · 执行日志(尾部300行)</span>
+        <div class="ml-auto flex gap-2"><button class="btn btn-ghost" style="padding:3px 10px;font-size:12px" @click="schedLog(schedLogName,true)">刷新</button>
+        <button class="btn btn-ghost" style="padding:3px 10px;font-size:12px" @click="schedLogName=''">关闭</button></div></div>
+      <pre style="background:#0b0f13;color:#cde3f5;border-radius:9px;padding:12px;font-size:12px;line-height:1.55;max-height:64vh;overflow:auto;white-space:pre-wrap">{{schedLogText}}</pre>
+    </div>
+  </div>
+</section>
+
+  </main>
+
+  <!-- ===== 通用底部日志抽屉：所有后台任务（回测/因子/训练/挖掘/分析/全流程）的实时日志与进度 ===== -->
+  <div class="logbar" v-if="logPanel.order.length">
+    <div v-if="logPanel.open" class="loggrip" @mousedown="startLogResize" title="拖动调整高度"></div>
+    <div class="logbar-head" @click="toggleLogPanel">
+      <i :data-lucide="logPanel.open?'chevron-down':'chevron-up'" style="width:14px;height:14px"></i>
+      <span class="font-medium">任务日志</span>
+      <div class="flex items-center gap-3 flex-1 overflow-hidden">
+        <span v-for="tid in logPanel.order.slice(0,6)" :key="tid" class="flex items-center gap-1.5 flex-shrink-0"
+              style="font-size:11px" :class="logPanel.tasks[tid].status==='error'?'text-down':(logPanel.tasks[tid].status==='running'?'text-accent':'text-muted')">
+          <span class="logdot" :class="logPanel.tasks[tid].status"></span>{{logPanel.tasks[tid].label}}
+          <span v-if="logPanel.tasks[tid].status==='running'&&logPanel.tasks[tid].progress?.pct" class="tnum">{{logPanel.tasks[tid].progress.pct}}%</span>
+        </span>
+      </div>
+      <span class="text-[11px] truncate flex-1" style="max-width:46%;color:#8a93a6" v-if="activeLogEntry">{{(activeLogEntry.log||[]).slice(-1)[0]||''}}</span>
+      <button class="btn btn-ghost !py-0.5 !px-2 text-[11px]" @click.stop="clearLogs" title="清空任务记录">清空</button>
+    </div>
+    <div v-if="logPanel.open" class="logbar-body" :style="{height:logPanel.height+'px'}">
+      <div class="logtabs">
+        <div v-for="tid in logPanel.order" :key="tid" class="logtab" :class="{active:logPanel.active===tid}" @click="logPanel.active=tid;logPanel.follow=true;$nextTick(()=>scrollLogView(true))">
+          <span class="logdot" :class="logPanel.tasks[tid].status"></span>
+          <span>{{logPanel.tasks[tid].label}}</span>
+          <span v-if="logPanel.tasks[tid].status==='running'" class="spin" style="width:9px;height:9px;border-width:1.5px"></span>
+          <span v-else class="opacity-60">{{logPanel.tasks[tid].status==='done'?'✓':'✕'}}</span>
+        </div>
+      </div>
+      <div class="logprog" v-if="activeLogEntry&&activeLogEntry.status==='running'&&activeLogEntry.progress&&activeLogEntry.progress.total">
+        <div :style="{width:(activeLogEntry.progress.pct||0)+'%'}"></div>
+      </div>
+      <div class="logview" ref="logViewEl" @scroll="onLogScroll">
+        <template v-if="activeLogEntry&&(activeLogEntry.log||[]).length">
+          <div v-for="(l,i) in activeLogEntry.log" :key="logPanel.active+'-'+i" class="logline"
+               :class="{'err':/error|失败|异常|traceback/i.test(l),'warn':/warn|警告/i.test(l),'ok':/完成|成功/i.test(l)}">{{l}}</div>
+        </template>
+        <div v-else class="opacity-50" style="padding-top:40px;text-align:center">等待日志输出…</div>
+      </div>
+    </div>
+  </div>
+  </div><!-- /主区 flex-col wrapper -->
+</div>
+
+<!-- 模型 pred 预览弹窗 -->
+<transition name="fade">
+  <div v-if="mdl.show" class="modal-bg" @click.self="mdl.show=false">
+    <div class="card p-6" style="width:70%;max-width:900px">
+      <div class="flex items-center mb-4">
+        <h3 class="font-semibold flex-1">模型预测 · pred_{{mdl.id.slice(0,12)}}…</h3>
+        <button class="btn btn-ghost" @click="mdl.show=false">关闭</button>
+        <button class="btn btn-primary ml-2" @click="backtestModel">用此模型回测</button>
+      </div>
+      <div ref="mdl_chart" style="height:320px"></div>
+    </div>
+  </div>
+</transition>
+
+<!-- 策略库抽屉（详情页左侧滑出） -->
+<transition name="fade">
+  <div v-if="sd.show" class="modal-bg" style="align-items:stretch;justify-content:flex-start" @click.self="sd.show=false">
+    <div class="strat-drawer" @click.stop>
+      <div class="flex items-center gap-2 p-4 border-b" style="border-color:rgba(0,0,0,.07)">
+        <i data-lucide="library" style="width:16px;height:16px;color:#2563eb"></i>
+        <h3 class="font-semibold flex-1">策略库</h3>
+        <button class="btn btn-ghost !py-1 !px-2" @click="sd.show=false" title="关闭"><i data-lucide="x" style="width:14px;height:14px"></i></button>
+      </div>
+      <div class="p-3 border-b" style="border-color:rgba(0,0,0,.07)">
+        <input class="inp !py-1.5 !px-2.5 text-sm" v-model="sd.filter" placeholder="🔍 搜索策略名" style="width:100%">
+        <div class="flex gap-1 mt-2 flex-wrap">
+          <button v-for="m in stMarketOpts" :key="m.value" @click="sd.market=m.value"
+            class="!py-1 !px-2 rounded-lg text-[11px] transition"
+            :style="sd.market===m.value?'background:rgba(37,142,230,.14);color:#2563eb':'background:rgba(0,0,0,.04);color:#5a6478'">{{m.label}}</button>
+        </div>
+      </div>
+      <div class="flex-1 overflow-auto">
+        <div v-for="s in sdRows" :key="s.market+s.name" class="strat-row" @click="pickStrategy(s)"
+             :style="ed.name===s.name&&ed.market===s.market?'background:rgba(37,142,230,.08);border-left-color:#2563eb':''">
+          <div class="flex items-center gap-2">
+            <span class="text-sm font-medium truncate flex-1" :style="ed.name===s.name&&ed.market===s.market?'color:#2563eb':'color:#1e2330'">{{s.name}}</span>
+            <span class="pill pill-info !py-0 !px-1.5 !text-[10px]">{{s.market}}</span>
+            <span class="pill !py-0 !px-1.5 !text-[10px]" :class="s.freq==='1m'?'pill-warn':'pill-accent'">{{s.freq}}</span>
+          </div>
+          <div v-if="s.desc" class="text-[11px] text-muted mt-0.5 truncate" style="max-width:340px" :title="s.desc">{{s.name_cn?s.name_cn+' · ':''}}{{s.desc}}</div>
+          <div class="flex items-center gap-3 text-[11px] text-muted mt-0.5">
+            <span>{{fmtRel(s.mtime)}}</span>
+            <span>{{fmtBytes(s.size)}}</span>
+            <span v-if="btStatOf(s).count" :class="ret(btStatOf(s).best)>=0?'text-up':'text-down'">{{btStatOf(s).count}} 次回测 · {{pct(ret(btStatOf(s).best))}}</span>
+          </div>
+        </div>
+        <div v-if="!sdRows.length" class="text-center text-muted text-sm py-10">无匹配策略</div>
+      </div>
+      <div class="p-3 border-t" style="border-color:rgba(0,0,0,.07)">
+        <button class="btn btn-primary w-full justify-center text-xs" @click="sd.show=false;ed.creating=true;ed.newName=''"><i data-lucide="plus" style="width:13px;height:13px"></i> 新建策略</button>
+      </div>
+    </div>
+  </div>
+</transition>
+
+<!-- Toasts -->
+<div class="fixed top-16 right-5 z-50 space-y-2">
+  <transition-group name="fade">
+    <div v-for="t in toasts" :key="t.id" class="glass px-4 py-2.5 rounded-xl text-sm flex items-center gap-2 shadow-2xl"
+      :style="{borderLeft:'3px solid '+tcolor(t.type)}">
+      <span>{{t.msg}}</span>
+    </div>
+  </transition-group>
+</div>
+
+</div>
+
+<script src="/static/vue.global.js"></script>
+<script src="/static/echarts.min.js"></script>
+<script src="/static/lucide.min.js"></script>
+<script>
+const {createApp,ref,reactive,nextTick,computed,watch,onMounted}=Vue;
+
+// ECharts 主题（浅色）
+echarts.registerTheme('fh',{
+  backgroundColor:'transparent',
+  textStyle:{fontFamily:'Inter,system-ui',color:'#5a6478'},
+  categoryAxis:{axisLine:{show:false},axisTick:{show:false},splitLine:{show:false},axisLabel:{color:'#9aa0b4',fontSize:11}},
+  valueAxis:{axisLine:{show:false},axisTick:{show:false},splitLine:{lineStyle:{color:'rgba(0,0,0,.06)'},show:true},axisLabel:{color:'#9aa0b4',fontSize:11}},
+  tooltip:{backgroundColor:'rgba(255,255,255,.97)',borderColor:'rgba(0,0,0,.1)',borderWidth:1,textStyle:{color:'#1e2330',fontSize:12},extraCssText:'border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.14)'},
+  legend:{textStyle:{color:'#5a6478',fontSize:11},icon:'roundRect'},
+  color:['#2563eb','#0891b2','#10b981','#f59e0b','#dc2626','#7c3aed','#3b82f6','#06b6d4','#84cc16','#e11d48']
+});
+
+const PALETTE=['#2563eb','#0891b2','#10b981','#f59e0b','#dc2626','#7c3aed','#3b82f6','#06b6d4','#84cc16','#e11d48'];
+function lineSeries(name,data,color){return {name,type:'line',smooth:true,symbol:'none',lineStyle:{width:2.5,color},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:color+'59'},{offset:1,color:color+'00'}]}},data}}
+
+const FSELECT={
+  props:['modelValue','options','placeholder','w'],
+  emits:['update:modelValue','update'],
+  data(){return {open:false}},
+  template:`
+  <div class="relative" :style="w?{width:w+'px'}:{}">
+    <button type="button" @click="open=!open" class="inp flex items-center justify-between text-left" style="height:38px">
+      <span>{{cur?cur.label:(modelValue||placeholder)}}</span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="opacity:.6"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div v-if="open" class="fixed inset-0 z-40" @click="open=false"></div>
+    <div v-if="open" class="absolute z-50 mt-1.5 w-full rounded-xl py-1 max-h-64 overflow-auto" style="background:#ffffff;border:1px solid rgba(0,0,0,.1);box-shadow:0 8px 24px rgba(0,0,0,.12)">
+      <div v-for="o in opts" :key="o.value" @click="pick(o)" class="px-3 py-2 text-sm cursor-pointer transition"
+        :style="o.value===modelValue?'background:rgba(37,142,230,.12);color:#2563eb':'color:#1e2330'"
+        @mouseover="$event.currentTarget.style.background='rgba(37,142,230,.1)'" @mouseout="$event.currentTarget.style.background=o.value===modelValue?'rgba(37,142,230,.12)':'transparent'">
+        {{o.label}}
+      </div>
+    </div>
+  </div>`,
+  computed:{opts(){return (this.options||[]).map(o=>typeof o==='object'?o:{label:o,value:o})},cur(){return this.opts.find(o=>o.value===this.modelValue)}},
+  methods:{pick(o){this.$emit('update:modelValue',o.value);this.$emit('update',o.value);this.open=false}}
+};
+
+const app_inst=createApp({setup(){
+const _initMenu=(location.hash||'').replace('#','');
+const menu=ref(['overview','research','analysis','factors','indicators','strategy','vendors','bt_history','train','models','mining','data','cron'].includes(_initMenu)?_initMenu:'overview');
+const nav=[{id:'overview',label:'研究首页',icon:'layout-dashboard',group:'首页'},{id:'research',label:'因子研究',icon:'activity',group:'因子'},{id:'analysis',label:'因子分析榜',icon:'bar-chart-3',group:'因子'},{id:'mining',label:'因子挖掘',icon:'sparkles',group:'因子'},{id:'factors',label:'因子管理',icon:'layers',group:'因子'},{id:'indicators',label:'指标管理',icon:'sigma',group:'因子'},{id:'strategy',label:'策略',icon:'code-2',group:'策略'},{id:'vendors',label:'多引擎对账',icon:'git-compare',group:'策略'},{id:'bt_history',label:'历史回测',icon:'history',group:'策略'},{id:'train',label:'模型训练',icon:'cpu',group:'模型'},{id:'models',label:'模型管理',icon:'boxes',group:'模型'},{id:'data',label:'数据管理',icon:'database',group:'系统'},{id:'cron',label:'定时任务',icon:'clock',group:'系统'}];
+const navGroups=computed(()=>{const gs=[],m={};for(const n of nav){if(!m[n.group]){m[n.group]=[];gs.push({name:n.group,items:m[n.group]});}m[n.group].push(n);}return gs;});
+const navActive=(id)=>menu.value===id||(id==='strategy'&&menu.value==='strategy_edit');
+const markets=ref([]);const coverage=ref([]);
+const analysis=ref([]);const models=ref([]);const backtests=ref([]);const mining=ref([]);const strategies=ref([]);
+// ===== 统一调度器(替代 crontab 扫描): 对接 /api/sched/* -> scheduler :20100 =====
+const schedTasks=ref([]);const schedH=ref({});const schedDlg=ref(false);const schedLogName=ref('');const schedLogText=ref('');
+const schedF=reactive({_edit:null,name:'',mode:'daily',hm:'08:30',wd:'1',min:'0',cron:'30 8 * * *',cmd:'',timeout:3600,group:'',group_policy:'skip',retry_once:true,alert:true,enabled:true});
+async function schedLoad(){schedH.value=await api('sched/health');const r=await api('sched/tasks');schedTasks.value=(r.tasks||[]).map(t=>({...t,state:t.state||{}}));}
+function schedCronSync(){const f=schedF;if(f.mode==='raw')return;const[h,mi]=(f.hm||'08:30').split(':');
+  f.cron=f.mode==='daily'?`${mi} ${h} * * *`:f.mode==='weekly'?`${mi} ${h} * * ${f.wd}`:`${f.min||0} * * * *`;}
+function schedEdit(t){const f=schedF;Object.assign(f,{_edit:t?t.name:null,name:t?t.name:'',cmd:t?t.cmd:'',timeout:t?(t.timeout||3600):3600,group:t?(t.group||''):'',group_policy:t?(t.group_policy||'skip'):'skip',retry_once:t?!!t.retry_once:true,alert:t?t.alert!==false:true,enabled:t?!!t.enabled:true,mode:'daily',hm:'08:30',wd:'1',min:'0'});
+  if(t){const c=(t.cron||'').split(' ');if(/^\d+ \* \* \* \*$/.test(t.cron)){f.mode='hourly';f.min=c[0]}
+  else if(/^\d+ \d+ \* \* \d+$/.test(t.cron)){f.mode='weekly';f.hm=c[1]+':'+c[0];f.wd=c[4]}
+  else if(/^\d+ \d+ \* \* \*$/.test(t.cron)){f.mode='daily';f.hm=c[1]+':'+c[0]}
+  else{f.mode='raw'}f.cron=t.cron||'30 8 * * *'}else{f.cron='30 8 * * *'}
+  schedDlg.value=true;}
+async function schedSave(){const f=schedF;if(!f.name||!f.cron||!f.cmd){toast('name/cron/cmd 必填','warning');return;}
+  const body={name:f.name,cron:f.cron,cmd:f.cmd,timeout:+f.timeout||3600,group_policy:f.group_policy,retry_once:!!f.retry_once,alert:!!f.alert,enabled:!!f.enabled};if(f.group)body.group=f.group;
+  const r=f._edit?await api('sched/tasks/'+f._edit,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+               :await api('sched/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  toast(r.ok?'已保存并生效':('失败:'+(r.error||'')) ,r.ok?'success':'error');if(r.ok){schedDlg.value=false;schedLoad();}}
+async function schedRun(n){const r=await api('sched/tasks/'+n+'/run',{method:'POST'});toast(r.ok?'已触发(异步)':(r.note||r.error||'失败'),r.ok?'success':'error');setTimeout(schedLoad,1500);}
+async function schedToggle(t){const r=await api('sched/tasks/'+t.name,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!t.enabled})});toast(r.ok?(t.enabled?'已停用':'已启用'):'失败',r.ok?'success':'error');schedLoad();}
+async function schedDel(n){if(!confirm('删除任务 '+n+' ?(调度立即移除,日志保留)'))return;const r=await api('sched/tasks/'+n,{method:'DELETE'});toast(r.ok?'已删除':('失败:'+(r.error||'')),r.ok?'success':'error');schedLoad();}
+async function schedLog(n,only){if(!only)schedLogName.value=n;const r=await api('sched/tasks/'+n+'/log?tail=300');schedLogText.value=r.log||'(空)';}
+const task=ref(null);let pollTimer=null;
+const g=reactive({market:'cn_stock',freq:'1d'});
+const toasts=ref([]);
+const toast=(msg,type='info')=>{const id=Math.random().toString(36).slice(2);toasts.value.push({id,msg,type});setTimeout(()=>toasts.value=toasts.value.filter(t=>t.id!==id),3200)};
+const tcolor=t=>({success:'#10b981',error:'#f43f5e',warning:'#f59e0b',info:'#3b82f6'}[t]||'#3b82f6');
+const fmt=(v,d=2)=>v==null||v===''?'-':(typeof v==='number'?v.toFixed(d):v);
+const pct=v=>v==null?'-':(v*100).toFixed(2)+'%';
+const ret=v=>v==null?0:Number(v);
+const paginated=(l,p,n)=>l.slice((p-1)*n,p*n);
+const api=(u,o)=>fetch('/api/'+u,o).then(r=>r.json()).catch(e=>({error:String(e)}));
+
+function mkSort(){const s=reactive({key:'',dir:-1});s.toggle=(k)=>{if(s.key===k)s.dir=-s.dir;else{s.key=k;s.dir=-1}};return s;}
+function sortBy(list,s){if(!s.key)return list;return [...list].sort((a,b)=>{const av=Number(a[s.key]),bv=Number(b[s.key]);if(isNaN(av)||isNaN(bv))return String(a[s.key]||'').localeCompare(String(b[s.key]||''))*s.dir;return (av-bv)*s.dir});}
+
+// 回测默认时段：按逐年代码密度选"最近连续密集窗口"（最多 2 年）。
+// cn_stock 1d 2021-2024 只有 1~22 个代码、2025 起 5700+——旧默认 2021~2023 在这段
+// 回测=无数据=零成交。密集 = count ≥ max(30, 全期最大×0.3)。
+function denseWindow(cov){
+  const dens=cov?.year_density||{};
+  const entries=Object.entries(dens).filter(([k])=>k.startsWith('1d:'))
+    .map(([k,v])=>[Number(k.slice(3)),v]).filter(([y,v])=>v>0).sort((a,b)=>a[0]-b[0]);
+  if(!entries.length){const r=cov?.date_range;return r?[`${r[0]}-01-01`,`${r[1]}-12-31`]:['2025-01-01','2025-12-31'];}
+  const mx=Math.max(...entries.map(e=>e[1]));
+  const th=Math.max(30,mx*0.3);
+  const end=entries[entries.length-1][0];
+  let start=end;
+  while(dens['1d:'+(start-1)]>=th)start--;
+  start=Math.max(start,end-1);          // 窗口最多 2 年（回测够快）
+  return [`${start}-01-01`,`${end}-12-31`];
+}
+async function loadAll(){
+  // 并行加载：data_coverage 最慢（要扫因子目录），不能串行阻塞 backtests/models
+  // （曾因 12s 串行导致策略面板历史卡/首页回测卡长时间空白）
+  const [rMk,rCov,rAn,rMd,rBt,rMn]=await Promise.all([
+    api('markets'),api('data_coverage'),api(`analysis?market=${g.market}&freq=${g.freq}`),
+    api('models'),api('backtests'),api(`mining?market=${g.market}`)]);
+  markets.value=rMk;coverage.value=rCov;analysis.value=rAn||[];models.value=rMd||[];
+  backtests.value=rBt||[];mining.value=(rMn&&!rMn.error)?rMn:[];
+  // 日期默认值跟随数据实际覆盖（尾年-4 ~ 尾年），不再硬编码 2021
+  const c=(rCov||[]).find?rCov.find(x=>x.market===g.market):null;
+  const ymax=c?.date_range?.[1]||2025, ymin=Math.max(c?.date_range?.[0]||2016, ymax-4);
+  fd.start=`${ymin}0101`;fd.end=`${ymax}0101`;
+  tr.start=`${ymin}0101`;tr.valid=`${ymax-1}0101`;tr.end=`${ymax}0101`;
+  mn.start=`${ymin}0101`;mn.end=`${ymax}0101`;
+  fcCreate.start=`${ymin}0101`;fcCreate.end=`${ymax}0101`;
+  // 回测默认时段 = 数据密集窗口（旧硬编码 2021~2023 在 cn_stock 无数据 → 零成交）
+  const [bs,be]=denseWindow(c);
+  bt.start=bs;bt.end=be;
+}
+const totalFactors=computed(()=>analysis.value.length);
+const bestSharpe=computed(()=>{const s=backtests.value.map(b=>Number(b.sharpe)).filter(x=>!isNaN(x));return s.length?Math.max(...s):0});
+async function loadAnalysis(){analysis.value=await api(`analysis?market=${g.market}&freq=${g.freq}`);}
+const onGlobalMarket=()=>{
+  // 联动各面板独立市场选择器：切全局市场后训练/挖掘/策略不再停留在旧市场
+  tr.market=g.market;mn.market=g.market;ed.market=g.market;
+  const _c=coverage.value.find(x=>x.market===g.market);
+  if(_c){const [_bs,_be]=denseWindow(_c);bt.start=_bs;bt.end=_be;}
+  loadStrategies();
+  if(menu.value==='factors') loadFactors();
+  else if(menu.value==='indicators') loadIndicators();
+  else if(menu.value==='research' && fd.name) detailFactor();
+  else if(menu.value==='analysis') loadAnalysis();
+  api(`mining?market=${g.market}`).then(r=>{if(!r.error)mining.value=r;});
+};
+
+const taskBg=computed(()=>({pending:'pill-info',running:'pill-warn',done:'pill-up',error:'pill-down'}[task.value?.status]||'pill-info'));
+const taskLabel=computed(()=>{const s=task.value?.status;return {pending:'排队中',running:'执行中…',done:'完成',error:'失败'}[s]||''});
+
+// ===== 通用底部日志抽屉：所有任务轮询统一 feed，任意面板可见 =====
+const LOG_META={compute_factors:'因子计算',analyze:'因子分析',train:'模型训练',backtest:'回测',mine:'因子挖掘',pipeline:'全流程',recompute_factor:'因子重算',factor_create:'新建因子',compute_indicators:'指标计算'};
+const taskTimers={};   // {action: pollIntervalId} 同类型任务互斥
+const logPanel=reactive({open:false,autoExpand:true,tasks:{},order:[],active:null,follow:true,
+  height:(()=>{try{const h=parseInt(localStorage.getItem('fh_log_h'));if(h>=140&&h<=window.innerHeight*0.75)return h}catch(_){}return 236})()});
+const logViewEl=ref(null);
+const activeLogEntry=computed(()=>logPanel.active?logPanel.tasks[logPanel.active]:null);
+function feedLog(tid,label,t){
+  if(!tid)return;
+  let e=logPanel.tasks[tid];
+  if(!e){
+    e=logPanel.tasks[tid]={id:tid,label:label||'任务',status:t.status,progress:t.progress||null,log:[],ts:Date.now()};
+    logPanel.order.unshift(tid);
+    while(logPanel.order.length>8){const old=logPanel.order.pop();delete logPanel.tasks[old];}
+    logPanel.active=tid;
+    if(logPanel.autoExpand)logPanel.open=true;
+  }
+  e.label=label||e.label;e.status=t.status;e.progress=t.progress||e.progress;
+  e.log=t.log||[];               // server 已 cap 800 行，整体替换最稳（环形 buffer 翻转不丢行）
+  if(t.error)e.error=t.error;
+  nextTick(()=>scrollLogView());
+}
+function scrollLogView(force){
+  const el=logViewEl.value;
+  if(!el)return;
+  if(force)logPanel.follow=true;
+  if(logPanel.follow)el.scrollTop=el.scrollHeight;
+}
+function onLogScroll(){const el=logViewEl.value;if(!el)return;logPanel.follow=(el.scrollTop+el.clientHeight>=el.scrollHeight-24);}
+function toggleLogPanel(){logPanel.open=!logPanel.open;logPanel.autoExpand=logPanel.open;if(logPanel.open)nextTick(()=>scrollLogView(true));}
+// 拖拽顶边调整日志区高度（140px ~ 75vh），localStorage 记忆
+function startLogResize(e){
+  e.preventDefault();e.stopPropagation();
+  const startY=e.clientY,startH=logPanel.height;
+  const move=ev=>{logPanel.height=Math.max(140,Math.min(Math.round(window.innerHeight*0.75),startH+(startY-ev.clientY)));};
+  const up=()=>{document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',up);document.body.style.userSelect='';
+    try{localStorage.setItem('fh_log_h',String(logPanel.height))}catch(_){}nextTick(()=>scrollLogView());};
+  document.body.style.userSelect='none';
+  document.addEventListener('mousemove',move);document.addEventListener('mouseup',up);
+}
+function clearLogs(){logPanel.tasks={};logPanel.order=[];logPanel.active=null;}
+
+// 单任务轮询：not_found（服务重启丢任务）兜底退出，不再永不轮询
+function pollTask(task_id,cb,label){
+  const tid=setInterval(async()=>{
+    const t=await api('task/'+task_id);task.value=t;
+    feedLog(task_id,label,t);
+    if(t.status==='not_found'){clearInterval(tid);task.value=null;toast('任务状态丢失（服务可能重启过）','error');return;}
+    if(t.status==='done'){clearInterval(tid);toast('任务完成','success');setTimeout(()=>{if(task.value===t)task.value=null;},2200);cb&&cb(t);}
+    if(t.status==='error'){clearInterval(tid);toast('失败: '+(t.error||'').slice(0,160),'error');cb&&cb(t);}
+  },2500);
+  return tid;
+}
+async function runTask(action,params,cb){
+  if(taskTimers[action]){toast('已有同类型任务在执行，请等它结束','warning');return;}
+  const r=await api('run/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
+  if(r.error||!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
+  task.value={status:'pending'};
+  taskTimers[action]=pollTask(r.task_id,t=>{delete taskTimers[action];cb&&cb(t);},LOG_META[action]||action);
+}
+
+// 因子研究（WorldQuant 式详情页）
+const fd=reactive({name:'',start:'20210101',end:'20220101',data:null,loading:false,dataMarket:'',dataFreq:''});
+const d_dist=ref(null),d_decay=ref(null),d_main=ref(null),d_acf=ref(null),d_corr=ref(null);
+const mainView=ref('ls');                 // 'ls' | 'q' | 'ic'
+const stage=ref('is');                    // 'is'(全段) | 'os'(样本外)
+const osRatio=ref(0.2);                   // OS = 末尾 osRatio 比例交易日
+const showCutoffs=ref(false);
+const cutoffs=ref({});
+const checks=ref([]);
+const yearSort=mkSort();
+const corrLoading=ref(false),corrLoaded=ref(false),corrData=ref(null);
+const summaryCards=computed(()=>{
+  if(stage.value==='os'){const o=fd.data?.os;if(!o)return[];const isSharpe=fd.data?.summary?.Sharpe||0;
+    return[
+      {l:'IC',v:fmt(o.IC,4),c:'text-fg'},{l:'IR',v:fmt(o.IR,4),c:'text-fg'},
+      {l:'Sharpe',v:fmt(o.Sharpe,4),c:o.Sharpe>=0?'text-up':'text-down'},
+      {l:'多空收益',v:pct(o.ls_return),c:o.ls_return>=0?'text-up':'text-down'},
+      {l:'回撤',v:pct(o.drawdown),c:'text-down'},
+      {l:'换手率',v:fmt(o.turnover,3),c:'text-fg'},{l:'fitness',v:fmt(o.fitness,3),c:'text-accent-light'},
+      {l:'胜率',v:pct(o.win_rate),c:'text-fg'},
+      {l:'IC自相关',v:fmt(o.ic_autocorr,3),c:o.ic_autocorr>=0?'text-up':'text-down'},
+      {l:'OS/IS Sharpe',v:isSharpe?(o.Sharpe/isSharpe).toFixed(2):'-',c:(o.Sharpe/isSharpe)>=0.6?'text-up':'text-down'},
+      {l:'样本',v:o.count,c:'text-muted'},
+    ];}
+  const s=fd.data?.summary||{};const ls=fd.data?.long_short?.nv;
+  const cards=[
+    {l:'IC',v:fmt(s.IC,4),c:'text-fg'},{l:'IR',v:fmt(s.IR,4),c:'text-fg'},{l:'Sharpe',v:fmt(s.Sharpe,4),c:'text-fg'},
+    {l:'score',v:fmt(s.score,3),c:'text-accent-light'},{l:'coverage',v:pct(s.coverage),c:'text-info'},
+    {l:'skew',v:fmt(s.skew,3),c:'text-secondary'},{l:'多空净值',v:ls!=null?pct(ls):'-',c:ls>=0?'text-up':'text-down'},
+  ];
+  if(fd.data){
+    const ls_daily=fd.data.long_short?.daily||[];
+    const ann=(ls!=null&&ls_daily.length)?Math.pow(1+ls,252/ls_daily.length)-1:null;
+    cards.push({l:'换手率',v:fmt(fd.data.turnover,3),c:'text-fg'});
+    cards.push({l:'胜率',v:pct(fd.data.win_rate),c:'text-fg'});
+    cards.push({l:'fitness',v:fmt(fd.data.fitness,3),c:'text-accent-light'});
+    cards.push({l:'IC自相关',v:fmt(fd.data.ic_autocorr,3),c:fd.data.ic_autocorr>=0?'text-up':'text-down'});
+    if(ann!=null)cards.push({l:'年化多空',v:pct(ann),c:ann>=0?'text-up':'text-down'});
+  }
+  return cards;});
+function evalChecks(){
+  if(!fd.data||!fd.data.raw_metrics)return;const m=fd.data.raw_metrics,c=cutoffs.value;
+  const mk=(key,name,value,cutoff,direction,desc,ok,warn)=>({key,name,value,cutoff,direction,desc,status:ok?'pass':(warn?'warning':'fail')});
+  checks.value=[
+    mk('ic_abs','IC 绝对值',Math.abs(m.IC).toFixed(5),c.ic_abs?.val,'≥','因子-收益相关性强度',Math.abs(m.IC)>=c.ic_abs.val,Math.abs(m.IC)>=c.ic_abs.warn),
+    mk('ir','IR',m.IR.toFixed(4),c.ir?.val,'≥','IC 稳定性',m.IR>=c.ir.val,m.IR>=c.ir.warn),
+    mk('sharpe','Sharpe',m.Sharpe.toFixed(4),c.sharpe?.val,'≥','分位分层夏普',m.Sharpe>=c.sharpe.val,m.Sharpe>=c.sharpe.warn),
+    mk('coverage','覆盖度',(m.coverage*100).toFixed(1)+'%',c.coverage?.val,'≥','非空因子值占比',m.coverage>=c.coverage.val,m.coverage>=c.coverage.warn),
+    {key:'turnover',name:'换手率(rank自相关)',value:m.turnover.toFixed(4),cutoff:`[${c.turnover_low?.val}, ${c.turnover_high?.val}]`,direction:'∈',desc:'信号稳定性（过低=噪声/过高=粘滞）',status:(m.turnover>=c.turnover_low.val&&m.turnover<=c.turnover_high.val)?'pass':(m.turnover>=c.turnover_low.warn&&m.turnover<=c.turnover_high.warn)?'warning':'fail'},
+    mk('win_rate','IC方向一致性',(m.win_rate*100).toFixed(1)+'%',c.win_rate?.val,'≥','IC 同向占比',m.win_rate>=c.win_rate.val,m.win_rate>=c.win_rate.warn),
+    mk('monotonicity','单调性',m.monotonicity.toFixed(4),c.monotonicity?.val,'≥','分位净值单调',m.monotonicity>=c.monotonicity.val,m.monotonicity>=c.monotonicity.warn),
+    mk('ic_autocorr','IC自相关',m.ic_autocorr.toFixed(4),c.ic_autocorr?.val,'≥','IC 时序稳定性',m.ic_autocorr>=c.ic_autocorr.val,m.ic_autocorr>=c.ic_autocorr.warn),
+  ];
+}
+const checkGroups=computed(()=>({pass:checks.value.filter(c=>c.status==='pass'),warning:checks.value.filter(c=>c.status==='warning'),fail:checks.value.filter(c=>c.status==='fail')}));
+const yearlyRows=computed(()=>sortBy(stage.value==='os'?(fd.data?.os?.yearly||[]):(fd.data?.yearly||[]),yearSort));
+function setStage(v){if(v==='os'&&!fd.data?.os)return;stage.value=v;nextTick(()=>drawMain());}
+function changeOsRatio(){if(osRatio.value==null)return;osRatio.value=Math.max(0.05,Math.min(0.95,osRatio.value));detailFactor();}
+function switchMain(v){mainView.value=v;nextTick(()=>drawMain());}
+function drawMain(){
+  if(!d_main.value||!fd.data)return;const d=fd.data;const dz=[{type:'inside'},{type:'slider',height:18,bottom:8,start:0,end:100}];
+  const bd=d.os_boundary_date;const ml=(xdata)=>(bd&&xdata&&xdata.includes(bd))?{symbol:'none',silent:true,lineStyle:{type:'dashed',color:'#f59e0b',width:1.5},label:{formatter:'OS',position:'insideStartTop',color:'#f59e0b',fontSize:10},data:[{xAxis:bd}]}:null;
+  if(mainView.value==='ls'&&d.long_short){
+    const daily=d.long_short.daily,dates=d.long_short.dates||[];let cum=0;
+    const nav=daily.map(r=>{cum=(cum+1)*(1+r)-1;return cum;});
+    chart(d_main.value,{tooltip:{trigger:'axis'},grid:{left:55,right:20,top:20,bottom:60},dataZoom:dz,xAxis:{type:'category',data:dates,boundaryGap:false},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%'},scale:true},
+      series:[{type:'line',data:nav,smooth:true,symbol:'none',lineStyle:{width:2.5,color:'#2563eb'},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:'rgba(37,142,230,.25)'},{offset:1,color:'rgba(37,142,230,0)'}]}},markLine:ml(dates)}]});
+  }else if(mainView.value==='q'){
+    const qs=d.quantile_returns,dates=qs[0]?.dates||[];
+    const series=qs.map((q,i)=>{let c=0;return{name:'Q'+q.q,type:'line',data:q.daily.map(r=>{c=(c+1)*(1+r)-1;return c;}),smooth:true,symbol:'none',lineStyle:{width:1.8,color:PALETTE[i%PALETTE.length]}};});
+    if(series.length)series[0].markLine=ml(dates);
+    chart(d_main.value,{legend:{top:0,data:qs.map(q=>'Q'+q.q)},tooltip:{trigger:'axis'},grid:{left:55,right:20,top:30,bottom:60},dataZoom:dz,xAxis:{type:'category',data:dates,boundaryGap:false},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%'},scale:true},series});
+  }else{
+    const dates=d.ic_series.map(x=>x.date);
+    chart(d_main.value,{tooltip:{trigger:'axis'},grid:{left:50,right:20,top:20,bottom:60},dataZoom:dz,xAxis:{type:'category',data:dates},yAxis:{type:'value'},series:[{type:'bar',data:d.ic_series.map(x=>x.ic),itemStyle:{color:p=>p.value>=0?'#10b981':'#f43f5e'},markLine:ml(dates)}]});
+  }
+}
+function drawACF(){
+  if(!d_acf.value||!fd.data?.ic_autocorr_lags)return;
+  chart(d_acf.value,{tooltip:{trigger:'axis'},grid:{left:40,right:15,top:15,bottom:25},xAxis:{type:'category',data:fd.data.ic_autocorr_lags.map(x=>'L'+x.lag)},yAxis:{type:'value'},
+    series:[{type:'bar',data:fd.data.ic_autocorr_lags.map(x=>x.ac),itemStyle:{color:p=>p.value>=0?'#3b82f6':'#f43f5e'},markLine:{symbol:'none',data:[{yAxis:0}]}}]});
+}
+async function loadCorr(){
+  if(!fd.name)return;corrLoading.value=true;
+  const r=await api(`factor_corr?name=${fd.name}&market=${g.market}&freq=${g.freq}&start=${fd.start}&end=${fd.end}&top_n=10`);
+  corrLoading.value=false;
+  if(r.error){toast('相关性加载失败: '+r.error,'error');return;}
+  corrData.value=r;corrLoaded.value=true;await nextTick();drawCorrHeatmap();
+}
+function drawCorrHeatmap(){
+  if(!d_corr.value||!corrData.value)return;const cd=corrData.value;const data=[];
+  for(let i=0;i<cd.names.length;i++)for(let j=0;j<cd.names.length;j++)data.push([i,j,cd.matrix[i][j]]);
+  chart(d_corr.value,{tooltip:{position:'top',formatter:p=>`${cd.names[p.value[0]]} × ${cd.names[p.value[1]]}: ${(p.value[2]||0).toFixed(3)}`},grid:{left:120,right:40,top:20,bottom:120},
+    xAxis:{type:'category',data:cd.names,axisLabel:{rotate:50,fontSize:9}},yAxis:{type:'category',data:cd.names,axisLabel:{fontSize:9}},
+    visualMap:{show:false,min:-1,max:1,inRange:{color:['#dc2626','#f5f5f5','#2563eb']}},
+    series:[{type:'heatmap',data,itemStyle:{borderColor:'#fff',borderWidth:1},label:{show:cd.names.length<=6,formatter:p=>(p.value[2]||0).toFixed(2),fontSize:9}}]});
+}
+async function detailFactor(){
+  if(!fd.name)return;fd.loading=true;fd.data=null;
+  const d=await api(`factor_detail?name=${fd.name}&market=${g.market}&freq=${g.freq}&start=${fd.start}&end=${fd.end}&os_ratio=${osRatio.value}`);
+  fd.loading=false;fd.data=d;fd.dataMarket=g.market;fd.dataFreq=g.freq;nextTick(()=>lucide.createIcons());
+  if(d.error){toast(d.error,'warning');return;}
+  cutoffs.value=JSON.parse(JSON.stringify(d.default_cutoffs||{}));
+  corrLoaded.value=false;corrData.value=null;
+  stage.value='is';mainView.value='ls';evalChecks();
+  await nextTick();
+  drawMain();drawACF();
+  chart(d_dist.value,{tooltip:{trigger:'axis'},grid:{left:40,right:20,top:20,bottom:60},xAxis:{type:'category',data:d.distribution.map(x=>x.bin),axisLabel:{rotate:45,fontSize:9}},yAxis:{type:'value'},series:[{type:'bar',data:d.distribution.map(x=>x.count),itemStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:'#60a5fa'},{offset:1,color:'#3b82f6'}]},borderRadius:[3,3,0,0]}}]});
+  chart(d_decay.value,{tooltip:{trigger:'axis'},grid:{left:45,right:20,top:20,bottom:30},xAxis:{type:'category',data:d.ic_decay.map(x=>x.days+'d')},yAxis:{type:'value'},series:[lineSeries('IC',d.ic_decay.map(x=>x.ic),'#3b82f6')]});
+}
+watch(cutoffs,()=>evalChecks(),{deep:true});
+
+// 分析榜
+const anFilter=ref('');const anSort=mkSort();const anPage=ref(1);
+const filteredAnalysis=computed(()=>!anFilter.value?analysis.value:analysis.value.filter(x=>(x.factor_name||'').toLowerCase().includes(anFilter.value.toLowerCase())));
+const sortedAnalysis=computed(()=>sortBy(filteredAnalysis.value,anSort));
+watch(filteredAnalysis,()=>anPage.value=1);
+
+// 回测
+const bt=reactive({strategy:'ma_cross',market:'cn_stock',freq:'1d',start:'2021-01-01',end:'2023-06-30',cash:'1000000',vendor:'backtest',model_id:'',showModel:false,benchmark:'',universe:'',params:'',adv:{},showAdv:false,selected:'',page:1,report:null});
+const bt_nav=ref(null),bt_dd=ref(null),btLiveChart=ref(null),bt_daily=ref(null);
+const btRun=reactive({running:false,pct:0,done:0,total:null,log:[],equity:[],error:null});
+const liveMetrics=computed(()=>{
+  const d=btRun.equity;
+  if(d.length<2)return [{l:'进度',v:btRun.pct+'%',c:'text-fg'},{l:'状态',v:'加载/撮合中…',c:'text-muted'}];
+  const init=d[0][1],last=d[d.length-1][1];
+  const curRet=last/init-1;
+  let peak=init,maxDD=0;for(const [,v] of d){if(v>peak)peak=v;const dd=v/peak-1;if(dd<maxDD)maxDD=dd;}
+  const trades=btRun.log.filter(l=>/买入|卖出|BUY|SELL|开仓|平仓|fill/.test(l)).length;
+  return [
+    {l:'进度',v:btRun.pct+'%',c:'text-fg'},
+    {l:'当前收益',v:pct(curRet),c:curRet>=0?'text-up':'text-down'},
+    {l:'最新总资产',v:Math.round(last).toLocaleString(),c:'text-fg'},
+    {l:'最大回撤',v:pct(maxDD),c:'text-down'},
+    {l:'权益点',v:d.length,c:'text-muted'},
+    {l:'交易信号',v:trades,c:'text-muted'},
+  ];
+});
+watch(()=>btRun.equity.length,()=>{if(!btLiveChart.value||btRun.equity.length<2)return;const d=btRun.equity;const init=d[0][1]||1;const nav=d.map(([dt,v])=>(v/init-1));const chart=echarts.getInstanceByDom(btLiveChart.value)||echarts.init(btLiveChart.value,'fh');chart.setOption({animation:false,grid:{left:55,right:20,top:15,bottom:35},xAxis:{type:'category',data:d.map(x=>x[0]),boundaryGap:false,axisLabel:{fontSize:10,color:'#8a93a6',formatter:v=>(typeof v==='string'&&v.length>=10?v.slice(5,10):v)}},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%',color:'#8a93a6',fontSize:10},splitLine:{lineStyle:{color:'rgba(0,0,0,.05)'}},scale:true},series:[{type:'line',data:nav,smooth:true,symbol:'none',lineStyle:{width:2,color:'#2563eb'},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:'rgba(37,142,230,.25)'},{offset:1,color:'rgba(37,142,230,0)'}]}}}]},true);});
+const btMetrics=computed(()=>{const i=bt.report?.indicators||{};return [
+  {l:'总收益',v:pct(ret(i.total_return)),c:ret(i.total_return)>=0?'text-up':'text-down'},
+  {l:'夏普',v:fmt(i.sharpe_ratio,3),c:'text-fg'},{l:'最大回撤',v:pct(i.max_drawdown),c:'text-down'},
+  {l:'年化',v:fmt(i.annual_return,3),c:'text-fg'}];});
+const RICH_LABELS={total_return:'总收益',annual_return:'年化收益',cagr:'CAGR',annual_volatility:'年化波动',downside_risk:'下行风险',sharpe:'夏普',sortino:'索提诺',calmar:'卡玛',omega:'欧米伽',max_drawdown:'最大回撤',tail_ratio:'尾部比率',stability_r2:'稳定性R²',var_95:'VaR95',var_99:'VaR99',cvar_95:'CVaR95',cvar_99:'CVaR99',win_rate:'胜率',profit_loss_ratio:'盈亏比',kelly:'凯利',max_dd_duration_days:'回撤持续(天)',alpha:'Alpha',beta:'Beta',information_ratio:'信息比率',excess_return:'超额收益',tracking_error:'跟踪误差',correlation:'相关性',trade_count:'交易数',buys:'买',sells:'卖'};
+const richGroups=computed(()=>{const ri=bt.report?.rich_indicators||{};const gname={return:'收益性',risk:'风险',benchmark:'基准相对',trades:'交易'};return Object.entries(ri).filter(([,d])=>d&&Object.keys(d).length).map(([g,d])=>({group:gname[g]||g,items:Object.entries(d).map(([k,v])=>({l:RICH_LABELS[k]||k,v}))}));});
+const fmtMetric=v=>{if(v==null)return'-';if(typeof v==='number')return Math.abs(v)<5?(v*100).toFixed(2)+'%':v.toFixed(3);return v};
+const btTab=ref('chart');const qsLoaded=ref(false);
+function loadQS(){qsLoaded.value=false;setTimeout(()=>qsLoaded.value=true,200);}
+// 从运行日志解析交易（引擎打 "交易执行成功: id symbol side vol@price"）
+function parseLogTrades(log){if(!log||!log.length)return[];const r=[];for(const l of log){const m=l.match(/交易执行成功:\s*(\S+)\s+(\S+)\s+(\S+)\s+(\d+(?:\.\d+)?)@([\d.]+)/);if(m)r.push({trade_id:m[1],symbol:m[2],side:m[3],volume:Number(m[4]),price:Number(m[5]),amount:Number(m[4])*Number(m[5]),trade_time:''});}return r;}
+// 回测运行进度（W4）
+let btPoll=null;
+async function runBacktest(){
+  const p={strategy:bt.strategy,market:bt.market,freq:bt.freq,start_date:bt.start,end_date:bt.end,vendor:bt.vendor||'backtest'};
+  if(bt.cash)p.cash=Number(bt.cash); if(bt.model_id)p.model_id=bt.model_id;
+  if(bt.benchmark)p.benchmark=bt.benchmark; if(bt.universe)p.universe=bt.universe.split(/[,\s]+/).filter(Boolean);
+  if(bt.params)try{p.params=JSON.stringify(JSON.parse(bt.params))}catch(e){toast('策略参数 JSON 格式错误','error');return;}
+  for(const k of ['slip','sliptype','open_tax','close_tax','open_commission','close_commission','min_commission','order_volume_ratio']) if(bt.adv[k])p[k]=bt.adv[k];
+  const isVendor=p.vendor!=='backtest';
+  const r=await api('run/backtest',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});
+  if(!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
+  btRun.running=true;btRun.pct=0;btRun.done=0;btRun.total=null;btRun.log=[];btRun.equity=[];btRun.error=null;
+  if(btPoll)clearInterval(btPoll);
+  btPoll=setInterval(async()=>{
+    const t=await api('task/'+r.task_id);
+    feedLog(r.task_id,isVendor?('回测·'+p.vendor):'回测',t);
+    btRun.pct=t.progress?.pct||0;btRun.done=t.progress?.done||0;btRun.total=t.progress?.total;btRun.log=t.log||[];
+    btRun.equity=t.equity||[];
+    if(t.status==='done'){clearInterval(btPoll);btPoll=null;btRun.running=false;toast('回测完成','success');
+      if(isVendor){
+        // 外部引擎：结果在 {vendor}_results/（VendorResult），任务 result 带 prefix
+        loadVendorResults();
+        if(t.result&&t.result.prefix){await showVendorResult(t.result.prefix);toast('已打开 '+p.vendor+' 引擎结果','info');}
+        else backtests.value=await api('backtests');
+        return;
+      }
+      backtests.value=await api('backtests');
+      if(backtests.value[0]){await showBacktest(backtests.value[0].instance_id);
+        // 如果 pickle trades 空但 trade_num>0，从运行日志解析补充
+        if(bt.report&&(!bt.report.trades||!bt.report.trades.length)&&bt.report.trade_num>0){
+          const pt=parseLogTrades(btRun.log);
+          if(pt.length){bt.report.trades=pt;bt.report.trade_total=pt.length;toast('从日志解析到'+pt.length+'笔交易','info');}
+        }
+      }}
+    else if(t.status==='error'){clearInterval(btPoll);btPoll=null;btRun.running=false;btRun.error=(t.error||'').slice(0,500);toast('回测失败','error');}
+  },1500);
+}
+async function showBacktest(id){bt.selected=id;bt.page=1;const r=await api('backtest/'+id+'?page=1&size=50');if(r.error){toast(r.error,'error');return;}bt.report=r;await nextTick();drawBT();}
+async function pageTrades(p){if(p<1)return;const r=await api('backtest/'+bt.selected+`?page=${p}&size=${bt.report.size}`);if(!r.error){bt.report.trades=r.trades;bt.report.page=p;bt.page=p;}}
+function drawBT(){const r=bt.report,x=r.dates.length?r.dates:Array.from({length:r.nav.length},(_,i)=>i+1);
+  chart(bt_nav.value,{legend:{top:0,data:['策略','基准','超额']},tooltip:{trigger:'axis'},grid:{left:55,right:20,top:30,bottom:30},xAxis:{type:'category',data:x,boundaryGap:false},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%'}},series:[
+    lineSeries('策略',r.nav,'#2563eb'),lineSeries('基准',r.bench_nav,'#94a3b8'),lineSeries('超额',r.excess_nav,'#10b981')]});
+  chart(bt_dd.value,{tooltip:{trigger:'axis'},grid:{left:55,right:20,top:10,bottom:25},xAxis:{type:'category',data:x,boundaryGap:false},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%'},max:0},series:[{type:'line',data:r.drawdown,smooth:true,symbol:'none',lineStyle:{color:'#f43f5e',width:1.5},areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:'#f43f5e22'},{offset:1,color:'#f43f5e66'}]}}}]});drawBTDaily(r);}
+function drawBTDaily(r){if(!bt_daily.value||!r.daily_history||!r.daily_history.length)return;const dh=r.daily_history;const dates=dh.map(d=>d.date);chart(bt_daily.value,{legend:{top:0,textStyle:{color:'#8a93a6',fontSize:10}},tooltip:{trigger:'axis'},grid:{left:60,right:60,top:30,bottom:25},xAxis:{type:'category',data:dates,axisLabel:{fontSize:9}},yAxis:[{type:'value',name:'资产',position:'left'},{type:'value',name:'PnL',position:'right'}],series:[
+  {name:'总资产',type:'line',data:dh.map(d=>d.total_assets),smooth:true,symbol:'none',lineStyle:{width:2,color:'#2563eb'},yAxisIndex:0},
+  {name:'持仓市值',type:'line',data:dh.map(d=>d.positions_value),smooth:true,symbol:'none',lineStyle:{width:1.5,color:'#06b6d4'},areaStyle:{opacity:.08},yAxisIndex:0},
+  {name:'已实现盈亏',type:'bar',data:dh.map(d=>d.pnl_realized||0),itemStyle:{color:p=>p.value>=0?'#10b98180':'#f43f5e80'},yAxisIndex:1}
+]});}
+
+// 策略编辑
+const ed=reactive({market:'cn_stock',name:'',content:'',newName:'',creating:false});
+// 策略库列表页 + 详情页抽屉（跨市场策略属性一览）
+const stList=ref([]);const stFilter=ref('');const stMarket=ref('');const stFreq=ref('');const stSort=mkSort();const stShowBase=ref(false);
+const stMarketOpts=computed(()=>[{value:'',label:'全部市场'},...markets.value.map(m=>({value:m.market,label:m.market}))]);
+const stRows=computed(()=>{
+  let l=stList.value;
+  if(!stShowBase.value)l=l.filter(s=>!s.is_base);   // 基类不可直接回测，默认隐藏
+  if(stMarket.value)l=l.filter(s=>s.market===stMarket.value);
+  if(stFreq.value)l=l.filter(s=>s.freq===stFreq.value);
+  if(stFilter.value)l=l.filter(s=>s.name.toLowerCase().includes(stFilter.value.toLowerCase()));
+  return sortBy(l,stSort);
+});
+const sd=reactive({show:false,filter:'',market:''});
+const sdRows=computed(()=>{
+  let l=stList.value;
+  if(sd.market)l=l.filter(s=>s.market===sd.market);
+  if(sd.filter)l=l.filter(s=>s.name.toLowerCase().includes(sd.filter.toLowerCase()));
+  return l;
+});
+function stMetaOf(market,name){return stList.value.find(x=>x.market===market&&x.name===name)||null;}
+function btStatOf(s){
+  const b=backtests.value.filter(x=>x.strategy===s.name&&(x.market===s.market||!x.market));
+  if(!b.length)return {count:0,best:null,sharpe:null};
+  let best=null,sharpe=null;
+  for(const x of b){const r=Number(x.total_return);if(!isNaN(r)&&(best===null||r>best))best=r;const sh=Number(x.sharpe);if(!isNaN(sh)&&(sharpe===null||sh>sharpe))sharpe=sh;}
+  return {count:b.length,best,sharpe};
+}
+async function loadStList(){const r=await api('strategies?market=all');stList.value=r.strategies||[];}
+function openStDetail(s){menu.value='strategy_edit';pickStrategy(s);}
+function openStratDrawer(){sd.show=true;if(!stList.value.length)loadStList();}
+async function pickStrategy(s){
+  sd.show=false;ed.market=s.market;
+  if(s.freq==='1m'||s.freq==='1d')bt.freq=s.freq;   // 策略标注了频率 → 回测频率跟随
+  const _c=coverage.value.find(x=>x.market===s.market);
+  if(_c){const [_bs,_be]=denseWindow(_c);bt.start=_bs;bt.end=_be;}
+  await loadStrategies();
+  await openStrategy(s.name);
+}
+const monaco=ref(null);let medit=null;let loaderReady=false;let _mkN=0;const edLoading=ref(false);
+async function loadStrategies(){strategies.value=(await api('strategies?market='+ed.market)).strategies||[];nextTick(()=>lucide.createIcons());}
+async function openStrategy(name){ed.name=name;bt.strategy=name;bt.market=ed.market;const r=await api(`strategy_file?market=${ed.market}&name=${name}`);if(r.error){toast(r.error,'error');return;}ed.content=r.content;await nextTick();initMonaco();_setEditorValue(r.content);}
+function newStrategy(){if(!ed.newName||!/^\w+$/.test(ed.newName)){toast('文件名仅允许字母数字下划线','warning');return;}ed.name=ed.newName;ed.content='# 新策略\n';ed.creating=false;initMonaco();_setEditorValue(ed.content);toast('已创建 '+ed.newName+'（点「▶ 运行回测」会自动保存落盘）','info');}
+function _setEditorValue(v){const apply=()=>{if(medit){medit.setValue(v);}else{ed.content=v;}};if(medit)apply();else{let n=0;const w=()=>{if(medit||n++>10)return;setTimeout(w,150);};w();}}
+async function saveStrategy(silent=false){
+  if(!ed.name){if(!silent)toast('请先选择/命名策略文件','warning');return false;}
+  // 编辑器未挂载（Monaco CDN 慢，冷启动可达 5~10s）时用已加载的 ed.content 兜底——
+  // 内容就是刚从服务器读的文件现状，保存无损失。曾因此误报"保存失败，无法回测"。
+  const c=medit?medit.getValue():ed.content;
+  if(c==null){if(!silent)toast('策略内容尚未加载完成，请稍候','error');return false;}
+  const r=await api('strategy_file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({market:ed.market,name:ed.name,content:c})});
+  if(r.ok){if(!silent)toast('已保存 '+ed.name+(r.snapshot?'（旧版已存档）':''),'success');loadStrategies();return true;}
+  if(!silent)toast(r.error||'保存失败','error');return false;}
+async function runFromEditor(){if(!ed.name){toast('请先选择/新建策略文件','warning');return;}const ok=await saveStrategy(true);if(!ok){toast('保存失败，无法回测','error');return;}bt.strategy=ed.name;bt.market=ed.market;runBacktest();}
+// W2 版本管理
+const ver=reactive({show:false,list:[]});
+async function openVersions(){if(!ed.name)return;const r=await api(`strategy_versions?market=${ed.market}&name=${ed.name}`);ver.list=r.versions||[];ver.show=true;}
+async function viewVersion(ts){const r=await api(`strategy_version?market=${ed.market}&name=${ed.name}&ts=${ts}`);if(r.error){toast(r.error,'error');return;}ed.content=r.content;_setEditorValue(r.content);ver.show=false;toast('已载入 '+ts+' 版本（只读预览，保存即覆盖）','info');}
+async function restoreVersion(ts){const r=await api('strategy_restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({market:ed.market,name:ed.name,ts})});if(r.ok){toast('已恢复到 '+ts,'success');ver.show=false;openStrategy(ed.name);}else toast(r.error||'恢复失败','error');}
+function initMonaco(){if(medit)return;edLoading.value=true;if(loaderReady){_mkMonaco();return;}loaderReady=true;
+  // 本地化：/static/monaco/vs（含 python 语法）。原 CDN 版冷启动 5~10s，
+  // 期间点「运行回测」会因编辑器未挂载误报"保存失败"。
+  const s=document.createElement('script');s.src='/static/monaco/vs/loader.js';
+  s.onload=()=>{try{require.config({paths:{vs:'/static/monaco/vs'}});}catch(e){}
+    require(['vs/editor/editor.main'],_mkMonaco);};
+  s.onerror=()=>{loaderReady=false;edLoading.value=false;toast('Monaco 编辑器加载失败','error');};
+  document.body.appendChild(s);}
+function _mkMonaco(){if(medit)return;if(_mkN++>50)return;if(!monaco.value||!(window.monaco&&window.monaco.editor)){setTimeout(_mkMonaco,120);return;}try{medit=window.monaco.editor.create(monaco.value,{value:ed.content||'',language:'python',theme:'vs',automaticLayout:true,minimap:{enabled:false},fontSize:13,fontFamily:'JetBrains Mono, monospace',padding:{top:12}});edLoading.value=false;}catch(e){setTimeout(_mkMonaco,150);}}
+
+// 训练
+// 各模型超参字段定义（k=参数名 h=中文注 t=输入类型 s=step d=默认）
+const MODEL_NAMES={lightgbm:'LightGBM',xgboost:'XGBoost',random_forest:'随机森林',extra_trees:'极端随机树',ridge:'岭回归',lasso:'Lasso',linear:'线性回归',mlp:'神经网络MLP'};
+const MODEL_PARAMS={
+  lightgbm:[{k:'num_leaves',h:'叶子数',d:64},{k:'learning_rate',h:'学习率',d:0.1,s:0.01},{k:'max_depth',h:'最大深度',d:7},{k:'n_estimators',h:'轮数',d:100},{k:'feature_fraction',h:'特征采样',d:0.9,s:0.05},{k:'bagging_fraction',h:'样本采样',d:0.9,s:0.05},{k:'min_child_samples',h:'叶最小样本',d:20},{k:'early_stopping',h:'早停轮数',d:30}],
+  xgboost:[{k:'n_estimators',h:'轮数',d:300},{k:'max_depth',h:'最大深度',d:6},{k:'learning_rate',h:'学习率',d:0.05,s:0.01},{k:'subsample',h:'样本采样',d:0.9,s:0.05},{k:'colsample_bytree',h:'特征采样',d:0.9,s:0.05},{k:'reg_lambda',h:'L2正则',d:1.0,s:0.1},{k:'min_child_weight',h:'叶最小权重',d:5}],
+  random_forest:[{k:'n_estimators',h:'树数',d:300},{k:'max_depth',h:'最大深度',d:12},{k:'min_samples_leaf',h:'叶最小样本',d:20},{k:'max_features',h:'特征采样比',d:0.5,s:0.05}],
+  extra_trees:[{k:'n_estimators',h:'树数',d:300},{k:'max_depth',h:'最大深度',d:14},{k:'min_samples_leaf',h:'叶最小样本',d:20},{k:'max_features',h:'特征采样比',d:0.5,s:0.05}],
+  ridge:[{k:'alpha',h:'L2 强度',d:1.0,s:0.1}],
+  lasso:[{k:'alpha',h:'L1 强度',d:0.001,s:0.001}],
+  linear:[],
+  mlp:[{k:'hidden_layers',h:'隐藏层(逗号分隔)',d:'64,32',t:'text'},{k:'alpha',h:'L2正则',d:0.0001,s:0.0001},{k:'learning_rate',h:'学习率',d:0.001,s:0.001},{k:'max_iter',h:'最大轮数',d:50}],
+};
+// 各模型可选损失（空=该模型训练损失固定，不可换）。ds=金融收益预测经典非对称损失（lgb 专属）
+const MODEL_LOSS={
+  lightgbm:[{v:'mse',t:'MSE 均方误差'},{v:'mae',t:'MAE 绝对值(L1)'},{v:'huber',t:'Huber 鲁棒'},{v:'quantile',t:'Quantile 分位数'},{v:'ds',t:'DS 非对称收益'}],
+  xgboost:[{v:'mse',t:'MSE 均方误差'},{v:'mae',t:'MAE 绝对值(L1)'},{v:'huber',t:'Huber 鲁棒'},{v:'quantile',t:'Quantile 分位数'}],
+  random_forest:[{v:'mse',t:'MSE 均方误差'},{v:'mae',t:'MAE 绝对值(L1)'}],
+  extra_trees:[{v:'mse',t:'MSE 均方误差'},{v:'mae',t:'MAE 绝对值(L1)'}],
+  ridge:[],lasso:[],linear:[],mlp:[],
+};
+const tr=reactive({factors:'alpha191_001,alpha101_028',market:'cn_stock',model_type:'lightgbm',loss:'mse',start:'20210101',valid:'20230101',end:'20240101',shift:'10',showParam:true,replace:false,loss_alpha:0.9,p:{}});
+const trParams=computed(()=>MODEL_PARAMS[tr.model_type]||[]);
+function trDefaults(){tr.p={};for(const f of (MODEL_PARAMS[tr.model_type]||[]))tr.p[f.k]=f.d;}
+trDefaults();
+watch(()=>tr.model_type,()=>{trDefaults();tr.loss='mse';});
+const mdSort=mkSort();const mdPage=ref(1);const sortedModels=computed(()=>sortBy(models.value,mdSort));
+function runTrain(){const _p={};for(const f of trParams.value)_p[f.k]=(f.t==='text')?tr.p[f.k]:Number(tr.p[f.k]);const param=JSON.stringify(_p);runTask('train',{factor_list:tr.factors.split(',').map(s=>s.trim()).filter(Boolean),market:tr.market,model_type:tr.model_type,freq:'1d',start_date:tr.start,valid_date:tr.valid,end_date:tr.end,shift:Number(tr.shift),label:'abs',loss:tr.loss,param:(tr.loss==='quantile'||tr.loss==='huber')?JSON.stringify({...JSON.parse(param),loss_alpha:Number(tr.loss_alpha)}):param,replace:!!tr.replace},async(t)=>{models.value=await api('models');const cached=t?.result?.cached;if(cached){toast('命中已有模型（参数未变，未重训）· 如需重训勾选「强制重训」','warning');}else{menu.value='models';toast('训练完成，已跳转模型管理','success');}});}
+// 特征池多选器
+const trSel=ref([]);
+const featPool=reactive({show:false,filter:'',factors:[]});
+const featPoolList=computed(()=>featPool.factors.map(f=>f.name)
+  .filter(n=>!n.startsWith('pred_')&&!['open','close','high','low'].includes(n)).sort());
+const featFiltered=computed(()=>{const q=featPool.filter.toLowerCase();return featPoolList.value.filter(n=>!q||n.toLowerCase().includes(q));});
+async function openFeatPool(){
+  const r=await api(`factor_inspect?market=${tr.market}&freq=1d`);
+  featPool.factors=Array.isArray(r?.factors)?r.factors:[];
+  trSel.value=tr.factors.split(',').map(s=>s.trim()).filter(Boolean);
+  featPool.filter='';featPool.show=true;await nextTick();lucide.createIcons();
+}
+function featToggle(f){const i=trSel.value.indexOf(f);if(i>=0)trSel.value.splice(i,1);else trSel.value.push(f);}
+function featSelectAll(){trSel.value=[...featFiltered.value];}
+function featInvert(){trSel.value=featFiltered.value.filter(f=>!trSel.value.includes(f));}
+function featRandom(n){const pool=[...featFiltered.value];for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]];}trSel.value=pool.slice(0,Math.min(n,pool.length));}
+function featClear(){trSel.value=[];}
+function featConfirm(){tr.factors=trSel.value.join(',');featPool.show=false;toast(`已选 ${trSel.value.length} 个因子`,'success');}
+const mdl=reactive({show:false,id:'',data:[]});const mdl_chart=ref(null);
+async function openModel(row){mdl.id=row.model_id;mdl.show=true;const pe=(row.end_date||'20220101').replace(/-/g,'');const py=String(Number(pe.slice(0,4))+1)+pe.slice(4);const pred=await api(`factor_data?name=pred_${row.model_id}&market=${row.market||tr.market}&start=${pe}&end=${py}`);mdl.data=Array.isArray(pred)?pred:[];await nextTick();lucide.createIcons();
+  if(mdl.data.length){const codes=[...new Set(mdl.data.map(d=>d.code))].slice(0,5);chart(mdl_chart.value,{legend:{top:0},tooltip:{trigger:'axis'},grid:{left:50,right:20,top:30,bottom:30},xAxis:{type:'category'},yAxis:{type:'value'},series:codes.map((c,i)=>({name:c,type:'line',data:mdl.data.filter(d=>d.code===c).map(d=>[String(d.time),d['pred_'+mdl.id]]),symbol:'none',smooth:true,lineStyle:{width:1.8,color:PALETTE[i%5]}}))});}else toast('无 pred 数据','warning');}
+function backtestModel(mid){mdl.show=false;const m=models.value.find(x=>x.model_id===(mid||mdl.id))||{};menu.value='strategy_edit';bt.strategy='AITopNStrategy';bt.model_id=mid||mdl.id;bt.showModel=true;
+  // 用模型真实 market（训练面板市场可能与模型不一致）+ pred 起点对齐回测区间（pred 从训练 end_date 才有）
+  bt.market=m.market||tr.market;
+  const ed=(m.end_date||'').replace(/-/g,'');
+  if(ed){bt.start=ed.slice(0,4)+'-'+ed.slice(4,6)+'-'+ed.slice(6,8);const ny=String(Number(ed.slice(0,4))+1);bt.end=ny+'-'+ed.slice(4,6)+'-'+ed.slice(6,8);}
+  toast('已填入模型'+(m.market?'（'+m.market+'）':'')+'，回测区间已对齐 pred 起点','info');}
+async function delModel(mid){if(!mid||!confirm('删除模型 '+mid.slice(0,12)+'…？\n将删除 DB 记录 + 模型文件，不可恢复！'))return;const r=await api('model/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model_id:mid})});if(r.error){toast(r.error,'error');return;}models.value=await api('models');toast('已删除模型','success');}
+
+// 挖掘
+const mn=reactive({method:'gpt',market:'cn_stock',prompt:'',start:'20210101',end:'20220101'});
+function runMine(){runTask('mine',{method:mn.method,prompt:mn.prompt,market:mn.market,freq:'1d',start_date:mn.start,end_date:mn.end},async()=>{mining.value=await api('mining');});}
+
+// 因子管理（已入库因子库：列表/删除/编辑/重算/覆盖度）
+const factors=ref([]);
+const fcSort=mkSort();const fcPage=ref(1);const fcFilter=ref('');const fcSel=ref(new Set());const fcLoading=ref(false);const fcCached=ref(false);
+const filteredFactors=computed(()=>!fcFilter.value?factors.value:factors.value.filter(x=>(x.name||'').toLowerCase().includes(fcFilter.value.toLowerCase())));
+const sortedFactors=computed(()=>sortBy(filteredFactors.value,fcSort));
+watch(filteredFactors,()=>fcPage.value=1);
+const fcAnaOf=name=>analysis.value.filter(a=>a.factor_name===name).sort((a,b)=>(b.score||0)-(a.score||0))[0]||null;
+const fcICOf=name=>{const a=fcAnaOf(name);return a?a.IC:null;};
+function fcToggle(name){const s=new Set(fcSel.value);s.has(name)?s.delete(name):s.add(name);fcSel.value=s;}
+const fcAllChecked=computed(()=>sortedFactors.value.length>0&&sortedFactors.value.every(x=>fcSel.value.has(x.name)));
+function fcToggleAll(){const s=new Set(fcSel.value);if(fcAllChecked.value){sortedFactors.value.forEach(x=>s.delete(x.name));}else{sortedFactors.value.forEach(x=>s.add(x.name));}fcSel.value=s;}
+async function loadFactors(force=false){
+  fcLoading.value=true;
+  const r=await api(`factor_inspect?market=${g.market}&freq=${g.freq}`+(force?'&refresh=1':''));
+  fcLoading.value=false;
+  if(r?.building){factors.value=[];toast('因子清单首次构建中（后台扫描约几分钟），稍后自动刷新','info');setTimeout(()=>loadFactors(force),15000);return;}
+  factors.value=Array.isArray(r?.factors)?r.factors:(Array.isArray(r)?r:[]);fcCached.value=!!r?.cached;
+  nextTick(()=>lucide.createIcons());
+}
+async function delFactor(name){
+  if(!confirm(`删除因子 ${name} ？\n将删除所有 pkl（matrix+vector）及 factors_analysis 记录，不可恢复！`))return;
+  const r=await api('factor/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({names:[name],market:g.market,freq:g.freq})});
+  if(r.error){toast(r.error,'error');return;}
+  toast(`已删除 ${name}（${r.removed} 文件）`,'success');loadFactors();await loadAnalysis();
+}
+async function delSelected(){
+  const ns=sortedFactors.value.map(x=>x.name).filter(n=>fcSel.value.has(n));
+  if(!ns.length){toast('未勾选因子','warning');return;}
+  if(!confirm(`批量删除 ${ns.length} 个因子？\n不可恢复！`))return;
+  const r=await api('factor/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({names:ns,market:g.market,freq:g.freq})});
+  if(r.error){toast(r.error,'error');return;}
+  toast(`已删除 ${ns.length} 个因子（${r.removed} 文件）`,'success');fcSel.value=new Set();loadFactors();await loadAnalysis();
+}
+// 按 alphalist 整表重算：归并选中因子的 alphalist 名 → compute_factors（已存在因子会被自动跳过）
+function recomputeByAlphalist(){
+  const ns=sortedFactors.value.map(x=>x.name).filter(n=>fcSel.value.has(n));
+  if(!ns.length){toast('未勾选因子','warning');return;}
+  const als=new Set(ns.map(n=>n.split('_').slice(0,-1).join('_')).filter(Boolean));
+  if(!als.size){toast('选中因子无 alphalist 归属','warning');return;}
+  if(!confirm(`对 ${als.size} 个 alphalist（${[...als].join(', ')}）触发整表重算？\n已存在因子会被自动跳过。`))return;
+  runTask('compute_factors',{task_list:[...als],market:g.market,freq:g.freq,start_date:'20210101',end_date:'20220101'},async()=>{loadFactors(true);toast('因子重算完成','success');});
+}
+// 详情/编辑 modal
+const fcDetail=reactive({show:false,name:'',formula:'',editable:false,kind:'',alphalist:'',note:'',loading:false,saving:false,covLoading:false,coverage:null,ana:null});
+const fcCovChart=ref(null);
+async function openFactorDetail(name){
+  fcDetail.show=true;fcDetail.loading=true;fcDetail.name=name;fcDetail.formula='';fcDetail.coverage=null;fcDetail.ana=fcAnaOf(name);fcDetail.covLoading=true;
+  // 公式（快）先行渲染；coverage 慢（cn_stock 单因子要 stat 4.5万文件 ~10s），
+  // 独立加载不阻塞整个弹窗（曾因 Promise.all 合并等 10s 全弹窗转圈）
+  const f=await api(`factor_formula?name=${name}&market=${g.market}&freq=${g.freq}`);
+  fcDetail.loading=false;
+  fcDetail.formula=f.formula||'';fcDetail.editable=f.editable||false;fcDetail.kind=f.kind||'';fcDetail.alphalist=f.alphalist||'';fcDetail.note=f.note||'';
+  await nextTick();lucide.createIcons();
+  const c=await api(`factor_coverage?name=${name}&market=${g.market}&freq=${g.freq}`);
+  fcDetail.covLoading=false;
+  fcDetail.coverage=(!c||c.error)?null:c;
+  await nextTick();drawFactorCoverage();
+}
+function drawFactorCoverage(){
+  const cov=fcDetail.coverage;
+  if(!fcCovChart.value)return;
+  const old=echarts.getInstanceByDom(fcCovChart.value);if(old)old.dispose();
+  if(!cov||!cov.present||!cov.present.length)return;
+  const data=cov.present.map(([y,c])=>[c,y,1]);   // [codeIdx, yearIdx, val]
+  chart(fcCovChart.value,{tooltip:{position:'top',formatter:p=>`${cov.codes[p.value[0]]} · ${cov.years[p.value[1]]}`},grid:{left:60,right:20,top:10,bottom:60},xAxis:{type:'category',data:cov.codes,axisLabel:{rotate:45,fontSize:9}},yAxis:{type:'category',data:cov.years,axisLabel:{fontSize:10}},visualMap:{show:false,min:0,max:1,inRange:{color:['#e5e7eb','#3b82f6']}},series:[{type:'heatmap',data:data,itemStyle:{borderColor:'#fff',borderWidth:1}}]});
+}
+async function saveFormula(andRecompute){
+  if(!fcDetail.editable)return;
+  fcDetail.saving=true;
+  const isInd=fcDetail.kind==='indicator';
+  const url=isInd?'factor_indicator/save':'factor_formula/save';
+  const body=isInd?{name:fcDetail.name,code:fcDetail.formula,market:g.market,freq:g.freq}:{name:fcDetail.name,formula:fcDetail.formula,market:g.market,freq:g.freq};
+  const r=await api(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  fcDetail.saving=false;
+  if(r.error){toast('保存失败: '+r.error,'error');return;}
+  toast((isInd?'源码':'公式')+'已保存'+(r.snapshot?'（旧版已存档 .versions/）':'')+(isInd?'，需重算此 indicator 生效':''),'success');
+  if(andRecompute&&!isInd)recomputeFactor();
+}
+function recomputeFactor(){
+  if(!fcDetail.name)return;
+  const f=factors.value.find(x=>x.name===fcDetail.name);
+  const sd=f&&f.year_min?String(f.year_min)+'0101':'20200101';
+  const ed=f&&f.year_max?String(f.year_max)+'1231':'20210101';
+  runTask('recompute_factor',{name:fcDetail.name,market:g.market,freq:g.freq,start_date:sd,end_date:ed},async()=>{loadFactors(true);await loadAnalysis();toast(fcDetail.name+' 重算完成','success');});
+}
+// 行内逐个重算（alpha 类，用该因子的 year 范围）
+function recomputeFactorByName(name){
+  const f=factors.value.find(x=>x.name===name);
+  if(!f){toast('未找到因子','warning');return;}
+  const sd=f.year_min?String(f.year_min)+'0101':'20200101';
+  const ed=f.year_max?String(f.year_max)+'1231':'20210101';
+  runTask('recompute_factor',{name,market:g.market,freq:g.freq,start_date:sd,end_date:ed},async()=>{loadFactors(true);await loadAnalysis();toast(name+' 重算完成','success');});
+}
+// 新建因子（追加公式到 alphalist 末尾 → 重算入库）
+const fcCreate=reactive({show:false,alphalist:'alpha191',newName:'',formula:'',start:'20210101',end:'20220101',creating:false});
+const fcAlphalists=computed(()=>{const s=new Set();factors.value.forEach(f=>{const m=f.name.match(/^(.*)_\d+$/);if(m)s.add(m[1]);});const opts=[...s].map(x=>({label:x,value:x}));opts.push({label:'＋ 新建 alphalist…',value:'__new__'});return opts;});
+async function createFactor(){
+  const al=fcCreate.alphalist==='__new__'?fcCreate.newName.trim():fcCreate.alphalist;
+  if(!al||!/^\w+$/.test(al)){toast('alphalist 名仅允许字母数字下划线','warning');return;}
+  if(!fcCreate.formula.trim()){toast('公式不能为空','warning');return;}
+  fcCreate.creating=true;
+  const r=await api('factor/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({alphalist:al,formula:fcCreate.formula,market:g.market,freq:g.freq,start_date:fcCreate.start,end_date:fcCreate.end})});
+  fcCreate.creating=false;
+  if(r.error){toast('创建失败: '+r.error,'error');return;}
+  toast('已创建 '+r.name+'，重算中…','success');
+  fcCreate.show=false;fcCreate.formula='';fcCreate.newName='';
+  task.value={status:'pending'};
+  pollTask(r.task_id,()=>{loadFactors(true);},'新建因子');
+}
+function deepAnalyzeFactor(name){menu.value='research';fd.name=name;detailFactor();}
+
+// W6 研究流程
+const pipe=reactive({running:false,log:[]});let pipePoll=null;
+const pipeSteps=computed(()=>{
+  const cov=coverage.value.find(c=>c.market===g.market);
+  return [
+    {id:'data',label:'数据',desc:'市场行情/参考数据',ok:cov&&cov.codes>0,stat:cov?`${cov.codes} 代码`:'无'},
+    {id:'factor',label:'因子计算',desc:'alpha191/101 等因子',ok:analysis.value.length>0,stat:`${(coverage.value.find(c=>c.market===g.market)||{})['factors_1d']||0} 因子`},
+    {id:'analyze',label:'因子分析',desc:'IC/IR/Sharpe 评估',ok:analysis.value.length>0,stat:`${analysis.value.length} 条分析`},
+    {id:'train',label:'模型训练',desc:'LightGBM 训练+pred',ok:models.value.length>0,stat:`${models.value.length} 模型`},
+    {id:'strategy',label:'策略',desc:'编辑+回测一体',ok:backtests.value.length>0,stat:`${backtests.value.length} 回测`},
+  ];
+});
+function runStep(id){
+  const m=g.market,f=g.freq,s='20210101',e='20220101';
+  if(id==='data'){loadDataDetail();toast('已刷新数据统计','info');return;}
+  if(id==='factor'){runTask('compute_factors',{task_list:['alpha191'],market:m,freq:f,start_date:s,end_date:e},async()=>toast('因子计算完成','success'));}
+  else if(id==='analyze'){runTask('analyze',{factor_name:'alpha191_001',market:m,freq:f,start_date:s,end_date:e},async()=>{await loadAnalysis();});}
+  else if(id==='train'){runTask('train',{factor_list:['alpha191_001'],market:m,freq:f,start_date:'20210101',valid_date:'20230101',end_date:e,shift:10,label:'abs',loss:'mse'},async()=>{models.value=await api('models');});}
+  else if(id==='strategy'){runTask('backtest',{strategy:'ma_cross',market:m,freq:f,start_date:'2021-01-01',end_date:'2023-06-30'},async()=>{backtests.value=await api('backtests');});}
+}
+function runPipeline(){
+  const m=g.market,f=g.freq;
+  const body={steps:['factor','analyze','train','trader'],market:m,freq:f,start_date:'20210101',end_date:'20220101',valid_date:'20230601',factor_task:['alpha191'],factor_list:['alpha191_001'],strategy:'ma_cross'};
+  api('run/pipeline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{
+    if(!r.task_id){toast('启动失败','error');return;}
+    pipe.running=true;pipe.log=[];
+    if(pipePoll)clearInterval(pipePoll);
+    pipePoll=setInterval(async()=>{
+      const t=await api('task/'+r.task_id);
+      feedLog(r.task_id,'全流程',t);
+      pipe.log=t.log||[];
+      if(t.status==='done'){clearInterval(pipePoll);pipePoll=null;pipe.running=false;loadAll();toast('全流程完成','success');}
+      else if(t.status==='error'){clearInterval(pipePoll);pipePoll=null;pipe.running=false;toast('流程失败:'+(t.error||'').slice(0,150),'error');}
+    },2000);
+  });
+}
+
+// 数据管理（磁盘/存储/同步）
+const dd=reactive({stats:null,computing:false});
+let ddPoll=null;
+const SUBDIR_COLORS={market:'#2563eb',factors:'#0891b2',cache:'#7c3aed',db:'#10b981',logs:'#f59e0b',backtest:'#dc2626',preds:'#06b6d4',models:'#84cc16',reports:'#94a3b8',config:'#94a3b8',running:'#94a3b8'};
+const fmtBytes=(b)=>{if(b==null)return'-';const u=['B','KB','MB','GB','TB','PB'];let i=0;let v=b;while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(v>=100?0:v>=10?1:2)+u[i]};
+const fmtRel=(ts)=>{if(!ts)return'-';const dt=Date.now()/1000-ts;const d=new Date(ts*1000);const f=x=>String(x).padStart(2,'0');const abs=Math.abs(dt);let r;if(abs<60)r=Math.round(dt)+'秒';else if(abs<3600)r=Math.round(dt/60)+'分';else if(abs<86400)r=Math.round(dt/3600)+'小时';else if(abs<86400*30)r=Math.round(dt/86400)+'天';else r=`${d.getMonth()+1}-${f(d.getDate())}`;return (dt<0?'':'')+r+'前'};
+const syncFresh=(ts)=>{if(!ts)return'text-muted';const h=(Date.now()/1000-ts)/3600;return h<24?'text-up':(h<72?'text-fg':'text-muted')};
+const subdirRows=computed(()=>{if(!dd.stats)return[];const t=dd.stats.total||1;return Object.entries(dd.stats.by_subdir).filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]).map(([k,v])=>({name:k,size:v,pct:(v/t*100).toFixed(1),color:SUBDIR_COLORS[k]||'#94a3b8'}));});
+const FT_COLORS={csv:'#2563eb',pkl:'#0891b2',parquet:'#7c3aed',sqlite:'#10b981',log:'#f59e0b',btlog:'#dc2626'};
+const fileTypeRows=computed(()=>{if(!dd.stats||!dd.stats.file_types)return[];const t=(dd.stats.file_types.reduce((a,x)=>a+x.size,0))||1;return dd.stats.file_types.slice(0,10).map(x=>({ext:x.ext,count:x.count,size:x.size,pct:(x.size/t*100).toFixed(1),color:FT_COLORS[x.ext]||'#94a3b8'}));});
+const dtMarket=ref(''),dtType=ref(''),dtOnlyData=ref(false);
+const TYPE_LABEL={kline_cb:'K线 cb',kline_tb:'K线 tb',factors:'因子'};
+const TYPE_PILL={kline_cb:'pill-accent',kline_tb:'pill-info',factors:'pill-up'};
+const typeLabel=t=>TYPE_LABEL[t]||t;
+const typePill=t=>TYPE_PILL[t]||'pill-warn';
+const detailMarkets=computed(()=>{if(!dd.stats)return[];return [...new Set(dd.stats.detail.map(r=>r.market))].sort();});
+const detailRows=computed(()=>{if(!dd.stats||!dd.stats.detail)return[];return dd.stats.detail.filter(r=>(!dtMarket.value||r.market===dtMarket.value)&&(!dtType.value||r.type===dtType.value)&&(!dtOnlyData.value||r.size>0));});
+
+// ===== 指标管理（indicator：因子之源；计算产物 {func}_0 即因子） =====
+const ind=reactive({market:'cn_stock',freq:'1d',modules:[],lists:[],selLists:[],module:'',curModule:null,code:'',file:'',saving:false,creating:false,newName:'',computeStart:'',computeEnd:''});
+async function loadIndicators(){
+  ind.market=g.market;ind.freq=g.freq;
+  const r=await api(`indicators?market=${ind.market}&freq=${ind.freq}`);
+  if(r.error){toast('加载指标失败: '+r.error,'error');return;}
+  ind.modules=r.modules||[];ind.lists=r.indicatorlists||[];
+  if(ind.module&&ind.modules.some(m=>m.module===ind.module)){
+    ind.curModule=ind.modules.find(m=>m.module===ind.module);
+  }else{ind.module='';ind.curModule=null;ind.code='';ind.file='';}
+  nextTick(()=>lucide.createIcons());
+}
+function toggleList(n){const i=ind.selLists.indexOf(n);i>=0?ind.selLists.splice(i,1):ind.selLists.push(n);}
+async function openIndicatorModule(m){
+  ind.module=m.module;ind.curModule=m;
+  const r=await api(`indicator_file?market=${ind.market}&freq=${ind.freq}&module=${m.module}`);
+  if(r.error){toast(r.error,'error');return;}
+  ind.code=r.content;ind.file=r.file;
+}
+async function saveIndicatorFile(){
+  if(!ind.module)return;ind.saving=true;
+  const r=await api('indicator_file/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({market:ind.market,freq:ind.freq,module:ind.module,code:ind.code})});
+  ind.saving=false;
+  if(r.error){toast('保存失败: '+r.error,'error');return;}
+  toast('已保存'+(r.snapshot?'（快照 '+r.snapshot+'）':''),'success');
+  loadIndicators();
+}
+async function createIndicatorModule(){
+  const n=ind.newName.trim();
+  if(!n||!/^\w+$/.test(n)){toast('模块名仅允许字母数字下划线','warning');return;}
+  const r=await api('indicator_module/new',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({market:ind.market,freq:ind.freq,module:n})});
+  if(r.error){toast('创建失败: '+r.error,'error');return;}
+  toast('已创建 '+n+(r.indicatorlist?'（同步生成 indicatorlist）':''), 'success');
+  ind.creating=false;ind.newName='';
+  await loadIndicators();
+  const m=ind.modules.find(x=>x.module===n);if(m)openIndicatorModule(m);
+}
+function computeIndicators(){
+  if(!ind.selLists.length)return;
+  runTask('compute_indicators',{task_list:[...ind.selLists],market:ind.market,freq:ind.freq,
+    start_date:ind.computeStart||fd.start,end_date:ind.computeEnd||fd.end},
+    async()=>{loadIndicators();if(menu.value==='factors')loadFactors(true);toast('指标计算完成，产物已入因子库','success');});
+}
+function analyzeIndicatorFactor(f){menu.value='research';fd.name=f.factor;detailFactor();}
+
+// ===== 多引擎对账（vendor engines + compare） =====
+const CAP_DESC={modify:'原生改单',partial_fill:'部分成交',liquidity:'流动性约束',t_plus_1:'A股T+1',next_bar_open:'次bar开盘入场'};
+const VERDICT_PILL={MATCH:'pill-up',KNOWN_DIFF:'pill-warn',MISMATCH:'pill-down',NO_TRADES:'pill-info'};
+const vnd=reactive({engines:[],results:[],compares:[],detail:null,cmpShow:null,comparing:false});
+const vnd_chart=ref(null);
+const vendorOpts=computed(()=>(vnd.engines.length?vnd.engines:[]).map(v=>({value:v.vendor,label:v.label+(v.native?'':(v.ready?'':' (不可用)'))})));
+const vendorEnvOf=(v)=>{const e=vnd.engines.find(x=>x.vendor===v);return e?e.env:'';};
+async function loadVendors(){vnd.engines=(await api('vendors'))||[];}
+async function loadVendorResults(){vnd.results=(await api('vendor_results'))||[];}
+async function loadCompares(){vnd.compares=(await api('vendor_compare/list'))||[];}
+async function loadVendorPage(){await Promise.all([loadVendors(),loadVendorResults(),loadCompares()]);nextTick(()=>lucide.createIcons());}
+async function showVendorResult(prefix){
+  const r=await api('vendor_result?prefix='+encodeURIComponent(prefix));
+  if(r.error){toast(r.error,'error');return;}
+  vnd.detail=r;
+  await nextTick();
+  if(vnd_chart.value&&r.nav&&r.nav.length){
+    const x=r.dates.length?r.dates:Array.from({length:r.nav.length},(_,i)=>i+1);
+    chart(vnd_chart.value,{tooltip:{trigger:'axis'},grid:{left:60,right:20,top:15,bottom:30},xAxis:{type:'category',data:x,boundaryGap:false,axisLabel:{fontSize:10,color:'#8a93a6'}},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%',color:'#8a93a6',fontSize:10},splitLine:{lineStyle:{color:'rgba(0,0,0,.05)'}},scale:true},series:[lineSeries('净值',r.nav,'#2563eb')]},true);
+  }
+}
+function showCompare(c){vnd.cmpShow=c;}
+async function runCompareNative(r){
+  vnd.comparing=true;task.value={status:'running'};
+  const resp=await api('vendor_compare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseline:'native',b_prefix:r.prefix})});
+  if(!resp.task_id){vnd.comparing=false;task.value=null;toast('启动失败: '+(resp.error||''),'error');return;}
+  const tid=pollTask(resp.task_id,t=>{
+    vnd.comparing=false;
+    if(t.status==='done'&&t.result){loadCompares();loadVendors();vnd.cmpShow=t.result;toast('对账完成: '+t.result.report.verdict,'success');}
+  },'引擎对账');
+}
+
+// ===== 数据运维（collector / kline cache） =====
+const ops=reactive({colStart:'',colEnd:'',colAuto:false,kcMarket:'',kcFreq:'',kcYear:'',kcForce:false});
+async function runCollectorAction(action){
+  const body={action};
+  if(ops.colStart)body.start_date=ops.colStart.replace(/-/g,'');
+  if(ops.colEnd)body.end_date=ops.colEnd.replace(/-/g,'');
+  if(ops.colAuto)body.auto=true;
+  const r=await api('run/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
+  task.value={status:'pending'};
+  pollTask(r.task_id,()=>{loadCheck();loadDataDetail();},action==='run'?'数据采集':'数据修复');
+}
+async function runKlineCache(){
+  const body={};
+  if(ops.kcMarket&&ops.kcMarket!=='all')body.market=ops.kcMarket;
+  if(ops.kcFreq&&ops.kcFreq!=='all')body.freq=ops.kcFreq;
+  if(ops.kcYear)body.year=ops.kcYear;
+  if(ops.kcForce)body.force=true;
+  const r=await api('run/kline_cache',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
+  task.value={status:'pending'};
+  pollTask(r.task_id,()=>{loadDataDetail();},'K线缓存');
+}
+
+// 健康检查（check 报告）
+const chk=reactive({report:null,checkpoints:[],stale:false,running:false,error:null});
+let chkPoll=null;
+const healthColor=computed(()=>{const s=chk.report?.health_score||0;return s>=80?'text-up':(s>=60?'text-warn':'text-down')});
+const healthStatus=computed(()=>{const s=chk.report?.health_score||0;return s>=80?'良好':(s>=60?'一般':'需要关注')});
+const ANOM_LEVEL={critical:{l:'严重',p:'pill-down',b:'rgba(220,38,38,.08)'},warning:{l:'警告',p:'pill-warn',b:'rgba(245,158,11,.08)'},info:{l:'提示',p:'pill-info',b:'rgba(6,182,212,.06)'}};
+const anomalyLevel=l=>(ANOM_LEVEL[l]||ANOM_LEVEL.info).l;
+const anomalyPill=l=>(ANOM_LEVEL[l]||ANOM_LEVEL.info).p;
+const anomalyBg=l=>(ANOM_LEVEL[l]||ANOM_LEVEL.info).b;
+const chkFreq=ref('1d');
+const matrixRows=computed(()=>{
+  const ms=chk.report&&chk.report.market_stats||{};const fkey=chkFreq.value==='all'?'total':chkFreq.value;
+  return Object.entries(ms).map(([m,s])=>{
+    const db=s.database||{},cache=(s.cache||{})[fkey]||{},fac=(s.factors||{})[fkey]||{},health=s.health||{};
+    let fresh='-';if(db.max_date){const ds=String(db.max_date).replace(/(\d{4})(\d{2})(\d{2}).*/,'$1-$2-$3');const d=new Date(ds);if(!isNaN(d))fresh=Math.round((Date.now()-d.getTime())/86400000);}
+    else if(cache.last_update){const d=new Date(cache.last_update);if(!isNaN(d))fresh=Math.round((Date.now()-d.getTime())/86400000);}
+    return {market:m,dbt:db.tables||0,dbr:db.records||0,mind:db.min_date,maxd:db.max_date,fresh,cf:cache.files||0,cm:Math.round(cache.size_mb||0),ff:fac.files||0,fm:Math.round(fac.size_mb||0),hs:health.score};
+  }).sort((a,b)=>b.dbt-a.dbt);
+});
+async function loadCheck(){
+  const r=await api('check_report');
+  if(r.error){chk.error=r.error;return;}
+  chk.report=r.report;chk.stale=r.stale;
+  chk.checkpoints=(r.report&&r.report.cache&&r.report.cache.checkpoints)||[];
+}
+async function refreshCheck(){
+  const r=await api('check_report/refresh',{method:'POST'});
+  if(!r.task_id){toast('启动失败','error');return;}
+  chk.running=true;chk.error=null;
+  if(chkPoll)clearInterval(chkPoll);
+  chkPoll=setInterval(async()=>{
+    const t=await api('task/'+r.task_id);
+    if(t.status==='done'){clearInterval(chkPoll);chkPoll=null;chk.running=false;await loadCheck();toast('健康检查完成','success');}
+    if(t.status==='error'){clearInterval(chkPoll);chkPoll=null;chk.running=false;toast('检查失败: '+(t.error||'').slice(0,150),'error');}
+  },4000);
+}
+async function loadDataDetail(){
+  const r=await api('data_detail');
+  dd.computing=r.computing;dd.stats=r.stats;
+  if(r.computing||!r.stats){if(!ddPoll)ddPoll=setInterval(async()=>{const x=await api('data_detail');dd.computing=x.computing;dd.stats=x.stats;if(x.stats&&!x.computing){clearInterval(ddPoll);ddPoll=null;}},3000);}
+}
+function refreshDataDetail(){api('data_detail/refresh',{method:'POST'});dd.computing=true;if(!ddPoll)loadDataDetail();}
+
+// 图表实例池：resize 只绑一次全局监听（原实现每次 chart() 都 addEventListener 且闭包持 el，泄漏）
+const _chartPool=new Set();
+let _chartResizeBound=false;
+function chart(el,opt){if(!el)return;let i=echarts.getInstanceByDom(el);if(i)i.dispose();i=echarts.init(el,'fh');i.setOption(opt);_chartPool.add(i);
+  if(!_chartResizeBound){_chartResizeBound=true;window.addEventListener('resize',()=>{for(const c of [..._chartPool]){try{if(c.isDisposed()){_chartPool.delete(c);continue;}c.resize();}catch(e){_chartPool.delete(c);}}});}}
+
+onMounted(()=>{loadAll();loadStrategies();loadVendors();mdl.show=false;ver.show=false;nextTick(()=>lucide.createIcons());});
+watch(()=>logPanel.open,()=>nextTick(()=>lucide.createIcons()));
+watch(menu,m=>{nextTick(()=>lucide.createIcons());if(m==='data'){loadDataDetail();loadCheck();}if(m==='cron')schedLoad();if(m==='factors')loadFactors();
+  if(m==='indicators')loadIndicators();
+  if(m==='vendors')loadVendorPage();
+  // 进入研究面板时若全局市场/频率在别处被切过，旧分析结果与新标签不一致 → 自动重析
+  if(m==='research'&&fd.name&&fd.data&&(fd.dataMarket!==g.market||fd.dataFreq!==g.freq))detailFactor();
+  if(m==='strategy')loadStList();
+  if(m==='strategy_edit'){nextTick(()=>{if(medit){try{medit.dispose();}catch(e){}medit=null;loaderReady=true;_mkN=0;}if(!ed.name&&strategies.value.length){openStrategy(strategies.value[0].name);}else if(ed.name){initMonaco();_setEditorValue(ed.content||'');}});}},{immediate:true});
+
+return{menu,nav,navGroups,markets,coverage,analysis,models,backtests,mining,strategies,task,g,toasts,tcolor,
+  fmt,pct,ret,paginated,mkSort,sortBy,totalFactors,bestSharpe,onGlobalMarket,taskBg,taskLabel,
+  logPanel,logViewEl,activeLogEntry,onLogScroll,toggleLogPanel,clearLogs,scrollLogView,startLogResize,
+  fd,d_dist,d_decay,d_main,d_acf,d_corr,mainView,switchMain,showCutoffs,cutoffs,checks,checkGroups,evalChecks,yearSort,yearlyRows,corrLoading,corrLoaded,corrData,loadCorr,summaryCards,detailFactor,stage,setStage,osRatio,changeOsRatio,
+  anFilter,anSort,anPage,filteredAnalysis,sortedAnalysis,
+  bt,bt_nav,bt_dd,btMetrics,runBacktest,showBacktest,pageTrades,
+  richGroups,fmtMetric,btRun,liveMetrics,btTab,qsLoaded,loadQS,btLiveChart,bt_daily,
+  ed,monaco,loadStrategies,openStrategy,newStrategy,saveStrategy,runFromEditor,ver,openVersions,viewVersion,restoreVersion,
+  stList,stFilter,stMarket,stFreq,stSort,stShowBase,stRows,stMarketOpts,sd,sdRows,edLoading,stMetaOf,btStatOf,loadStList,openStDetail,openStratDrawer,pickStrategy,navActive,
+  tr,trParams,MODEL_NAMES,MODEL_LOSS,mdSort,mdPage,sortedModels,runTrain,mdl,mdl_chart,openModel,backtestModel,delModel,mn,runMine,pipe,pipeSteps,runStep,runPipeline,trSel,featPool,featPoolList,featFiltered,openFeatPool,featToggle,featSelectAll,featInvert,featRandom,featClear,featConfirm,
+  factors,fcSort,fcPage,fcFilter,fcSel,fcLoading,fcCached,filteredFactors,sortedFactors,fcAllChecked,fcICOf,fcToggle,fcToggleAll,loadFactors,delFactor,delSelected,recomputeByAlphalist,recomputeFactorByName,fcDetail,fcCovChart,openFactorDetail,saveFormula,recomputeFactor,fcCreate,fcAlphalists,createFactor,deepAnalyzeFactor,
+  dd,fmtBytes,fmtRel,syncFresh,subdirRows,fileTypeRows,loadDataDetail,refreshDataDetail,
+  dtMarket,dtType,dtOnlyData,detailMarkets,detailRows,typeLabel,typePill,
+  chk,healthColor,healthStatus,anomalyLevel,anomalyPill,anomalyBg,loadCheck,refreshCheck,
+  chkFreq,matrixRows,
+  schedTasks,schedH,schedDlg,schedLogName,schedLogText,schedF,schedLoad,schedEdit,schedSave,schedRun,schedToggle,schedDel,schedLog,schedCronSync,
+  ind,loadIndicators,toggleList,openIndicatorModule,saveIndicatorFile,createIndicatorModule,computeIndicators,analyzeIndicatorFactor,
+  vnd,vnd_chart,CAP_DESC,VERDICT_PILL,vendorOpts,vendorEnvOf,loadVendors,loadVendorResults,loadCompares,loadVendorPage,showVendorResult,showCompare,runCompareNative,
+  ops,runCollectorAction,runKlineCache};
+}});
+app_inst.component('fselect',FSELECT);
+app_inst.mount('#app');
+</script>
+</body></html>

@@ -1,0 +1,249 @@
+# -*- coding: utf-8 -*-
+"""extend 指标族：PPSR 支撑阻力 / EMO(Ease of Movement) 等。
+
+2026-11-01 P0-0.3 现代化重写（上古 pandas API 尸体清理）：
+- pd.ewma / pd.rolling_sum / pd.rolling_mean（pandas 0.23 前已删除）→ ewm()/rolling() 等价链
+- df.get_value（pandas 1.0 删除）→ iloc 位置访问（Vortex 重写，兼容任意索引）
+- .ix（1.0 删除）→ .iloc
+- df['Volume'] 大写列名 → volume（引擎喂数列为小写）
+- STO 同名定义两次（后者 SMA 版遮蔽前者 EMA 版）→ 只保留生效的 SMA 版
+- EOM 函数 len(p) 参数 bug：原 `if len(p)==2: p[1]=10` 会把显式传入的窗口覆盖为 10、
+  且单参调用（EMO_0 → p=['EMO']）直接 IndexError → 改为缺省补 10
+- 产出列名全部保持不变（EMO/PPSR/PPR1-3/PPS1-3/...），名单与已入库 pkl 兼容
+本文件为 indicators/_common/x1d 与 indicators/cn_stock/x1d 两份副本的统一内容（Phase 1
+注册表落地时再去重合一）。
+"""
+import pandas as pd
+import numpy as np
+import traceback
+
+from finhack.factor.default.nodeRegistry import factor_node
+
+
+# Pivot Points, Supports and Resistances
+@factor_node(family='PPSR', kind='ts',
+             inputs=lambda p: ['high', 'low', 'close'],
+             outputs=lambda p: ['PPSR', 'PPR1', 'PPS1', 'PPR2', 'PPS2', 'PPR3', 'PPS3'],
+             lookback=lambda p: 1)
+def PPSR(df, p):
+    try:
+        PP = pd.Series((df['high'] + df['low'] + df['close']) / 3)
+        R1 = pd.Series(2 * PP - df['low'])
+        S1 = pd.Series(2 * PP - df['high'])
+        R2 = pd.Series(PP + df['high'] - df['low'])
+        S2 = pd.Series(PP - df['high'] + df['low'])
+        R3 = pd.Series(df['high'] + 2 * (PP - df['low']))
+        S3 = pd.Series(df['low'] - 2 * (df['high'] - PP))
+        psr = {'PP': PP, 'R1': R1, 'S1': S1, 'R2': R2, 'S2': S2, 'R3': R3, 'S3': S3}
+        PSR = pd.DataFrame(psr)
+
+        if PSR.empty:
+            return df
+        overlap_cols = df.columns.intersection(PSR.columns)
+        df = df.drop(columns=overlap_cols)
+        df = df.join(PSR)
+        df['PPSR'] = df.PP
+        df['PPR1'] = df.R1
+        df['PPS1'] = df.S1
+        df['PPR2'] = df.R2
+        df['PPS2'] = df.S2
+        df['PPR3'] = df.R3
+        df['PPS3'] = df.S3
+        return df
+    except Exception as e:
+        print(f"[extend.PPSR] error: {e}; columns={list(df.columns)}")
+        traceback.print_exc()
+        return df
+
+
+# Stochastic oscillator %K
+@factor_node(family='SO%k', kind='ts',
+             inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['SO%k'],
+             lookback=lambda p: 1)
+def STOK(df):
+    SOk = pd.Series((df['close'] - df['low']) / (df['high'] - df['low']), name='SO%k')
+    df = df.join(SOk)
+    return df
+
+
+# Stochastic Oscillator, SMA smoothing, nS = slowing (1 if no slowing)
+# （原文件同名 STO 定义两次：EMA 平滑版被本 SMA 版遮蔽——保留实际生效的 SMA 版）
+@factor_node(family='STO', kind='ts',
+             inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['SO%k', 'SO%d'],
+             lookback=lambda p: 3 * (int(p[1]) if len(p) > 1 else 14))
+def STO(df, nK, nD, nS=1):
+    SOk = pd.Series((df['close'] - df['low'].rolling(nK).min()) /
+                    (df['high'].rolling(nK).max() - df['low'].rolling(nK).min()), name='SO%k' + str(nK))
+    SOd = pd.Series(SOk.rolling(window=nD, center=False).mean(), name='SO%d' + str(nD))
+    SOk = SOk.rolling(window=nS, center=False).mean()
+    SOd = SOd.rolling(window=nS, center=False).mean()
+    df = df.join(SOk)
+    df = df.join(SOd)
+    return df
+
+
+# Mass Index
+@factor_node(family='MassI', kind='ts',
+             inputs=lambda p: ['high', 'low'], outputs=lambda p: ['Mass Index'],
+             lookback=lambda p: 9 + 9 + 25)
+def MassI(df):
+    Range = df['high'] - df['low']
+    EX1 = Range.ewm(span=9, min_periods=8).mean()
+    EX2 = EX1.ewm(span=9, min_periods=8).mean()
+    Mass = EX1 / EX2
+    MassI = pd.Series(Mass.rolling(25).sum(), name='Mass Index')
+    df = df.join(MassI)
+    return df
+
+
+# Vortex Indicator: http://www.vortexindicator.com/VFX_VORTEX.PDF
+@factor_node(family='Vortex', kind='ts',
+             inputs=lambda p: ['high', 'low', 'close'],
+             outputs=lambda p: ['Vortex_' + (p[1] if len(p) > 1 else '14')],
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 14)
+def Vortex(df, n):
+    high = df['high'].reset_index(drop=True)
+    low = df['low'].reset_index(drop=True)
+    close = df['close'].reset_index(drop=True)
+    m = len(df)
+    TR = [0.0]
+    VM = [0.0]
+    for i in range(m - 1):
+        tr = max(high.iloc[i + 1], close.iloc[i]) - min(low.iloc[i + 1], close.iloc[i])
+        TR.append(tr)
+        vm = abs(high.iloc[i + 1] - low.iloc[i]) - abs(low.iloc[i + 1] - high.iloc[i])
+        VM.append(vm)
+    VI = pd.Series(pd.Series(VM).rolling(n).sum() / pd.Series(TR).rolling(n).sum(),
+                   name='Vortex_' + str(n))
+    VI.index = df.index
+    df = df.join(VI)
+    return df
+
+
+# KST Oscillator
+@factor_node(family='KST', kind='ts',
+             inputs=lambda p: ['close'], outputs=lambda p: ['KST'],
+             lookback=lambda p: 30 * 4)
+def KST(df, r1, r2, r3, r4, n1, n2, n3, n4):
+    def _roc(sr, r):
+        return sr.diff(r - 1) / sr.shift(r - 1)
+    ROC1, ROC2, ROC3, ROC4 = (_roc(df['close'], r) for r in (r1, r2, r3, r4))
+    KST = pd.Series(ROC1.rolling(n1).sum() + ROC2.rolling(n2).sum() * 2 +
+                    ROC3.rolling(n3).sum() * 3 + ROC4.rolling(n4).sum() * 4,
+                    name='KST_' + '_'.join(str(x) for x in (r1, r2, r3, r4, n1, n2, n3, n4)))
+    df = df.join(KST)
+    return df
+
+
+# True Strength Index
+@factor_node(family='TSI', kind='ts',
+             inputs=lambda p: ['close'],
+             outputs=lambda p: ['TSI_' + (p[1] if len(p) > 1 else '25')],
+             lookback=lambda p: (int(p[1]) if len(p) > 1 else 25) * 3)
+def TSI(df, r, s):
+    M = pd.Series(df['close'].diff(1))
+    aM = abs(M)
+    EMA1 = pd.Series(M.ewm(span=r, min_periods=r - 1).mean())
+    aEMA1 = pd.Series(aM.ewm(span=r, min_periods=r - 1).mean())
+    EMA2 = pd.Series(EMA1.ewm(span=s, min_periods=s - 1).mean())
+    aEMA2 = pd.Series(aEMA1.ewm(span=s, min_periods=s - 1).mean())
+    TSI = pd.Series(EMA2 / aEMA2, name='TSI_' + str(r) + '_' + str(s))
+    df = df.join(TSI)
+    return df
+
+
+# Accumulation/Distribution
+@factor_node(family='Acc/Dist_ROC', kind='ts',
+             inputs=lambda p: ['close', 'high', 'low', 'volume'], outputs=lambda p: ['Acc/Dist_ROC'],
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 10)
+def ACCDIST(df, n):
+    ad = (2 * df['close'] - df['high'] - df['low']) / (df['high'] - df['low']) * df['volume']
+    M = ad.diff(n - 1)
+    N = ad.shift(n - 1)
+    ROC = M / N
+    AD = pd.Series(ROC, name='Acc/Dist_ROC_' + str(n))
+    df = df.join(AD)
+    return df
+
+
+# Force Index
+@factor_node(family='Force', kind='ts',
+             inputs=lambda p: ['close', 'volume'],
+             outputs=lambda p: ['Force_' + (p[1] if len(p) > 1 else '10')],
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 10)
+def FORCE(df, n):
+    F = pd.Series(df['close'].diff(n) * df['volume'].diff(n), name='Force_' + str(n))
+    df = df.join(F)
+    return df
+
+
+# Ease of Movement（产出列名沿用历史 'EMO'——名单 EMO_0 与已入库 pkl 兼容，勿改）
+@factor_node(family='EMO', kind='ts',
+             inputs=lambda p: ['high', 'low', 'volume'], outputs=lambda p: ['EMO'],
+             lookback=lambda p: (int(p[1]) if len(p) > 1 else 10) + 1)
+def EOM(df, p):
+    if len(p) < 2:
+        p = [p[0], 10]  # 缺省窗口 10（原代码 len(p)==2 时覆盖窗口为 10 系笔误，单参则 IndexError）
+    EoM = (df['high'].diff(1) + df['low'].diff(1)) * (df['high'] - df['low']) / (2 * df['volume'])
+    Eom_ma = pd.Series(EoM.rolling(p[1]).mean(), name='EoM_' + str(p[1]))
+    df['EMO'] = Eom_ma
+    return df
+
+
+# Coppock Curve
+@factor_node(family='Copp', kind='ts',
+             inputs=lambda p: ['close'],
+             outputs=lambda p: ['Copp_' + (p[1] if len(p) > 1 else '10')],
+             lookback=lambda p: int(int(p[1]) * 14 / 10) if len(p) > 1 else 14)
+def COPP(df, n):
+    M = df['close'].diff(int(n * 11 / 10) - 1)
+    N = df['close'].shift(int(n * 11 / 10) - 1)
+    ROC1 = M / N
+    M = df['close'].diff(int(n * 14 / 10) - 1)
+    N = df['close'].shift(int(n * 14 / 10) - 1)
+    ROC2 = M / N
+    Copp = pd.Series((ROC1 + ROC2).ewm(span=n, min_periods=n).mean(), name='Copp_' + str(n))
+    df = df.join(Copp)
+    return df
+
+
+# Keltner Channel
+@factor_node(family='KelCh', kind='ts',
+             inputs=lambda p: ['high', 'low', 'close'],
+             outputs=lambda p: ['KelChM', 'KelChU', 'KelChD'],
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 10)
+def KELCH(df, n):
+    KelChM = pd.Series(((df['high'] + df['low'] + df['close']) / 3).rolling(n).mean(), name='KelChM_' + str(n))
+    KelChU = pd.Series(((4 * df['high'] - 2 * df['low'] + df['close']) / 3).rolling(n).mean(), name='KelChU_' + str(n))
+    KelChD = pd.Series(((-2 * df['high'] + 4 * df['low'] + df['close']) / 3).rolling(n).mean(), name='KelChD_' + str(n))
+    df = df.join(KelChM)
+    df = df.join(KelChU)
+    df = df.join(KelChD)
+    return df
+
+
+# Donchian Channel
+@factor_node(family='DONCH', kind='ts', note='签名(low,high,n)非引擎可直接调用，登记备将来适配',
+             inputs=lambda p: ['low', 'high'], outputs=lambda p: ['DONCH_L', 'DONCH_H'],
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 20)
+def DONCH(low, high, timeperiod: int = 20):
+    if len(high) != len(low):
+        return [], []
+    dc_low = []
+    dc_high = []
+    for i in range(0, len(high)):
+        if i < timeperiod - 1:
+            dc_low.append(np.nan)
+            dc_high.append(np.nan)
+        else:
+            # 原 .ix[a:b] 为标签切片含端点（窗口 20 根含当前 bar）——iloc 为位置切片不含端点，
+            # 故右端 +1 保持原语义（首个有效值在第 19 个下标，预热 19 位）
+            min_list = low.iloc[i - (timeperiod - 1): i + 1]
+            max_list = high.iloc[i - (timeperiod - 1): i + 1]
+            if len(min_list) == 0 or len(max_list) == 0:
+                dc_low.append(np.nan)
+                dc_high.append(np.nan)
+            else:
+                dc_low.append(min(min_list))
+                dc_high.append(max(max_list))
+    return dc_low, dc_high

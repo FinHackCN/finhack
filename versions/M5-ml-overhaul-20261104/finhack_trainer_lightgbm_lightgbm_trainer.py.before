@@ -1,0 +1,276 @@
+import pandas as pd
+import traceback
+import hashlib
+import lightgbm as lgb
+import json
+from math import e
+import numpy as np
+from runtime.constant import *
+from finhack.library.db import DB
+import os
+import runtime.global_var as global_var
+from finhack.factor.default.factorManager import factorManager
+from finhack.trainer.trainer import Trainer
+
+
+class LightgbmTrainer(Trainer):
+
+    # LINEX 非对称损失默认参数：L(Δ)=b·(e^{aΔ}−aΔ−1), Δ=ŷ−y
+    # a 控制不对称强度（高估方向指数惩罚），b 为整体刻度（不改变最优解，影响有效学习率）
+    DEFAULT_DS_A = 1.0
+    DEFAULT_DS_B = 100.0
+    # 类属性兜底：train() 前访问 self.ds_a/ds_b 也不报错
+    ds_a = DEFAULT_DS_A
+    ds_b = DEFAULT_DS_B
+
+    def auto(self):
+        args = global_var.args
+        max_processes = int(args.process)
+        from multiprocessing import Process, current_process
+        processes = []
+        while True:
+            processes = [p for p in processes if p.is_alive()]
+            if len(processes) < max_processes:
+                try:
+                    flist = factorManager.list_factors(market=getattr(args, 'market', 'cn_stock'),
+                                                       freq=getattr(args, 'freq', '1d'))
+                    import random
+                    random.shuffle(flist)
+                    n = random.randint(int(args.min_f), int(args.max_f))
+                    factor_list = [flist.pop() for _ in range(n)]
+                    df = factorManager.loadFactors(matrix_list=factor_list + ['open', 'close'],
+                                                    market=getattr(args, 'market', 'cn_stock'),
+                                                    freq=getattr(args, 'freq', '1d'))
+                    corr = df.corr(numeric_only=True)
+                    new_factor_list = []
+                    for f in factor_list:
+                        if f in ['open', 'close']:
+                            continue
+                        if all(abs(corr[f][f2]) <= 0.7 for f2 in new_factor_list):
+                            new_factor_list.append(f)
+                    p = Process(target=_start_train_wrapper, args=(
+                        getattr(args, 'market', 'cn_stock'), getattr(args, 'freq', '1d'),
+                        args.start_date, args.valid_date, args.end_date,
+                        new_factor_list, [], args.label, int(args.shift),
+                        json.loads(args.param) if getattr(args, 'param', '') else {},
+                        args.loss, getattr(args, 'filter_name', ''), getattr(args, 'replace', False)))
+                    p.start()
+                    processes.append(p)
+                except Exception as ex:
+                    print("auto error: " + str(ex))
+                    traceback.print_exc()
+            else:
+                for p in processes:
+                    p.join(timeout=0.1)
+                    if not p.is_alive():
+                        break
+
+    def run(self):
+        global_var.args = self.args
+        args = self.args
+        return self.start_train(
+            market=getattr(args, 'market', 'cn_stock'),
+            freq=getattr(args, 'freq', '1d'),
+            start_date=args.start_date, valid_date=args.valid_date, end_date=args.end_date,
+            matrix_list=args.matrix_list.split(',') if getattr(args, 'matrix_list', '') else [],
+            vector_list=args.vector_list.split(',') if getattr(args, 'vector_list', '') else [],
+            label=getattr(args, 'label', 'abs'), shift=int(args.shift),
+            param=json.loads(args.param) if getattr(args, 'param', '') else {},
+            loss=getattr(args, 'loss', 'ds'), filter_name=getattr(args, 'filter_name', ''),
+            replace=getattr(args, 'replace', False))
+
+    def start_train(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
+                    end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
+                    param={}, loss='ds', filter_name='', replace=False):
+        """返回 {'model_id': md5, 'cached': bool}；异常直接上抛（task 层标 error，前端可见）。"""
+        print("start train:loss=%s" % loss)
+        # hash 用 json.dumps(sort_keys) 保证同参数（不同 dict 键序）同 hash
+        param_str = json.dumps(param, sort_keys=True) if isinstance(param, dict) else str(param)
+        hashstr = f"{market}-{freq}" + start_date + "-" + valid_date + "-" + end_date + "-" + \
+                  ",".join(matrix_list) + ",".join(vector_list) + "," + label + "," + str(shift) + \
+                  "," + param_str + "," + str(loss) + filter_name
+        md5 = hashlib.md5(hashstr.encode('utf-8')).hexdigest()
+
+        has = DB.select_to_df('select * from auto_train where hash="%s"' % md5, 'finhack')
+        if has is not None and not has.empty and not replace:
+            print(f"命中已有模型 {md5}（参数未变，跳过训练；需重训传 replace=True）")
+            return {'model_id': md5, 'cached': True}
+
+        data_train, data_valid, df_pred, data_path = self.getLGBTrainData(
+            market=market, freq=freq, start_date=start_date, valid_date=valid_date,
+            end_date=end_date, matrix_list=matrix_list, vector_list=vector_list,
+            label=label, shift=shift, filter_name=filter_name)
+        if data_train is None:
+            raise ValueError('训练数据为空：检查特征因子名/日期区间/市场数据是否存在')
+
+        self.train(data_train, data_valid, data_path, md5, loss, param)
+        self.pred(df_pred, data_path, md5, market, freq, save=True)
+
+        features = ','.join(matrix_list + vector_list)
+        insert_sql = ("INSERT INTO auto_train (start_date, valid_date, end_date, features, label, "
+                      "shift, param, hash, loss, algorithm, filter, market, freq) "
+                      "VALUES ('%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s')"
+                      % (start_date, valid_date, end_date, features, label, str(shift),
+                         str(param).replace("'", '"'), md5, loss, 'lgb', filter_name, market, freq))
+        try:
+            if has is None or has.empty:
+                DB.exec(insert_sql, 'finhack')
+            else:
+                DB.exec("DELETE FROM auto_train WHERE hash='%s'" % md5, 'finhack')
+                DB.exec(insert_sql, 'finhack')
+        except Exception as ex:
+            print("auto_train 入库降级: " + str(ex))
+        self.score(md5, market, freq)
+        return {'model_id': md5, 'cached': False}
+
+    def getLGBTrainData(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
+                        end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10, filter_name=''):
+        x_train, y_train, x_valid, y_valid, df_pred, data_path = self.getTrainData(
+            market, freq, start_date, valid_date, end_date, matrix_list, vector_list, label, shift, filter_name)
+        if x_train is None:
+            return None, None, None, None
+        for c in ('code', 'time'):
+            if c in x_train.columns:
+                x_train = x_train.drop(c, axis=1)
+            if c in x_valid.columns:
+                x_valid = x_valid.drop(c, axis=1)
+        data_train = lgb.Dataset(x_train, y_train)
+        data_valid = lgb.Dataset(x_valid, y_valid)
+        return data_train, data_valid, df_pred, data_path
+
+    def custom_obj(self, y_pred, dataset):
+        y_true = dataset.get_label()
+        a, b = self.ds_a, self.ds_b
+        d = y_pred - y_true
+        grad = b * a * (e ** (a * d) - 1)
+        hess = b * a * a * e ** (a * d)
+        return grad, hess
+
+    def custom_eval(self, y_pred, dataset):
+        y_true = dataset.get_label()
+        a, b = self.ds_a, self.ds_b
+        d = y_pred - y_true
+        loss = b * (e ** (a * d) - a * d - 1)
+        return "ds", np.mean(loss), False
+
+    def train(self, data_train, data_valid, data_path=DATA_DIR, md5='test', loss="ds", param={}):
+        args = global_var.args
+        params = {
+            'boosting_type': 'gbdt', 'max_depth': 7, 'num_leaves': 64,
+            'learning_rate': 0.1, 'feature_fraction': 0.9, 'bagging_fraction': 0.9,
+            'bagging_freq': 5, 'verbose': -1, 'verbosity': -1,
+            'min_child_samples': 20,
+            'device': getattr(args, 'device', 'cpu'),
+        }
+        params.update(param if isinstance(param, dict) else {})
+        # 从 param 提取非 lgb-params 的训练控制参数
+        num_boost_round = int(params.pop('n_estimators', 100))
+        early_stopping_rounds = int(params.pop('early_stopping', 30))
+        loss_alpha = params.pop('loss_alpha', 0.9)   # quantile 分位数 / huber delta
+        # LINEX(DS) 损失形状参数：a=不对称强度, b=刻度。仅 loss=ds 时生效
+        self.ds_a = float(params.pop('ds_a', self.DEFAULT_DS_A))
+        self.ds_b = float(params.pop('ds_b', self.DEFAULT_DS_B))
+        callbacks = [lgb.early_stopping(early_stopping_rounds, verbose=0), lgb.log_evaluation(period=0)]
+        # 损失函数可选：mse(默认L2)/mae(L1)/huber/quantile/ds(非对称，金融收益预测经典)
+        if loss == "ds":
+            params['objective'] = self.custom_obj
+            gbm = lgb.train(params, data_train, num_boost_round=num_boost_round, valid_sets=data_valid,
+                            callbacks=callbacks, feval=self.custom_eval)
+        else:
+            obj_map = {'mae': 'l1', 'huber': 'huber', 'quantile': 'quantile'}
+            if loss in obj_map:
+                params['objective'] = obj_map[loss]
+                if loss == 'huber':
+                    params['alpha'] = loss_alpha      # huber 的 delta
+                elif loss == 'quantile':
+                    params['alpha'] = loss_alpha      # 分位数（0.5=中位数）
+            gbm = lgb.train(params, data_train, num_boost_round=num_boost_round, valid_sets=data_valid,
+                            callbacks=callbacks)
+        model_file = data_path + '/models/lgb_model_' + md5 + '.txt'
+        os.makedirs(os.path.dirname(model_file), exist_ok=True)
+        gbm.save_model(model_file)
+        print('Saved model: ' + model_file)
+
+    def pred(self, df_pred, data_path=DATA_DIR, md5='test', market='cn_stock', freq='1d', save=False):
+        if df_pred is None or df_pred.empty:
+            return pd.DataFrame()
+        df = df_pred.copy()
+        if 'label' in df.columns:
+            df = df.drop('label', axis=1)
+        for c in ('close', 'open'):
+            if c in df.columns:
+                df = df.drop(c, axis=1)
+        gbm = lgb.Booster(model_file=data_path + '/models/lgb_model_' + md5 + '.txt')
+        meta = df[['code', 'time']].copy()
+        x = df.drop(['code', 'time', 'time_str', 'label'], axis=1, errors='ignore')
+        x = x.select_dtypes(include=[np.number])
+        meta['pred'] = gbm.predict(x, num_iteration=gbm.best_iteration)
+        # T 日预测用于 T+1 操作：按 code shift(1)
+        meta = meta.sort_values(['time', 'code'])
+        meta['pred'] = meta.groupby('code')['pred'].shift(1)
+        meta = meta.dropna(subset=['pred'])
+        if save and not meta.empty:
+            os.makedirs(data_path + '/preds', exist_ok=True)
+            meta.to_pickle(data_path + '/preds/lgb_model_' + md5 + '_pred.pkl')
+            # 入库为因子 pred_<md5>（回测 get_factors 读取，统一走 DataInterface）
+            pname = f'pred_{md5}'
+            pdf = meta.set_index(['time', 'code'])[['pred']].rename(columns={'pred': pname})
+            factorManager.saveFactors(pdf, [pname], market, freq)
+            print(f"pred 入库为因子: {pname} ({len(pdf)} 行)")
+        return meta
+
+    def score(self, md5='test', market='cn_stock', freq='1d'):
+        """模型 score = pred 与未来 shift 日收益的秩相关（IC）。
+        日期窗口对齐 pred 因子实际区间 [end_date, end_date+3y]（原不传日期走默认 2020 导致几乎恒空）。"""
+        pred_file = DATA_DIR + '/preds/lgb_model_' + md5 + '_pred.pkl'
+        if not os.path.exists(pred_file):
+            print(pred_file + " not found!")
+            return False
+        df_preded = pd.read_pickle(pred_file).set_index(['time', 'code'])
+        model = DB.select_to_df('select * from auto_train where hash="' + md5 + '"', 'finhack')
+        if model is None or model.empty:
+            return False
+        shift = int(model.iloc[0]['shift'])
+        end_date = str(model.iloc[0]['end_date'] or '')
+        # pred 起点即训练 end_date；加载窗口 [end_date, +3y] 与 pred() 生成区间一致
+        s_date = end_date if len(end_date) == 8 else '20200101'
+        e_year = int(s_date[:4]) + 3
+        e_date = str(e_year) + s_date[4:]
+        base = factorManager.loadFactors(matrix_list=['open', 'close'], market=market, freq=freq,
+                                        start_date=s_date, end_date=e_date)
+        if base is None or base.empty:
+            print("score: open/close 加载为空（区间 %s~%s）" % (s_date, e_date))
+            return False
+        df = df_preded.join(base[['open', 'close']], how='left')
+        df['label'] = df.groupby('code', group_keys=False).apply(
+            lambda x: x['close'].shift(-shift) / x['open'].shift(-1))
+        df = df.replace({'label': [np.inf, -np.inf]}, np.nan).dropna(subset=['pred', 'label'])
+        if df.empty:
+            return False
+        # IC：每日横截面 spearman(pred, fwd_ret) 的均值 —— 语义为预测能力，天然在 [-1,1]
+        from scipy.stats import spearmanr
+        def _daily_ic(g):
+            if len(g) < 10:
+                return np.nan
+            return spearmanr(g['pred'], g['label'])[0]
+        ic = df.groupby(level='time').apply(_daily_ic).dropna()
+        score = float(ic.mean()) if len(ic) else 0.0
+        try:
+            DB.exec("UPDATE auto_train SET score=%s WHERE hash='%s'" % (round(score, 6), md5), 'finhack')
+            print(f"score(IC)={score:.4f} ({len(ic)} 个交易日)")
+        except Exception as ex:
+            print("score 入库降级: " + str(ex))
+        os.remove(pred_file)
+        return score
+
+
+def _start_train_wrapper(market, freq, start_date, valid_date, end_date, matrix_list, vector_list,
+                         label, shift, param, loss, filter_name, replace):
+    try:
+        LightgbmTrainer().start_train(
+            market=market, freq=freq, start_date=start_date, valid_date=valid_date, end_date=end_date,
+            matrix_list=matrix_list, vector_list=vector_list, label=label, shift=shift,
+            param=param, loss=loss, filter_name=filter_name, replace=replace)
+    except Exception as ex:
+        print(f"train wrapper error: {ex}")
+        traceback.print_exc()

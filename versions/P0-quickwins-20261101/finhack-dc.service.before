@@ -1,0 +1,20 @@
+[Unit]
+Description=finhack-dc unified scheduler + upload hub (tasks.yaml managed, port 20100)
+After=network.target
+
+[Service]
+Type=notify
+WorkingDirectory=/data/ssd2/finhack-dc
+ExecStart=/root/anaconda3/envs/finhack-dev/bin/python scheduler/main.py
+# watchdog: 假死(调度器卡死停止喂狗) 120s 内强杀重启; 崩溃 5s 拉起
+WatchdogSec=120
+Restart=always
+RestartSec=5
+# 放宽启动风暴限制: 10min 内最多 20 次(默认5次进 failed 放弃)
+StartLimitIntervalSec=600
+StartLimitBurst=20
+# 任务子进程兜底资源上限(1m parquet 重建峰值~8G, 留足余量)
+MemoryMax=96G
+
+[Install]
+WantedBy=multi-user.target
