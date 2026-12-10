@@ -222,12 +222,16 @@ class Core:
         # 先做一次预解析，只为得知 module/action/vendor（选配置分区用）。裸 key=value
         # 先摘出来，避免被 argparse 当成 module/action 位置参数。
         _argv = sys.argv[1:]
-        args, unknown = self.parser.parse_known_args(split_bare_kv(_argv)[1])
+        _cli_overrides, _rest = split_bare_kv(_argv)
+        args, unknown = self.parser.parse_known_args(_rest)
         if debug:
             print(f"[append_args] sys.argv={sys.argv}", flush=True)
             print(f"[append_args] unknown={unknown}", flush=True)
 
-        vendor="default" if args.vendor is None else args.vendor
+        # 【2026-12-10 修复】裸写法 vendor=x 会被 split_bare_kv 摘进 _cli_overrides，预解析的 args.vendor
+        # 是 None → 下方按 'default' 选配置段 → [module-vendor] 专属段静默失效（如 finhack trader run vendor=qmt
+        # 读不到 [trader-qmt]）。--vendor=x / -v x 写法预解析拿得到，所以此前没暴露。两处都看，裸写法优先级最高。
+        vendor = _cli_overrides.get('vendor') or args.vendor or 'default'
         model = args.module
 
         # 配置键按叠加顺序收集（后者覆盖前者）：[global] → [module] → [module-vendor]

@@ -198,3 +198,26 @@ def test_no_debug_output_on_stdout_by_default(monkeypatch, capsys, tmp_path):
     core.generate_args()
     core.append_args()
     assert '[append_args] cmdline_args' in capsys.readouterr().out
+
+
+# ---------- vendor 的写法不得影响「选哪一段配置」(2026-12-10) ----------
+
+@pytest.mark.parametrize('vendor_argv', ['vendor=qmt', '--vendor=qmt', ['--vendor', 'qmt']])
+def test_vendor_spelling_does_not_change_which_config_section_applies(monkeypatch, tmp_path, vendor_argv):
+    """回归：裸写法 vendor=qmt 曾被 split_bare_kv 摘走，append_args 预解析到 args.vendor=None，
+    于是按 'default' 选段 → [trader-qmt] 静默失效，纸货用户拿到的是 [trader] 的回测初始资金 100 万
+    而不是 1 万。--vendor / -v 写法一直正常，所以潜伏至今。三种写法必须选到同一段。"""
+    cfg = tmp_path / 'data' / 'config'
+    cfg.mkdir(parents=True)
+    (cfg / 'args.conf').write_text('[trader]\ncash=1000000\nstrategy=buyhold\n\n[trader-qmt]\ncash=10000\n'
+                                   'strategy=buyhold\n', encoding='utf-8')
+    monkeypatch.setenv('FINHACK_CONFIG_DIR', str(cfg))
+    monkeypatch.setitem(sys.modules, 'runtime.global_var', types.ModuleType('runtime.global_var'))
+    argv = ['finhack', 'trader', 'run'] + (vendor_argv if isinstance(vendor_argv, list) else [vendor_argv])
+    monkeypatch.setattr(sys, 'argv', argv)
+    core = Core.__new__(Core)
+    core.project_path, core.usage = str(tmp_path), ''
+    core.generate_args()
+    core.append_args()
+    assert core.args.vendor == 'qmt'
+    assert str(core.args.cash) == '10000', '应取 [trader-qmt] 段的 cash=10000，而不是 [trader] 的 1000000'
