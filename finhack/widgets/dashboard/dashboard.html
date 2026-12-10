@@ -2045,6 +2045,43 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
   </div>
   <p class="text-secondary text-sm mb-6">健康度检查 / 异常 / 同步检查点 / 存储 & 文件类型（基于 <code class="text-accent">finhack check</code> 报告 + 实时扫描）</p>
 
+  <!-- ===== 数据供应（按源看到货，P1）：后端 /api/data_sources，与 finhack-dc 到货告警任务同期望表 ===== -->
+  <div class="card p-4 mb-5">
+    <div class="flex items-center gap-2 mb-3 flex-wrap">
+      <i data-lucide="radio-tower" style="width:15px;height:15px;color:#2563eb"></i>
+      <h3 class="font-semibold">数据供应</h3>
+      <span class="text-xs text-muted">哪个源、供什么、到没到 —— 由落盘文件与交易日历推导；悬停「源」看说明，「状态」看缺货明细</span>
+      <span class="flex-1"></span>
+      <span v-if="supply&&supply.generated_at" class="text-[10px] text-muted tabular">更新于 {{supply.generated_at}}（缓存 2 分钟）</span>
+      <button class="btn btn-ghost !py-1 !px-2.5 text-xs" @click="loadSupply()" :disabled="supplyLoading"><i data-lucide="refresh-cw" style="width:12px;height:12px"></i> 刷新</button>
+    </div>
+    <div v-if="supply" class="overflow-auto">
+      <table class="dt">
+        <thead><tr>
+          <th class="!cursor-default">源</th><th class="!cursor-default">供给</th>
+          <th class="!cursor-default">应到会话</th><th class="!cursor-default">最新到货</th>
+          <th class="!cursor-default">状态</th><th class="!cursor-default">操作</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="(r,i) in supply.rows" :key="i" class="border-t border-black/[0.05]">
+            <td class="text-xs font-medium whitespace-nowrap" :title="r.note">{{r.source}}</td>
+            <td class="text-xs text-secondary whitespace-nowrap">{{supplyScope(r)}}</td>
+            <td class="text-xs tnum whitespace-nowrap">{{fmtSession(r.expected_date)}} <span class="text-muted text-[10px]">≤{{r.deadline}}</span></td>
+            <td class="text-xs tnum whitespace-nowrap">{{supplyLast(r)}}</td>
+            <td class="whitespace-nowrap"><span class="pill" :class="supplyPill(r)" :title="supplyStatusTip(r)" style="text-transform:none">{{supplyStatus(r)}}</span>
+              <span v-if="r.missing&&r.missing.length" class="text-[10px] text-down ml-1 cursor-help" :title="'缺: '+r.missing.join(' ')">缺{{r.missing.length}}市场</span></td>
+            <td class="whitespace-nowrap">
+              <button v-if="r.task" class="btn btn-ghost !py-0.5 !px-2 text-[11px]" @click="goCronTask(r.task)" title="去定时任务页定位该源对应的任务">任务 ›</button>
+              <span v-else-if="r.group==='cn'" class="text-[10px] text-muted" title="外部采集机推送，服务端只收不发">外部推送</span>
+              <span v-else class="text-[10px] text-muted">—</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="text-center text-secondary text-sm py-4"><span class="spin" style="width:14px;height:14px"></span> 正在扫描落盘目录…</div>
+  </div>
+
   <!-- ===== 数据运维动作（collector 采集/修复 + kline 缓存重建）===== -->
   <div class="grid lg:grid-cols-2 gap-4 mb-5">
     <div class="card p-4">
@@ -4243,6 +4280,32 @@ async function hubRestoreVer(ts){
 
 // ===== 数据运维（collector / kline cache） =====
 const ops=reactive({colStart:'',colEnd:'',colAuto:false,kcMarket:'',kcFreq:'',kcYear:'',kcForce:false});
+// ===== 数据供应（P1）：/api/data_sources 按源看状态；与 finhack-dc/arrival_check.py 同期望表 =====
+const supply=ref(null),supplyLoading=ref(false);
+async function loadSupply(){
+  if(supplyLoading.value)return;
+  supplyLoading.value=true;
+  try{supply.value=await api('data_sources?t='+Date.now());}
+  catch(e){toast('数据供应加载失败: '+e,'error');}
+  finally{supplyLoading.value=false;}
+}
+const supplyScope=r=>`${(r.markets||[]).length} 市场 ${r.freq}`;
+const fmtSession=d=>d?`${d.slice(4,6)}-${d.slice(6,8)}`:'—';
+function supplyLast(r){
+  const ms=r.markets||[];if(!ms.length)return '—';
+  const min=ms.reduce((a,b)=>((a.last_date||'')<=(b.last_date||'')?a:b));
+  const max=ms.reduce((a,b)=>((a.last_date||'')>=(b.last_date||'')?a:b));
+  const ok=ms.filter(m=>m.last_date===r.expected_date).length;
+  let s=fmtSession(min.last_date);
+  if(min.last_date!==max.last_date)s+='~'+fmtSession(max.last_date);
+  if(ok<ms.length)s+=` · ${ok}/${ms.length} 齐`;
+  const mt=ms.map(m=>m.mtime).filter(Boolean).sort().pop();
+  if(mt)s+=' · '+mt;
+  return s;
+}
+const supplyStatus=r=>({ok:'正常',pending:'待到',late:'缺货',holiday:'休市'})[r.status]||r.status;
+const supplyPill=r=>({ok:'pill-up',pending:'pill-warn',late:'pill-down'})[r.status]||'';
+const supplyStatusTip=r=>r.status==='late'?('缺: '+(r.missing||[]).join('，')+'（17:50 到货检查任务会飞书告警）'):(r.status==='pending'?('未到应到截止 '+r.deadline):(r.note||'休市'));
 async function runCollectorAction(action){
   const body={action};
   if(action==='run'||action==='fix'){
@@ -4335,7 +4398,7 @@ watch(()=>g.market,v=>prefSet('market',v));watch(()=>g.freq,v=>prefSet('freq',v)
 watch(menu,m=>{nextTick(()=>lucide.createIcons());
   // P1(B1)：hash 路由——menu 切换写 hash（可分享/刷新保持/后退）
   const h='#'+m;if(location.hash!==h)history.pushState(null,'',h);
-  if(m==='data'){loadDataDetail();loadCheck();}if(m==='cron')schedLoad();if(m==='factors')loadFactors();
+  if(m==='data'){loadDataDetail();loadCheck();loadSupply();}if(m==='cron')schedLoad();if(m==='factors')loadFactors();
   if(m==='indicators')loadIndicators();
   if(m==='vendors')loadVendorPage();
   if(m==='paper'){loadPaper();loadProfiles();}
@@ -4363,6 +4426,7 @@ return{menu,nav,navGroups,markets,coverage,analysis,models,backtests,mining,stra
   chk,healthColor,healthStatus,anomalyLevel,anomalyPill,anomalyBg,loadCheck,refreshCheck,
   chkFreq,matrixRows,
   schedTasks,schedH,schedDlg,schedLogName,schedLogText,schedLogDownload,ovMaxLag,rollWindows,schedF,schedLoad,schedEdit,schedSave,schedRun,schedToggle,schedDel,schedLog,schedCronSync,SCHED_TPL,schedApplyTpl,schedCloneTask,schedFocus,goCronTask,cronPreview,
+  supply,supplyLoading,loadSupply,supplyScope,fmtSession,supplyLast,supplyStatus,supplyPill,supplyStatusTip,
   ind,indFnFilter,indFnFiltered,loadIndicators,toggleList,openIndicatorModule,saveIndicatorFile,createIndicatorModule,computeIndicators,analyzeIndicatorFactor,
   vnd,vnd_chart,CAP_DESC,VERDICT_PILL,vendorOpts,vendorEnvOf,loadVendors,loadVendorResults,loadCompares,loadVendorPage,showVendorResult,showCompare,runCompareNative,
   pp,ppFilter,ppFiltered,pp_chart,loadPaper,showPaperRun,loadPaperTable,runPaperRecon,ppRec,loadPaperRecons,showPaperReconTs,openReconFile,delPaperRun,PAPER_COL_MAP,copyPaperTableCsv,copyTradesCsv,openNativeCompare,vndCmpFiltered,delVendorResult,btPageFiltered,

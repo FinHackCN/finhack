@@ -2199,6 +2199,187 @@ def check_report_refresh():
     return jsonify({'task_id': tid})
 
 
+# ===================== 数据供应（按源看状态，P1） =====================
+# 期望表与 finhack-dc/arrival_check.py 的 ROWS 同构（那边是 17:50/11:30 到货告警任务，
+# 本端是 dashboard「数据供应」卡）——两处改动需同步。
+# 源清单由「期望表 + 实际落盘」推导：本环境只有 tushare/dc 六源，akshare 等免费源
+# 不在表内即不出现（开源用户接入时在两处登记即可）。
+_SUPPLY_CACHE = {'ts': 0.0, 'data': None}
+_SUPPLY_TTL = 120
+
+_SUPPLY_ROWS = [
+    dict(group='cn', src='iquant', label='QMT', task=None,
+         markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb', 'cn_option'],
+         freq='1m', calendar='astock', deadline='17:45',
+         note='外部采集机推送，服务端只收不发；cn_option 仅此单源'),
+    dict(group='cn', src='juejin', label='掘金', task=None,
+         markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb'],
+         freq='1m', calendar='astock', deadline='17:45',
+         note='外部采集机推送，服务端只收不发'),
+    dict(group='tl', src='merged', label='tushare 1d 导出', task='update_all',
+         markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb'],
+         freq='1d', calendar='astock', deadline='05:30',
+         note='02:00 update_all 的 collector save 产物'),
+    dict(group='tl', src='alpaca', label='alpaca（us 1m）', task='alpaca_1m',
+         markets=['us_stock'], freq='1m', calendar='us_weekday', deadline='08:00'),
+    dict(group='tl', src='yfinance', label='yfinance（hk 1m）', task='yf_1m',
+         markets=['hk_stock'], freq='1m', calendar='hk', deadline='11:30'),
+    dict(group='tl', src='1d', label='yfinance 回填（hk 1d）', task='hk_1d_daily',
+         markets=['hk_stock'], freq='1d', calendar='hk', deadline='12:00'),
+    dict(group='tl', src='yfinance', label='yfinance（us 1m）', task='yf_1m',
+         markets=['us_stock'], freq='1m', calendar='us_weekday', deadline='11:30'),
+    dict(group='tl', src='bn', label='bn（crypto 1m）', task=None,
+         markets=['global_cryptospot', 'global_cryptoswap'],
+         freq='1m', calendar='always', deadline='02:30',
+         note='外部推送'),
+]
+
+
+def _supply_cal(calendar, date):
+    """date 是否交易日。us 无日历→工作日近似；库不可用→工作日近似。"""
+    if calendar == 'always':
+        return True
+    if calendar == 'us_weekday':
+        return time.strptime(date, '%Y%m%d').tm_wday < 5
+    sql = {'astock': "select is_open from astock_trade_cal where exchange='SSE' and cal_date=?",
+           'futures': "select is_open from futures_trade_cal where exchange='CFFEX' and cal_date=?",
+           'hk': 'select is_open from hstock_tradecal where cal_date=? limit 1'}.get(calendar)
+    if sql is None:
+        return time.strptime(date, '%Y%m%d').tm_wday < 5
+    from runtime.constant import BASE_DIR
+    import sqlite3
+    try:
+        db = os.path.join(BASE_DIR, 'data', 'db', 'tushare.sqlite')
+        conn = sqlite3.connect('file:%s?mode=ro' % db, uri=True, timeout=8)
+        try:
+            r = conn.execute(sql, (date,)).fetchone()
+        finally:
+            conn.close()
+        return bool(r and r[0])
+    except Exception:
+        return time.strptime(date, '%Y%m%d').tm_wday < 5
+
+
+def _supply_prev_trading(date, calendar, back=1):
+    """date 往前第 back 个交易日（不含 date）。"""
+    y, m, d = int(date[:4]), int(date[4:6]), int(date[6:])
+    seen = 0
+    for _ in range(60):
+        d -= 1
+        if d == 0:
+            m -= 1
+            d = 31 if m in (1, 3, 5, 7, 8, 10, 12) else (30 if m != 2 else 29)
+            if m == 0:
+                y, m = y - 1, 12
+        ds = '%04d%02d%02d' % (y, m, d)
+        if _supply_cal(calendar, ds):
+            seen += 1
+            if seen >= back:
+                return ds
+    return date
+
+
+def _supply_scan(market, freq, src, months=2):
+    """近 N 月日目录内该源文件的最新落盘：{last_date,size_kb,mtime,today}。"""
+    from runtime.constant import KLINE_DIR
+    today = time.strftime('%Y%m%d')
+    base = os.path.join(KLINE_DIR, 'timebased', market, freq)
+    best = None
+    y, m = int(today[:4]), int(today[4:6])
+    yms = []
+    for _ in range(months):
+        yms.append((y, m))
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    for (yy, mm) in yms:
+        pat = os.path.join(base, str(yy), '%02d' % mm, '[0-3][0-9]', '%s_kline_%s.csv' % (market, src))
+        for p in glob.glob(pat):
+            mt = re.search(r'/(\d{4})/(\d{2})/(\d{2})/', p)
+            if not mt:
+                continue
+            dt = mt.group(1) + mt.group(2) + mt.group(3)
+            st = os.stat(p)
+            if st.st_size < 1024:
+                continue
+            if best is None or dt >= best[0]:
+                best = (dt, st.st_size, st.st_mtime)
+    if best is None:
+        return {'last_date': None, 'size_kb': 0, 'mtime': None, 'today': False}
+    return {'last_date': best[0], 'size_kb': best[1] // 1024,
+            'mtime': time.strftime('%m-%d %H:%M', time.localtime(best[2])),
+            'today': best[0] == today}
+
+
+@api_bp.route('/data_sources')
+def data_sources():
+    """数据供应卡：按源给「供什么/应到/最新到货/状态」。只读；缓存 120s。"""
+    now = time.time()
+    if _SUPPLY_CACHE['data'] is not None and now - _SUPPLY_CACHE['ts'] < _SUPPLY_TTL:
+        return jsonify(_SUPPLY_CACHE['data'])
+    from runtime.constant import BASE_DIR  # noqa: 供 ts.conf 路径使用
+    today = time.strftime('%Y%m%d')
+    now_hm = time.strftime('%H:%M')
+    rows, n_late, n_pending, n_ok = [], 0, 0, 0
+    # us 休市护栏（us 无日历）：alpaca 与 yf-us 对昨日会话双缺 → 按休市
+    us_exp = _supply_prev_trading(today, 'us_weekday')
+    us_a = _supply_scan('us_stock', '1m', 'alpaca')['last_date']
+    us_y = _supply_scan('us_stock', '1m', 'yfinance')['last_date']
+    # 护栏只在两源都过截止（11:30）后判定，否则清晨未到货会被误标成休市
+    us_closed = (us_a != us_exp) and (us_y != us_exp) and now_hm >= '11:30'
+
+    # tushare token 是否配置（只报有无）
+    has_token = False
+    try:
+        txt = open(os.path.join(BASE_DIR, 'data', 'config', 'ts.conf'), encoding='utf-8').read()
+        has_token = bool(re.search(r'^\s*token\s*=\s*\S', txt, re.M))
+    except Exception:
+        pass
+
+    for row in _SUPPLY_ROWS:
+        exp = (today if _supply_cal(row['calendar'], today) else None) \
+            if row['group'] == 'cn' else _supply_prev_trading(today, row['calendar'])
+        entry = {'source': row['label'], 'group': row['group'], 'freq': row['freq'],
+                 'deadline': row['deadline'], 'note': row.get('note', ''),
+                 'task': row.get('task'), 'expected_date': exp,
+                 'markets': [], 'status': 'ok'}
+        if exp is None:
+            entry['status'] = 'holiday'
+            rows.append(entry)
+            continue
+        if us_closed and row['calendar'] == 'us_weekday':
+            entry['status'] = 'holiday'
+            entry['note'] = (entry['note'] + '；' if entry['note'] else '') + 'us 休市假设（双源同缺）'
+            rows.append(entry)
+            continue
+        missing = []
+        for mk in row['markets']:
+            info = _supply_scan(mk, row['freq'], row['src'])
+            entry['markets'].append(dict(market=mk, **info))
+            if info['last_date'] != exp:
+                missing.append(mk)
+        if not missing:
+            entry['status'] = 'ok'
+            n_ok += 1
+        elif now_hm < row['deadline']:
+            entry['status'] = 'pending'
+            entry['missing'] = missing
+            n_pending += 1
+        else:
+            entry['status'] = 'late'
+            entry['missing'] = missing
+            n_late += 1
+        if row['label'].startswith('tushare'):
+            entry['has_token'] = has_token
+        rows.append(entry)
+
+    out = {'generated_at': time.strftime('%F %T'), 'trade_date': today,
+           'summary': {'ok': n_ok, 'pending': n_pending, 'late': n_late},
+           'rows': rows}
+    _SUPPLY_CACHE['ts'] = now
+    _SUPPLY_CACHE['data'] = out
+    return nj(out)
+
 
 # ===================== 定时任务管理(cron) —— 已下线（410 Gone） =====================
 # 旧机制：扫 root crontab + /etc/cron.d。crontab 数据任务已全部迁入统一调度器
