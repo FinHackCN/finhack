@@ -11,6 +11,44 @@
 
 ---
 
+## datasource-contract — 2026-12-10（快照于 `versions/datasource-contract-20261210/`）
+
+数据源接入规范：让任何行情（内置采集器 / 自写适配器 / 已有文件 / 自己写库 / DataCenter）落成同一套文件、
+走同一套后续流程；并以 **akshare 作为首个无需 token 的免费源**打通「免费源 → 因子 → 回测」。
+规范正文见 `docs/数据源接入规范.md`。
+
+**改了什么:**
+1. **文件契约 + 校验器**（新 `finhack/library/datasource_schema.py`）：四类文件的列/路径常量；
+   **逐市场实测**的单位口径表（A 股日线「手/千元」、分钟线「股/元」等）；日线刻法表（与 tushare 导出器
+   格式表逐字对照，有单测守漂移）；`validate_kline/list/adj/calendar`；量级自检（口径错位告警）。
+2. **落盘基类**（`finhack/collector/baseCollector.py`，原为空占位）：`write_kline/list/adj/calendar`——
+   校验 → canonical 口径换算 → 时区/刻法归一 → 原子写 → 与存量合并（新优先、重跑无重复行）→ 1m 单源同步
+   merged → 失效旧 parquet → `build_cache()` 重建；`write_db()` 写项目库（canonical 自动换算成 tushare 口径，
+   幂等按「票×交易日」精确删旧）。
+3. **akshare 采集器**（新 `finhack/collector/akshare/`）+ `setup.py` 可选依赖 `.[akshare] / .[yfinance] /
+   .[baostock] / .[datasources]`（钉 `pandas<3, numpy<3`：这些库依赖无上限，空环境会把 pandas 拉到 3.x）。
+   成交量单位运行时自检；断点为区间语义（头部回补需 `backfill=true`）；单请求退避重试；已有 ≥1000 只
+   该市场数据的项目默认拒跑（`overwrite=true` 放行）；`output=db` 写库模式。模板 `args.conf` 加
+   `[collector-akshare]` 段。
+4. **修复：命令行裸写法 `vendor=x` 时专属配置段静默失效**（`finhack/core/core.py`）：裸写法被
+   `split_bare_kv` 摘走，预解析 `args.vendor=None` → 按 default 选段，`[module-vendor]` 读不到。
+   实证危害：`finhack trader run vendor=qmt` 拿的是 `[trader]` 的回测初始资金 100 万而非 `[trader-qmt]` 的 1 万。
+5. 示例 `examples/write_db_from_free_source.py`；`docs/数据格式.md` 更正复权因子日期列名（`trade_date` → `date`）；
+   README「数据采集」改为三条路 + 无 token 五分钟跑通。
+
+**判定规则:**
+- 契约与基类：`pytest tests/test_datasource_schema.py tests/test_base_collector.py tests/test_datasource_e2e.py`
+  （三条读取策略、前后复权、日历、增量重建）；写库往返 `tests/test_datasource_db_e2e.py`（写库→导出 与 直接写文件 逐值一致）。
+- 采集器：`tests/test_collector_akshare.py`（全程 mock）；对生产 tushare 库只读比对——000001.SZ 28/28 日
+  OHLC/成交量/成交额一致；北交所 92x 可取。
+- 回归基线：全量 482 passed（基线 282）。
+- **已知未决**：akshare 复权因子相对 tushare 有约 1.8% 的月内漂移，原因未查清，复权因子勿跨源混用
+  （复权只用比值，自洽）。alpha101 有 21 个公式因引擎既有求值缺陷恒失败（与本次无关）。
+
+**回滚:** `cp versions/datasource-contract-20261210/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件。
+
+---
+
 ## M10-execution-link — 2026-11-04（快照于 `versions/M10-execution-link-20261104/`）
 
 M10 体系链路与风控：finhack↔unitrader「研究→执行」自动化闭环（m10-signal-risk-plan.md

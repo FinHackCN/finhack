@@ -40,6 +40,7 @@ git clone https://github.com/FinHackCN/finhack.git && cd finhack
 # 1) 建环境并安装（conda 或 venv 任选其一）
 conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e .                # 依赖按 requirements.txt 的锁定版本安装；可选: pip install -e ".[dev]"
+pip install -e ".[akshare]"    # 可选: 免费 A 股数据源, 无需任何 token（另有 yfinance / baostock, 或 ".[datasources]" 全装; 务必在上一行之后再装）
 
 # 2) （可选）一键创建 MySQL(127.0.0.1:3307) / Redis(127.0.0.1:6380) 容器，口令均为 finhack，与新项目默认配置一致
 bash script/docker.sh
@@ -47,10 +48,13 @@ bash script/docker.sh
 # 3) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
 finhack project create -p ~/my_project && cd ~/my_project
 
-# 4) 填 tushare token（采集行情用）：编辑 data/config/ts.conf
+# 4) 行情数据，二选一：
+#    a) 有 tushare token：编辑 data/config/ts.conf 填入，然后  finhack collector run --vendor=tushare
+#    b) 没有 token：用免费数据源（东方财富公开行情，需 pip install -e ".[akshare]"）
+finhack collector run --vendor=akshare limit=50           # 先抓 50 只试跑；确认无误后去掉 limit 抓全市场（约 1 小时）
+#    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）
 
 # 5) 走流程
-finhack collector run --vendor=tushare                     # 采集行情（需要 tushare token；已有行情文件可直接拷到 data/market/kline/）
 finhack factor init market=cn_stock                       # 行情 → 基础字段入库（factor run 的前置步骤）
 finhack factor run market=cn_stock task_list=alpha101     # 计算因子
 finhack trader run --vendor=backtest                      # 回测（模板自带冒烟策略 buyhold）
@@ -66,6 +70,22 @@ finhack -h                                                # 完整命令列表
 [快速入门](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)（2023-12 版，其中 Python 3.9 / `pip install finhack` / 手改端口的步骤已过时，以本页为准）
  
 ## 数据采集
+
+本项目要开源给没有各种 token 的用户用，所以行情数据有三条路，**殊途同归**——最后都落成同一套文件、走同一套后续流程（因子 → 训练 → 回测）：
+
+| 方式 | 适合谁 | 怎么做 |
+|---|---|---|
+| **内置采集器** | 有 tushare token，或想用免费源 | `finhack collector run --vendor=tushare` / `--vendor=akshare`（免费，无需 token） |
+| **自己写适配器** | 有自己的数据渠道 | 继承 `BaseCollector`，只管取数，落盘口径由基类兜底：`{项目}/collector/{vendor}/{vendor}_collector.py` |
+| **已有文件 / 自己写库** | 数据已在手上 | 按文件契约直接放到 `data/market/`，或按表契约写入项目库后 `collector save` 导出 |
+
+三条路的文件格式、单位口径（**A 股日线是「手/千元」、分钟线是「股/元」**，喂错会静默产出错误数字）、
+时区刻法、常见坑，全部写在 **[docs/数据源接入规范.md](docs/数据源接入规范.md)**。不想读文档也行：
+`finhack.library.datasource_schema` 里有校验器，数据不合契约会直接告诉你哪不对。
+
+**没有 token，五分钟跑通**：`pip install -e ".[akshare]"` → `finhack project create -p ~/p && cd ~/p` →
+`finhack collector run --vendor=akshare limit=50` → `finhack factor init market=cn_stock` → `finhack trader run --vendor=backtest`。
+
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/63870118-f7b0-473b-b8df-8bdbd748c018)
 
 ## 因子计算

@@ -1,0 +1,10 @@
+docs/数据源接入规范.md
+examples/write_db_from_free_source.py
+finhack/collector/akshare/__init__.py
+finhack/collector/akshare/akshare_collector.py
+finhack/library/datasource_schema.py
+tests/test_base_collector.py
+tests/test_collector_akshare.py
+tests/test_datasource_db_e2e.py
+tests/test_datasource_e2e.py
+tests/test_datasource_schema.py
