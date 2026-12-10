@@ -56,5 +56,17 @@ setup(
         'dev': ['pytest', 'setuptools'],
         'xgboost': ['xgboost'],
         'optuna': ['optuna'],
+        # 免费数据源（无需任何 token），按需安装；接入规范见 docs/数据源接入规范.md
+        #   pip install -e ".[akshare]"        A股行情——框架内置采集器 finhack/collector/akshare
+        #   pip install -e ".[yfinance]"       美股/港股行情——供 finhack-dc 的 source/ds_yfinance.py 使用
+        #   pip install -e ".[baostock]"       A股日线+复权——规范内的备选源，需按文档自写适配器
+        #   pip install -e ".[datasources]"    以上全装
+        # 这些库迭代快、接口常变，自身不锁版本；但它们的依赖声明没有上限——空环境里会把 pandas/numpy
+        # 拉到 3.x，而本项目锁定 pandas==2.2.3（见 requirements.txt；pandas 3 下行情解析会静默出错），
+        # 所以这里钉住大版本。务必在 `pip install -e .` 之后再装 extras。
+        'akshare': ['akshare', 'pandas<3', 'numpy<3'],
+        'yfinance': ['yfinance', 'pandas<3', 'numpy<3'],
+        'baostock': ['baostock', 'pandas<3', 'numpy<3'],
+        'datasources': ['akshare', 'yfinance', 'baostock', 'pandas<3', 'numpy<3'],
     },
 )
