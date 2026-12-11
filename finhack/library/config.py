@@ -46,7 +46,9 @@ def _read(config_name):
     path = os.path.join(config_dir(), config_name + '.conf')
     parser = configparser.ConfigParser()
     if path and os.path.isfile(path):
-        parser.read(path)
+        # 【2026-12-12 开箱即用修复】不带 encoding 时按系统区域设置解码：配置文件是 UTF-8（含中文注释），
+        # 在西文 Windows（cp1252）或非 UTF-8 区域设置下直接 UnicodeDecodeError，所有命令启动即崩。
+        parser.read(path, encoding='utf-8')
     return parser
 
 
