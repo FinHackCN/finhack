@@ -85,8 +85,14 @@ MARKET_CONFIG: Dict[str, dict] = {
     'hk_stock': {
         'tz': 'Asia/Hong_Kong', 'currency': 'HKD', 'account_type': 'CASH',
         'calendar': 'csv', 'continuous': False, 'adj': False, 'freq_support': ['1d'],
+        # 【F10 2026-12-12】min_commission 5.0→0.0：与 adapter 规则表对齐（hk_trading_
+        # rules_versions「无最低佣金（券商可能设置）」）。本表经 backtest_trader.
+        # _apply_market_defaults 注入 settings，是撮合扣费（TradeCenter._calculate_
+        # commission）的唯一实际来源——adapter 规则表的 0.0 从未进扣费路径，原 5.0 使
+        # 小额回测每笔被收 5 HKD 最低佣金。券商实有最低佣金时 CLI min_commission=
+        # 显式覆盖（优先级最高）。一致性由 tests/test_fee_consistency.py 锁定。
         'fees': _fees(close_tax=0.0013, open_commission=0.0003, close_commission=0.0003,
-                      min_commission=5.0, slip_value=0.001),
+                      min_commission=0.0, slip_value=0.001),
         't_plus': 0, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
@@ -97,8 +103,12 @@ MARKET_CONFIG: Dict[str, dict] = {
     'us_stock': {
         'tz': 'America/New_York', 'currency': 'USD', 'account_type': 'CASH',
         'calendar': 'csv', 'continuous': False, 'adj': False, 'freq_support': ['1d'],
+        # 【F10 2026-12-12】min_commission 5.0→0.0：与 adapter 规则表对齐（us_trading_
+        # rules_versions 零佣金时代 min_commission=0.0）。原 5.0 使 us 回测买 1 股 AAPL
+        # 单边被收 5 USD（万 3 应 0.06，高估 ~80 倍；F10 探针净盈亏 -5.72 实证）。
+        # 券商实有最低佣金时 CLI min_commission= 显式覆盖。
         'fees': _fees(close_tax=0.0, open_commission=0.0003, close_commission=0.0003,
-                      min_commission=5.0, slip_value=0.001),
+                      min_commission=0.0, slip_value=0.001),
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
