@@ -4,10 +4,37 @@ from math import e
 import traceback
 import os
 import importlib
+import sys
 from runtime.constant import *
 from finhack.library.db import DB
 import numpy as np
 from datetime import datetime
+
+
+def warn_empty_pred(market, freq, why):
+    """模型训练成功、但预测段产不出 pred 时的提示（LightgbmTrainer / SklearnTrainer 共用）。
+
+    【2026-12-12 开箱即用修复】预测段是 [end_date, end_date+3 年]（end_date 是验证集终点）。
+    新用户按直觉把 end_date 设成「数据的最后一天」，预测段就落在没有数据的地方：模型照常保存、
+    命令退出码 0，只在 stdout 冒一句 "…_pred.pkl not found!"，很容易当成训练成功。
+    这里把原因和处理办法一次说清楚，写 stderr。"""
+    import runtime.global_var as global_var
+    end_date = str(getattr(getattr(global_var, 'args', None), 'end_date', '') or '')
+    end_date = end_date.replace('-', '')[:8]
+    until = ''
+    if len(end_date) == 8 and end_date.isdigit():
+        until = '%04d%s' % (int(end_date[:4]) + 3, end_date[4:])
+    window = '[%s, %s)' % (end_date, until) if until else '[end_date, end_date+3 年)'
+    print("【finhack】警告：模型已训练并保存，但%s，没有生成预测（pred）与 score。\n"
+          "预测段是 %s（%s/%s）——end_date 是训练+验证的终点，预测从它之后开始。\n"
+          "处理办法（任选其一）：\n"
+          "  1) 需要预测到哪天，就把基础字段和特征因子算到哪天：\n"
+          "     finhack factor init market=%s freq=%s start_date=<起> end_date=<预测终点>\n"
+          "     finhack factor run  market=%s freq=%s task_list=<清单> start_date=<起> end_date=<预测终点>\n"
+          "  2) 只想要某个日期之前的预测：把 trainer 的 end_date 提前到那个日期之前。\n"
+          "训练/验证/预测三段的划分见 finhack -h 的 trainer 一节。"
+          % (why, window, market, freq, market, freq, market, freq),
+          file=sys.stderr, flush=True)
 
 
 class Trainer:

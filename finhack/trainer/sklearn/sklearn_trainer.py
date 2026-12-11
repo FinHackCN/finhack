@@ -28,7 +28,7 @@ import joblib
 from runtime.constant import DATA_DIR
 from finhack.library.db import DB
 from finhack.factor.default.factorManager import factorManager
-from finhack.trainer.trainer import Trainer
+from finhack.trainer.trainer import Trainer, warn_empty_pred
 
 
 def _build_model(algorithm, param, loss='mse'):
@@ -212,6 +212,8 @@ class SklearnTrainer(Trainer):
     def pred(self, df_pred, data_path=DATA_DIR, md5='test', market='cn_stock', freq='1d',
              algorithm='ridge', save=False):
         if df_pred is None or df_pred.empty:
+            if save:
+                warn_empty_pred(market, freq, '预测段里一行数据都没有')
             return pd.DataFrame()
         df = df_pred.copy()
         for c in ('label', 'close', 'open'):
@@ -234,6 +236,8 @@ class SklearnTrainer(Trainer):
             pdf = meta.set_index(['time', 'code'])[['pred']].rename(columns={'pred': pname})
             factorManager.saveFactors(pdf, [pname], market, freq)
             print(f"pred 入库为因子: {pname} ({len(pdf)} 行)")
+        elif save:
+            warn_empty_pred(market, freq, '预测段的预测值全部为空')
         return meta
 
     def score(self, md5='test', market='cn_stock', freq='1d', algorithm='ridge'):
