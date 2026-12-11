@@ -123,6 +123,9 @@ class TradeCenter:
         # 格式: {(symbol, ex_date, action_type): True}
         self._processed_corporate_actions: set = set()
 
+        # 撮合行情获取的连续失败计数（F2 2026-12-12）：>=3 次升 ERROR
+        self._match_data_fail_streak = 0
+
     # ========== 市场规则委托方法 ==========
 
     def _get_lot_size(self, symbol: str) -> float:
@@ -590,8 +593,31 @@ class TradeCenter:
                     end_time=end_time.strftime('%Y-%m-%d %H:%M:%S'),
                     fields=['close', 'volume']  # 【修复】获取成交量数据
                 )
-
-                if not klines_df.empty:
+            except Exception as e:
+                # 【F2 修复 2026-12-12】撮合行情获取失败不再静默：原裸 `except: pass` →
+                # market_data 为空 → 本时点全部活跃订单不撮合且无任何日志（数据层任何
+                # 异常——缓存键错/列缺失/路径坏——都表现为「策略零成交且无日志可查」，
+                # 与已修的 us 黑洞 #2 同族）。WARNING 含标的/频率/时间窗/异常摘要；
+                # 连续 >=3 次升 ERROR（持续异常而非偶发），成功后计数归零。
+                self._match_data_fail_streak = getattr(self, '_match_data_fail_streak', 0) + 1
+                streak = self._match_data_fail_streak
+                msg = (f"[{current_time}] 撮合行情获取失败（连续第 {streak} 次；本时点 "
+                       f"{len(self.active_orders)} 笔活跃订单不撮合）: "
+                       f"codes={sorted(symbols)[:5]} freq={freq} "
+                       f"窗口={start_time.strftime('%Y-%m-%d %H:%M:%S')}~"
+                       f"{end_time.strftime('%Y-%m-%d %H:%M:%S')} "
+                       f"异常={type(e).__name__}: {e}")
+                if streak >= 3:
+                    Log.logger.error(msg)
+                else:
+                    Log.logger.warning(msg)
+            else:
+                self._match_data_fail_streak = 0
+                if getattr(klines_df, 'empty', True):
+                    # 无异常但窗口内无行情（非失败）：debug 留痕即可（crypto 无数据时段正常）
+                    Log.logger.debug(f"[{current_time}] 撮合行情为空（窗口内无 bar）: "
+                                     f"codes={sorted(symbols)[:5]} freq={freq}")
+                else:
                     for symbol in symbols:
                         try:
                             symbol_klines = klines_df[klines_df.index.get_level_values('code') == symbol]
@@ -600,10 +626,10 @@ class TradeCenter:
                                     'close': symbol_klines['close'].iloc[-1],
                                     'volume': symbol_klines['volume'].iloc[-1] if 'volume' in symbol_klines.columns else 0
                                 }
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                        except Exception as _se:
+                            # 单标的提取失败不吞掉：其余标的照常撮合，失败标的留 debug 痕迹
+                            Log.logger.debug(f"[{current_time}] 撮合行情提取失败 {symbol}: "
+                                             f"{type(_se).__name__}: {_se}")
 
         # 调用同步撮合逻辑
         if market_data:
