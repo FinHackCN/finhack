@@ -310,6 +310,21 @@ class Core:
             project_path=args.project_path
             # 裸 project_path=x 写法同样生效（与 --project_path=x / -p x 一致）
             project_path=split_bare_kv(sys.argv[1:])[0].get('project_path') or project_path
+            # 【2026-12-12 开箱即用修复】原来：没给 -p 就先把 self.project_path 改成
+            # <当前目录>/project_<时间戳>，然后才看 action——action 不是 create（list / 拼错 /
+            # 没写 / 尚未实现的 renew）时一路落到 refresh_runtime，对新用户就是一段
+            # FileNotFoundError …/project_<时间戳>/data/config/constant.conf 的 traceback。
+            # 现在先校验 action；默认路径只在 create 时才用，self.project_path 不再被误改。
+            if action!="create":
+                if action=="renew":
+                    print("【finhack】project renew 尚未实现。\n")
+                else:
+                    print(f"【finhack】project 模块不支持动作 {action!r}（没写动作时按 run 处理）。\n"
+                          "可用命令：\n"
+                          "  finhack project create -p <项目路径>    创建新项目（目标目录必须不存在）\n"
+                          "  finhack project create                   在当前目录下建 project_<时间戳>\n"
+                          "完整命令列表：finhack -h\n")
+                sys.exit(1)
             if project_path==None:
                 project_path=os.getcwd()+"/project_"+str(int(time.time()))
                 self.project_path=project_path
@@ -335,9 +350,6 @@ class Core:
                 print(f"创建完毕！项目路径为 {project_path}")
                 print(project_next_steps(project_path))
                 sys.exit(0)
-            elif action=="renew":
-                #todo
-                pass
 
     
     def check_env(self):
