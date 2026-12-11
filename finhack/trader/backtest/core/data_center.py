@@ -1759,7 +1759,14 @@ class DataCenter:
 
         engine-gaps #13：get_quotes 与 get_klines 数据源不一致的兑底对齐——
         预加载缓存是策略 get_klines 的真实数据源（timebased），含 codebased
-        parquet 之外的标的。逐月缓存取 ≤time 的最后一根 bar。
+        parquet 之外的标的。逐月缓存取「回测时刻可见」的最后一根 bar。
+
+        【F1 修复 2026-12-12】可见性与 S2 三路径 / get_klines 同口径：两处取数统一走
+        _filter_future_data（1m 严格 <——分钟 M 只见 ≤M-1 的 bar；1d 日线收盘守卫——
+        收盘前当日 bar 不可见）。月缓存是未过滤的原始快照，且本函数返回值 index=code、
+        绕过了 get_quotes 尾部的「双重保险」过滤 → 原 `tlv <= time` 在此取到当根 bar
+        （S2 漏网的第四路径：前三路径 miss 的边缘标的——timebased-only 如 cn_option——
+        在当根 bar 是窗口内首根时拿到未收盘的 close，未来函数）。
         """
         market = self._get_market_from_context()
         cl = [codes] if isinstance(codes, str) else list(codes)
@@ -1768,9 +1775,11 @@ class DataCenter:
             if not key.startswith(f"{market}_{freq}_"):
                 continue
             try:
-                tlv = df.index.get_level_values('time')
-                sub = df[tlv <= time]
-                if sub.empty:
+                # _filter_future_data 按第 0 层取时间；偶见 (code, time) 次序先重排
+                if 'time' in (df.index.names or []) and df.index.names[0] != 'time':
+                    df = df.reorder_levels(['time'] + [n for n in df.index.names if n != 'time'])
+                sub = self._filter_future_data(df, time, freq=freq)
+                if sub is None or sub.empty:
                     continue
                 for code in cl:
                     try:
@@ -1800,9 +1809,11 @@ class DataCenter:
                                  end_time=time.strftime('%Y-%m-%d'))
             if kl is None or kl.empty:
                 return None
-            tlv = kl.index.get_level_values('time')
-            sub = kl[tlv <= time]
-            if sub.empty:
+            # 【F1 修复 2026-12-12】同上：kl 已过 get_klines 的 backtest_time 过滤，
+            # 这里按请求时刻 time 再裁一次（调用方传更早 time 时原 `<=` 会带上
+            # 标签恰等于 time 的未收盘 bar）。
+            sub = self._filter_future_data(kl, time, freq=freq)
+            if sub is None or sub.empty:
                 return None
             tail = sub.groupby(level='code').tail(1).reset_index(level='time', drop=True)
             avail = [f for f in (fields or ['open', 'high', 'low', 'close', 'volume'])
