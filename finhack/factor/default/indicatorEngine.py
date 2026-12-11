@@ -379,7 +379,9 @@ class indicatorEngine():
                 indicator_code=''
                 return_fileds=[]
                 find=False
-                with open(_dir+subfile) as filecontent:
+                # 【2026-12-12】指标模块是带中文注释的 UTF-8 源码；不带 encoding 时按系统区域设置解码，
+                # 在西文 Windows（cp1252）/ 非 UTF-8 区域设置下这里直接 UnicodeDecodeError，所有指标都解析不了。
+                with open(_dir+subfile, encoding='utf-8', errors='replace') as filecontent:
                     for line in filecontent:
                         #提取当前函数名
                         if('def ' in line):

@@ -298,9 +298,9 @@ class taskRunner:
             end_date=getattr(args, 'end_date', '') or 'now',
             source='taskRunner')
         indicator_list = indicatorEngine.getIndicatorList(args.market,args.freq,task_list)
-        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
         alpha_list = alphaEngine.get_alpha_list(args.market,args.freq,task_list)
-        if alpha_list:
+
+        def _guard_base_fields():
             # B06：开算前先确认基础字段在。一个都没有（新项目还没做「行情 → 基础字段入库」的典型
             # 状态）→ 给出指引并非零退出，而不是逐因子记一句日志后 exit 0；只是部分缺失 → 告警后继续
             # （多数公式只用 close，不因个别字段缺失拦住整批计算）。
@@ -313,4 +313,17 @@ class taskRunner:
                 _msg = (f"【finhack】提示：{args.market}/{args.freq} 的基础字段缺少 {', '.join(_missing)}，"
                         "用到这些字段的因子会计算失败（可用 finhack factor init 补齐）。")
                 print(_msg, file=sys.stderr, flush=True)
+
+        # 【2026-12-12】纯公式清单（清单里没有指标任务）先查基础字段、再让指标引擎动手。
+        # 原因：指标引擎会把 5 个常用基础字段当成一组「虚拟指标」去算；模板指标模块的命名对齐引擎约定
+        # （ta_lib→ts_ta_lib、myfactors→mix_myfactors）之后，这一组不再报「未知指标类型」，而是真的从行情
+        # 把 close_0/high_0/… 按全市场现算一遍（一个季度 78 秒、每个标的一套 pkl），于是「一个都没有就中止
+        # 并指引 factor init」永远轮不到触发——新项目不改配置直接 factor run 会闷头算全市场。
+        # 带指标任务的清单保持原顺序（指标可能正好产出基础字段，算完再查）。
+        if alpha_list and not indicator_list:
+            _guard_base_fields()
+        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        if alpha_list and indicator_list:
+            _guard_base_fields()
+        # 保持原样：无条件调用（空清单由 computeAlphaBatch 自己处理）
         alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
