@@ -48,8 +48,12 @@ setup(
         ],
     },
     # 依赖锁文件 requirements.txt 由 pip-compile（Python 3.12）生成，其中 numpy==2.2.3 等要求
-    # Python >= 3.10；实测环境为 3.13。
-    python_requires='>=3.10',
+    # Python >= 3.10；3.10 / 3.11 / 3.12 / 3.13 均实测通过（安装 + 自带测试 + 全流程）。
+    # 上限 <3.14（2026-12-12 实测）：锁文件里 17 个带 C 扩展的包（numpy/pandas/scipy/matplotlib/
+    # lightgbm 依赖等）没有 3.14 的预编译 wheel，pip 会转源码编译并在 matplotlib 处失败——
+    # 装了两分半钟才报一个 meson 的错。写明上限，pip 会在几秒内直接说「Python 版本不符」。
+    # 日后重新生成锁文件、补齐 3.14 的 wheel 后再放开。
+    python_requires='>=3.10,<3.14',
     install_requires=_requirements(os.path.join(HERE, 'requirements.txt')),
     # 可选功能按需安装：pip install -e ".[dev]"（dev = 跑仓库自带测试所需的 pytest/setuptools）
     extras_require={

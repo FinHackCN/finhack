@@ -55,7 +55,7 @@ class TestSetup:
 
         assert captured['name'] == 'finhack'
         assert captured['version'] == re.search(r"__version__\s*=\s*['\"]([^'\"]+)", before_text).group(1)
-        assert captured['python_requires'] == '>=3.10'
+        assert captured['python_requires'] == '>=3.10,<3.14'   # 上限：锁文件在 3.14 上没有预编译 wheel（2026-12-12 实测）
         reqs = captured['install_requires']
         assert 'lightgbm==4.6.0' in reqs                      # 训练路径的硬依赖（此前未声明）
         assert not [r for r in reqs if 'mysql-connector' in r]  # 三个无人 import 的旧驱动
@@ -791,7 +791,8 @@ class TestTemplateMatchesDockerSh:
         """文档/脚本推荐的 Python 版本必须满足锁文件的硬下限。"""
         reqs = _read(os.path.join(ROOT, 'requirements.txt'))
         assert 'numpy==2.2' in reqs                              # numpy 2.2 要求 Python >= 3.10
-        assert "python_requires='>=3.10'" in _read(os.path.join(ROOT, 'setup.py'))
+        assert "python_requires='>=3.10,<3.14'" in _read(os.path.join(ROOT, 'setup.py'))
+        assert '暂不支持 Python 3.14' in _read(os.path.join(ROOT, 'README.md'))   # 与 setup.py 的上限对齐
         conda = _read(os.path.join(ROOT, 'script', 'conda.sh'))
         m = re.search(r'^conda create .*python=(\d+\.\d+)', conda, re.M)
         assert m and tuple(map(int, m.group(1).split('.'))) >= (3, 10)   # 看命令行，不看注释

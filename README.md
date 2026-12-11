@@ -31,7 +31,9 @@ FinHack®，一个易于拓展的量化金融框架，它在当前版本中集�
 
 > PyPI 上的 `finhack` 是 2024-04 的旧版本，请不要 `pip install finhack`，从本仓库源码安装。
 
-**环境要求**：Linux（Ubuntu 实测）、Python ≥ 3.10（实测 3.13；依赖锁文件里的 numpy 2.2 已不支持 3.9）。
+**环境要求**：Linux（Ubuntu 实测）、Python 3.10–3.13（四个版本均实测：安装 + 自带测试 + 全流程；依赖锁文件里的 numpy 2.2 已不支持 3.9）。
+**暂不支持 Python 3.14**：锁文件里 17 个带 C 扩展的依赖还没有 3.14 的预编译包，`pip install` 会转源码编译并失败（所以 `setup.py` 的 `python_requires` 写了 `<3.14`，会直接提示 Python 版本不符）。
+Windows / macOS 尚未在真机实测（核心命令行流程在「模拟 Windows 接口面」的走查里可通过）。已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。
 MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（缓存自动降级为文件），一键创建见 `script/docker.sh`。
 
 ```bash
