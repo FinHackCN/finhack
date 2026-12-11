@@ -2200,7 +2200,7 @@ def check_report_refresh():
 
 
 # ===================== 数据供应（按源看状态，P1） =====================
-# 期望表与 finhack-dc/arrival_check.py 的 ROWS 同构（那边是 17:50/11:30 到货告警任务，
+# 期望表与 finhack-dc/arrival_check.py 的 ROWS 同构（那边是 17:50 / 19:35 / 11:30 到货告警任务，
 # 本端是 dashboard「数据供应」卡）——两处改动需同步。
 # 源清单由「期望表 + 实际落盘」推导：本环境只有 tushare/dc 六源，akshare 等免费源
 # 不在表内即不出现（开源用户接入时在两处登记即可）。
@@ -2208,18 +2208,26 @@ _SUPPLY_CACHE = {'ts': 0.0, 'data': None}
 _SUPPLY_TTL = 120
 
 _SUPPLY_ROWS = [
+    # 可转债/期权的 QMT 健康日 19:05~19:15 才落盘，单独一行、截止 19:30（与告警任务同口径）
     dict(group='cn', src='iquant', label='QMT', task=None,
-         markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb', 'cn_option'],
+         markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future'],
          freq='1m', calendar='astock', deadline='17:45',
-         note='外部采集机推送，服务端只收不发；cn_option 仅此单源'),
+         note='外部采集机推送，服务端只收不发'),
     dict(group='cn', src='juejin', label='掘金', task=None,
          markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb'],
          freq='1m', calendar='astock', deadline='17:45',
          note='外部采集机推送，服务端只收不发'),
+    dict(group='cn_late', src='iquant', label='QMT（可转债/期权）', task=None,
+         markets=['cn_cb', 'cn_option'],
+         freq='1m', calendar='astock', deadline='19:30',
+         note='外部推送，服务端只收不发；cn_option 仅此单源（掘金无期权权限）'),
     dict(group='tl', src='merged', label='tushare 1d 导出', task='update_all',
          markets=['cn_stock', 'cn_fund', 'cn_index', 'cn_future', 'cn_cb'],
          freq='1d', calendar='astock', deadline='05:30',
          note='02:00 update_all 的 collector save 产物'),
+    dict(group='tl', src='merged', label='global_fx 1d（源滞后）', task='update_all',
+         markets=['global_fx'], freq='1d', calendar='astock', deadline='05:30', back=3,
+         note='fx 源常态滞后数日（tushare fx 接口旧账），容差 3 个交易日，仅提示不告警'),
     dict(group='tl', src='alpaca', label='alpaca（us 1m）', task='alpaca_1m',
          markets=['us_stock'], freq='1m', calendar='us_weekday', deadline='08:00'),
     dict(group='tl', src='yfinance', label='yfinance（hk 1m）', task='yf_1m',
@@ -2320,13 +2328,13 @@ def data_sources():
     from runtime.constant import BASE_DIR  # noqa: 供 ts.conf 路径使用
     today = time.strftime('%Y%m%d')
     now_hm = time.strftime('%H:%M')
-    rows, n_late, n_pending, n_ok = [], 0, 0, 0
+    rows, n_late, n_pending, n_ok, n_lag = [], 0, 0, 0, 0
     # us 休市护栏（us 无日历）：alpaca 与 yf-us 对昨日会话双缺 → 按休市
     us_exp = _supply_prev_trading(today, 'us_weekday')
-    us_a = _supply_scan('us_stock', '1m', 'alpaca')['last_date']
-    us_y = _supply_scan('us_stock', '1m', 'yfinance')['last_date']
-    # 护栏只在两源都过截止（11:30）后判定，否则清晨未到货会被误标成休市
-    us_closed = (us_a != us_exp) and (us_y != us_exp) and now_hm >= '11:30'
+    us_a = _supply_scan('us_stock', '1m', 'alpaca')['last_date'] or ''
+    us_y = _supply_scan('us_stock', '1m', 'yfinance')['last_date'] or ''
+    # 护栏只在两源都过截止（11:30）后判定，且要求两源历史上都落过盘（从未接入的源不算休市）
+    us_closed = bool(us_a) and bool(us_y) and (us_a < us_exp) and (us_y < us_exp) and now_hm >= '11:30'
 
     # tushare token 是否配置（只报有无）
     has_token = False
@@ -2337,8 +2345,10 @@ def data_sources():
         pass
 
     for row in _SUPPLY_ROWS:
+        # cn/cn_late 组=当日会话；tl 组=前 N 个交易日（fx 容差 back=3）
         exp = (today if _supply_cal(row['calendar'], today) else None) \
-            if row['group'] == 'cn' else _supply_prev_trading(today, row['calendar'])
+            if row['group'] in ('cn', 'cn_late') \
+            else _supply_prev_trading(today, row['calendar'], row.get('back', 1))
         entry = {'source': row['label'], 'group': row['group'], 'freq': row['freq'],
                  'deadline': row['deadline'], 'note': row.get('note', ''),
                  'task': row.get('task'), 'expected_date': exp,
@@ -2356,11 +2366,25 @@ def data_sources():
         for mk in row['markets']:
             info = _supply_scan(mk, row['freq'], row['src'])
             entry['markets'].append(dict(market=mk, **info))
-            if info['last_date'] != exp:
+            # 「缺」= 最新落盘早于应到会话（容差行允许比昨日旧，但不能早于容差下限）
+            if (info['last_date'] or '') < exp:
                 missing.append(mk)
+        # 该源在本项目近两月从未落盘 → 灰色「未接入」（新建项目/开源用户只接了部分源），不算缺货
+        if len(missing) == len(row['markets']) and all(m['last_date'] is None for m in entry['markets']):
+            entry['status'] = 'nodata'
+            entry['missing'] = missing
+            rows.append(entry)
+            continue
         if not missing:
-            entry['status'] = 'ok'
-            n_ok += 1
+            # 容差行：在容差内但落后于昨日会话 → 黄色「滞后」（源常态），不算正常也不算缺货
+            strict = exp if row['group'] in ('cn', 'cn_late') \
+                else _supply_prev_trading(today, row['calendar'])
+            if row.get('back', 1) > 1 and min(m['last_date'] for m in entry['markets']) < strict:
+                entry['status'] = 'lagging'
+                n_lag += 1
+            else:
+                entry['status'] = 'ok'
+                n_ok += 1
         elif now_hm < row['deadline']:
             entry['status'] = 'pending'
             entry['missing'] = missing
@@ -2373,8 +2397,10 @@ def data_sources():
             entry['has_token'] = has_token
         rows.append(entry)
 
-    out = {'generated_at': time.strftime('%F %T'), 'trade_date': today,
-           'summary': {'ok': n_ok, 'pending': n_pending, 'late': n_late},
+    # 项目尚无任何行情落盘（新建项目/开源用户未接数据）：给 empty 标志，前端显示引导而非满屏红
+    empty = not any(m.get('last_date') for r in rows for m in r['markets'])
+    out = {'generated_at': time.strftime('%F %T'), 'trade_date': today, 'empty': empty,
+           'summary': {'ok': n_ok, 'pending': n_pending, 'late': n_late, 'lagging': n_lag},
            'rows': rows}
     _SUPPLY_CACHE['ts'] = now
     _SUPPLY_CACHE['data'] = out

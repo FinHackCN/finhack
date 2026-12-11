@@ -2055,7 +2055,10 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
       <span v-if="supply&&supply.generated_at" class="text-[10px] text-muted tabular">更新于 {{supply.generated_at}}（缓存 2 分钟）</span>
       <button class="btn btn-ghost !py-1 !px-2.5 text-xs" @click="loadSupply()" :disabled="supplyLoading"><i data-lucide="refresh-cw" style="width:12px;height:12px"></i> 刷新</button>
     </div>
-    <div v-if="supply" class="overflow-auto">
+    <div v-if="supply&&supply.empty" class="text-center text-secondary text-sm py-5 mb-2" style="background:rgba(59,130,246,.04);border:1px dashed rgba(59,130,246,.3);border-radius:8px">
+      这个项目还没有任何行情落盘——先在下方「数据采集」跑一次 tushare 增量采集；没有 token 可按《数据源接入规范》接入免费源或自己的 DataCenter。各源到货后会在这里逐一变成「正常」。
+    </div>
+    <div v-else-if="supply" class="overflow-auto">
       <table class="dt">
         <thead><tr>
           <th class="!cursor-default">源</th><th class="!cursor-default">供给</th>
@@ -2069,11 +2072,10 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
             <td class="text-xs tnum whitespace-nowrap">{{fmtSession(r.expected_date)}} <span class="text-muted text-[10px]">≤{{r.deadline}}</span></td>
             <td class="text-xs tnum whitespace-nowrap">{{supplyLast(r)}}</td>
             <td class="whitespace-nowrap"><span class="pill" :class="supplyPill(r)" :title="supplyStatusTip(r)" style="text-transform:none">{{supplyStatus(r)}}</span>
-              <span v-if="r.missing&&r.missing.length" class="text-[10px] text-down ml-1 cursor-help" :title="'缺: '+r.missing.join(' ')">缺{{r.missing.length}}市场</span></td>
+              <span v-if="r.missing&&r.missing.length&&r.status!=='nodata'" class="text-[10px] text-down ml-1 cursor-help" :title="'缺: '+r.missing.join(' ')">缺{{r.missing.length}}市场</span></td>
             <td class="whitespace-nowrap">
               <button v-if="r.task" class="btn btn-ghost !py-0.5 !px-2 text-[11px]" @click="goCronTask(r.task)" title="去定时任务页定位该源对应的任务">任务 ›</button>
-              <span v-else-if="r.group==='cn'" class="text-[10px] text-muted" title="外部采集机推送，服务端只收不发">外部推送</span>
-              <span v-else class="text-[10px] text-muted">—</span>
+              <span v-else class="text-[10px] text-muted" title="外部采集机推送，服务端只收不发；没到货请到采集机检查">外部推送</span>
             </td>
           </tr>
         </tbody>
@@ -4295,17 +4297,21 @@ function supplyLast(r){
   const ms=r.markets||[];if(!ms.length)return '—';
   const min=ms.reduce((a,b)=>((a.last_date||'')<=(b.last_date||'')?a:b));
   const max=ms.reduce((a,b)=>((a.last_date||'')>=(b.last_date||'')?a:b));
-  const ok=ms.filter(m=>m.last_date===r.expected_date).length;
+  const ok=ms.filter(m=>(m.last_date||'')>=r.expected_date).length;
   let s=fmtSession(min.last_date);
   if(min.last_date!==max.last_date)s+='~'+fmtSession(max.last_date);
-  if(ok<ms.length)s+=` · ${ok}/${ms.length} 齐`;
+  if(ok<ms.length&&r.status!=='lagging'&&r.status!=='nodata')s+=` · ${ok}/${ms.length} 齐`;
   const mt=ms.map(m=>m.mtime).filter(Boolean).sort().pop();
   if(mt)s+=' · '+mt;
   return s;
 }
-const supplyStatus=r=>({ok:'正常',pending:'待到',late:'缺货',holiday:'休市'})[r.status]||r.status;
-const supplyPill=r=>({ok:'pill-up',pending:'pill-warn',late:'pill-down'})[r.status]||'';
-const supplyStatusTip=r=>r.status==='late'?('缺: '+(r.missing||[]).join('，')+'（17:50 到货检查任务会飞书告警）'):(r.status==='pending'?('未到应到截止 '+r.deadline):(r.note||'休市'));
+const supplyStatus=r=>({ok:'正常',pending:'待到',late:'缺货',holiday:'休市',lagging:'滞后',nodata:'未接入'})[r.status]||r.status;
+const supplyPill=r=>({ok:'pill-up',pending:'pill-warn',late:'pill-down',lagging:'pill-warn'})[r.status]||'';
+const supplyStatusTip=r=>r.status==='late'?('缺: '+(r.missing||[]).join('，')+'（已过应到截止，到货检查任务会飞书告警）')
+  :(r.status==='pending'?('未到应到截止 '+r.deadline)
+  :(r.status==='nodata'?'本项目近两个月没有这个源的任何落盘：未接入，或已停用超过两个月'
+  :(r.status==='lagging'?('源常态滞后：最新 '+supplyLast(r)+'（容差内，仅提示不告警）')
+  :(r.note||'休市'))));
 async function runCollectorAction(action){
   const body={action};
   if(action==='run'||action==='fix'){
