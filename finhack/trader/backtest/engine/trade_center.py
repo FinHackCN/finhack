@@ -1856,9 +1856,25 @@ class TradeCenter:
                     Log.logger.debug(f"公司行为已处理，跳过: {symbol} {action_type} {ex_date}")
                     return
 
+            # 【F4 修复 2026-12-12】配股（rights）：回测不处理——视为放弃认购。显式告知，
+            # 且不计入防重复集合（原实现落入下方 gate 却无处理分支：既不处理、无日志，
+            # 还被标「已处理」）。
+            if action_type == 'rights':
+                if symbol in self.positions:
+                    data = event.data if (hasattr(event, 'data') and event.data) else event
+                    ratio = (data.get('rights_ratio', 0) if hasattr(data, 'get')
+                             else getattr(data, 'rights_ratio', 0))
+                    price = (data.get('rights_price', 0) if hasattr(data, 'get')
+                             else getattr(data, 'rights_price', 0))
+                    Log.logger.info(
+                        f"[公司行为] {symbol} 配股不处理（回测视为放弃认购）: "
+                        f"每10股配{float(ratio or 0) * 10:.0f}股 配股价{float(price or 0):.2f} "
+                        f"除权除息日{ex_date or '--'}")
+                return
+
             # 处理除权除息（gate 须含 dividend_bonus：混合事件——2026-10-30
             # v17 实锤，内层 elif 分派已补但外层 gate 漏放行曾致静默跳过）
-            if action_type in ['dividend', 'bonus', 'split', 'rights', 'dividend_bonus']:
+            if action_type in ['dividend', 'bonus', 'split', 'dividend_bonus']:
                 if symbol not in self.positions:
                     return
 
