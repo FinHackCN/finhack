@@ -67,6 +67,34 @@ def _match_quote_symbols(quote_df: pd.DataFrame, symbols_list: List[str]) -> Dic
     return market_data
 
 
+def _consume_lots_fifo(buy_dates, volume):
+    """按成交量先进先出消费买入批次台账。
+
+    平今/平昨拆分计费（F9，_close_today_volume）与卖出消费（_update_position_sync）
+    共用同一套顺序：旧批次先平。卖出量超过台账总量时台账清空（超出部分视为台账外
+    的存量，如送股/拆股等未入账份额）。
+
+    Args:
+        buy_dates: [(buy_time, buy_volume), ...]，按买入时间先后排列
+        volume: 本次卖出量
+
+    Returns:
+        tuple: (remaining_lots, closed_lots) —— 剩余批次 / 各批被平掉的量
+            [(buy_time, closed_volume), ...]
+    """
+    remaining, closed = [], []
+    sell_remaining = float(volume)
+    for buy_time, buy_volume in buy_dates:
+        if sell_remaining <= 0:
+            remaining.append((buy_time, buy_volume))
+        elif sell_remaining >= buy_volume:
+            sell_remaining -= buy_volume
+            closed.append((buy_time, buy_volume))
+        else:
+            closed.append((buy_time, sell_remaining))
+            remaining.append((buy_time, buy_volume - sell_remaining))
+            sell_remaining = 0
+    return remaining, closed
 
 
 class TradeCenter:
@@ -770,65 +798,93 @@ class TradeCenter:
                 return 0
         return 0
 
-    def _calculate_commission(self, amount: float, side: Side, symbol: str = None) -> float:
+    def _calculate_commission(self, amount: float, side: Side, symbol: str = None,
+                              volume: float = None) -> float:
         """计算手续费
 
         Args:
             amount: 成交金额
             side: 交易方向
-            symbol: 交易标的（用于判断是否为平今）
+            symbol: 交易标的（用于平今/平昨拆分）
+            volume: 本次成交数量（平今/平昨拆分需要；缺省则整单按平昨费率）
 
         Returns:
-            float: 手续费金额
+            float: 手续费金额（不低于 min_commission）
+
+        F9（2026-12-12）平今/平昨按成交量拆分计费：
+        - 原 _is_close_today「持仓里任一笔当日买入即整单按平今费率」——分批建仓后部分
+          平仓，历史仓位被多算平今费率（股指平今/平昨差 ~10 倍）；
+        - 且 T+0 市场（期货/crypto）从不记买入批次，平今判定恒 False（平今费率从未生效）；
+        - 平今费率未配置（None/0；conf 与 OrderCost 默认即 0）→ 按平昨费率计。T+0 批次
+          台账生效后若仍把 0 当「零费率」，期货/crypto 当日回转会只收最低佣金
+          （crypto 最低佣金 0 → 整笔免佣）。显式配置 >0 且 ≠ 平昨费率才启用拆分；
+        - 不拆分时保持单次乘法（与历史结果逐位一致——两段相加会引入浮点尾差）。
         """
+        settings = self.context['settings']
         if side in (Side.BUY, Side.SHORT_OPEN):
-            commission_rate = self.context['settings'].get('open_commission', 0.0003)
+            commission_rate = settings.get('open_commission', 0.0003)
+            today_amount = 0.0
         else:
-            # 判断是否为平今（期货T+0：当日开仓当日平仓）
-            is_close_today = self._is_close_today(symbol, side)
-            if is_close_today:
-                close_today_rate = self.context['settings'].get('close_today_commission', None)
-                if close_today_rate is not None:
-                    commission_rate = close_today_rate
-                else:
-                    commission_rate = self.context['settings'].get('close_commission', 0.0003)
-            else:
-                commission_rate = self.context['settings'].get('close_commission', 0.0003)
+            commission_rate = settings.get('close_commission', 0.0003)
+            today_rate = settings.get('close_today_commission', None)
+            today_vol = self._close_today_volume(symbol, side, volume) if volume else 0.0
+            today_amount = amount * (today_vol / volume) if (
+                today_vol > 0 and today_rate and today_rate > 0
+                and today_rate != commission_rate) else 0.0
 
         commission = amount * commission_rate
-        min_commission = self.context['settings'].get('min_commission', 5.0)
+        if today_amount:
+            commission += today_amount * (today_rate - commission_rate)
+        min_commission = settings.get('min_commission', 5.0)
 
         return max(commission, min_commission)
 
-    def _is_close_today(self, symbol: str, side: Side) -> bool:
-        """判断是否为平今操作（当日开仓当日平仓）
+    def _close_today_volume(self, symbol: str, side: Side, volume: float = None) -> float:
+        """本次平仓量中属于「当日开仓」（平今）的部分——与卖出时的 FIFO 消费同序。
 
         Args:
             symbol: 交易标的
-            side: 交易方向
+            side: 交易方向（SELL / SHORT_CLOSE）
+            volume: 本次平仓量；None = 按持仓全平计（兼容旧 _is_close_today 调用）
 
         Returns:
-            bool: 是否为平今
+            float: 平今量（0 = 本次不触及今仓 / 无持仓 / 无批次台账）
         """
         if side not in (Side.SELL, Side.SHORT_CLOSE):
-            return False
-
+            return 0.0
         current_time = self.context.get('current_dt')
         if not current_time:
-            return False
+            return 0.0
 
-        # 检查持仓的买入日期
         pos_key = symbol
         if side == Side.SHORT_CLOSE:
             pos_key = f"{symbol}{SHORT_POSITION_SUFFIX}"
 
         position = self.positions.get(pos_key)
-        if position and hasattr(position, 'buy_dates') and position.buy_dates:
-            for buy_time, buy_volume in position.buy_dates:
-                if buy_time.date() == current_time.date():
-                    return True
+        if position is None:
+            return 0.0
+        if volume is None:
+            volume = position.volume
+        if not volume or volume <= 0:
+            return 0.0
 
-        return False
+        if side == Side.SELL and self._is_t_plus_one(symbol):
+            # T+1：台账只含当日买入的冻结批次（盘前已把昨日及之前的批次移入 available），
+            # 卖出先消耗已解冻份额，超出可用部分才动到今仓——与消费逻辑同序。
+            frozen = max(position.volume - position.available_volume, 0.0)
+            return float(min(max(volume - position.available_volume, 0.0), volume, frozen))
+
+        # T+0（及空头）：完整批次台账，FIFO 先平旧仓后平今仓
+        lots = list(getattr(position, 'buy_dates', None) or [])
+        if not lots:
+            return 0.0
+        today = current_time.date()
+        _, closed = _consume_lots_fifo(lots, volume)
+        return float(sum(cv for bt, cv in closed if bt.date() == today))
+
+    def _is_close_today(self, symbol: str, side: Side) -> bool:
+        """持仓全平是否会触及当日开仓批次（兼容旧调用；按成交量拆分见 _close_today_volume）"""
+        return self._close_today_volume(symbol, side, None) > 0
 
     def _calculate_tax(self, amount: float, side: Side) -> float:
         """计算税费"""
@@ -1321,11 +1377,14 @@ class TradeCenter:
             fill_amount = fill_volume * fill_price
 
             # 计算费用（保证金市场需按合约价值计算手续费）
+            # 【F9 2026-12-12】传成交数量：平今/平昨按成交量 FIFO 拆分计费
             if self._uses_margin():
                 contract_value = self._get_futures_contract_value(order.symbol, fill_volume, fill_price)
-                commission = self._calculate_commission(contract_value, order.side, order.symbol)
+                commission = self._calculate_commission(contract_value, order.side, order.symbol,
+                                                        volume=fill_volume)
             else:
-                commission = self._calculate_commission(fill_amount, order.side, order.symbol)
+                commission = self._calculate_commission(fill_amount, order.side, order.symbol,
+                                                        volume=fill_volume)
             tax = self._calculate_tax(fill_amount, order.side)
             total_cost = commission + tax
 
@@ -1397,7 +1456,8 @@ class TradeCenter:
                             fill_volume = available_volume
                             # 重新计算缩减后的成交金额和手续费
                             contract_value = self._get_futures_contract_value(order.symbol, fill_volume, fill_price)
-                            commission = self._calculate_commission(contract_value, order.side, order.symbol)
+                            commission = self._calculate_commission(contract_value, order.side, order.symbol,
+                                                                    volume=fill_volume)
                             total_cost = commission + self._calculate_tax(fill_volume * fill_price, order.side)
                             Log.logger.info(f"[{time_str}] 持仓不足，缩减卖出量: {order.symbol} "
                                            f"申请{original_volume}手 → 实际{fill_volume}手")
@@ -1554,12 +1614,17 @@ class TradeCenter:
 
                 position.volume += trade.volume
 
+                # 买入批次台账（F9 2026-12-12）：所有市场都记——平今/平昨拆分计费的依据。
+                #   T+1 市场：台账 = 当日买入的冻结批次（盘前解冻时移出，见
+                #     BacktestEngine._handle_before_market_sync）；
+                #   T+0 市场（期货/crypto/转债）：完整批次台账，卖出 FIFO 消费——
+                #     此前 T+0 从不记台账，平今判定恒 False（平今费率从未生效）。
+                if not hasattr(position, 'buy_dates'):
+                    position.buy_dates = []
+                position.buy_dates.append((self.context.get('current_dt'), trade.volume))
+
                 # T+1规则：根据市场adapter和具体代码判断
                 if self._is_t_plus_one(symbol):
-                    if not hasattr(position, 'buy_dates'):
-                        position.buy_dates = []
-                    current_time = self.context.get('current_dt')
-                    position.buy_dates.append((current_time, trade.volume))
                     if old_volume == 0:
                         position.available_volume = 0
                 else:
@@ -1578,29 +1643,29 @@ class TradeCenter:
 
                 position.volume -= trade.volume
 
-                # T+1: 卖出时同步消费buy_dates（FIFO），防止available_volume损坏
+                # 卖出时同步消费买入批次台账（FIFO），防止 available_volume 损坏
+                #   T+1 市场：台账只含当日买入的冻结批次——先消费已解冻(available)的
+                #     份额，剩余才从冻结批次里消费；
+                #   T+0 市场（期货/crypto/转债）：全仓可用，台账是完整批次记录，
+                #     直接 FIFO 消费（先平旧仓后平今仓）。【F9 2026-12-12】此前 T+0
+                #     走「先扣 available」分支后 sell_remaining 恒为 0，台账从不消费。
                 if hasattr(position, 'buy_dates') and position.buy_dates:
-                    sell_remaining = trade.volume
-                    # 先从已解冻(available)的份额中消费
-                    if sell_remaining <= position.available_volume:
-                        position.available_volume -= sell_remaining
-                        sell_remaining = 0
-                    else:
-                        sell_remaining -= position.available_volume
-                        position.available_volume = 0
+                    if self._is_t_plus_one(symbol):
+                        sell_remaining = trade.volume
+                        # 先从已解冻(available)的份额中消费
+                        if sell_remaining <= position.available_volume:
+                            position.available_volume -= sell_remaining
+                            sell_remaining = 0
+                        else:
+                            sell_remaining -= position.available_volume
+                            position.available_volume = 0
 
-                    # 剩余从冻结的buy_dates中消费（FIFO）
-                    if sell_remaining > 0:
-                        remaining_buy_dates = []
-                        for buy_time, buy_volume in position.buy_dates:
-                            if sell_remaining <= 0:
-                                remaining_buy_dates.append((buy_time, buy_volume))
-                            elif sell_remaining >= buy_volume:
-                                sell_remaining -= buy_volume
-                            else:
-                                remaining_buy_dates.append((buy_time, buy_volume - sell_remaining))
-                                sell_remaining = 0
-                        position.buy_dates = remaining_buy_dates
+                        # 剩余从冻结的buy_dates中消费（FIFO）
+                        if sell_remaining > 0:
+                            position.buy_dates, _ = _consume_lots_fifo(position.buy_dates, sell_remaining)
+                    else:
+                        position.available_volume -= trade.volume
+                        position.buy_dates, _ = _consume_lots_fifo(position.buy_dates, trade.volume)
                 else:
                     position.available_volume -= trade.volume
 
@@ -1647,6 +1712,10 @@ class TradeCenter:
                 position.volume += trade.volume
                 # 期货/加密货币T+0，立即可用
                 position.available_volume += trade.volume
+                # 批次台账（F9 2026-12-12）：空头开仓同样记账，平空时 FIFO 拆分平今/平昨
+                if not hasattr(position, 'buy_dates'):
+                    position.buy_dates = []
+                position.buy_dates.append((self.context.get('current_dt'), trade.volume))
 
                 if position.volume > 0:
                     position.cost_price = (old_cost + new_cost) / position.volume
@@ -1659,6 +1728,9 @@ class TradeCenter:
 
                 position.volume -= trade.volume
                 position.available_volume -= trade.volume
+                # 批次台账 FIFO 消费（F9 2026-12-12）
+                if getattr(position, 'buy_dates', None):
+                    position.buy_dates, _ = _consume_lots_fifo(position.buy_dates, trade.volume)
 
                 Log.logger.debug(f"[平空] {symbol}: volume -> {position.volume}, cost_price={position.cost_price:.4f}")
 
