@@ -2496,28 +2496,27 @@ class DataInterface:
         if not fields or not isinstance(df.index, pd.MultiIndex) or 'code' not in df.index.names:
             return df
         try:
+            # 先按帧里的标的筛复权因子表（isin 比对整张表排序 / 分组便宜得多——整表上千万行）
             adj = self.get_adj_factors(market=market, codes=None, start_date=None, end_date=None, use_cache=True)
+            adj = adj[adj['code'].isin(df.index.get_level_values('code').unique())]
             if adj.empty:
                 return df
             grouped = adj.groupby('code', sort=False)['adj_factor']
-            first, last, count = grouped.first(), grouped.last(), grouped.count()
+            first, last = grouped.first(), grouped.last()
             a = pd.DataFrame({'code': adj['code'].to_numpy(),
                               'time': pd.to_datetime(adj['date'].astype(str), format='%Y%m%d'),
                               'adj_factor': adj['adj_factor'].to_numpy()}).sort_values('time', kind='stable')
             left = df.reset_index().sort_values('time', kind='stable')
             m = pd.merge_asof(left, a, on='time', by='code', direction='backward')
-            code = m['code']
-            anchor = (code.map(last) if adj_type == 'front' else code.map(first)).astype(float)
-            has = (code.map(count).fillna(0) > 0).to_numpy()
-            m['_ratio'] = (m['adj_factor'] / anchor).to_numpy()
-            m.loc[~has, '_ratio'] = 1.0
-            m = m.set_index(['time', 'code']).reindex(df.index)
-            ratio = m['_ratio'].to_numpy()
+            m = m.set_index(['time', 'code']).reindex(df.index)          # 回到原来的行序
+            anchor = (m['code'].map(last) if adj_type == 'front' else m['code'].map(first)).astype(float).to_numpy()
+            factor = m['adj_factor'].to_numpy(dtype=float)
+            ok = ~np.isnan(factor) & ~np.isnan(anchor)                      # 该标的有因子、且这一行对得上因子
             out = df.copy()
             for f in fields:
                 v = m[f].to_numpy()
-                # 与逐标的版一致：它用 DataFrame.update 回写，update 不覆盖 NaN——因子对不上的行（首个因子日之前）保持原价
-                out[f] = np.where(np.isnan(ratio), v, v * ratio)
+                # 与逐标的版一致（连运算顺序都一样）：它用 DataFrame.update 回写，update 不覆盖 NaN——对不上因子的行保持原价
+                out[f] = np.where(ok, v * factor / anchor, v)
             return out
         except Exception as e:
             logger.warning(f"应用复权（整表版）失败: {e}，改用逐标的版")

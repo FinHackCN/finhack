@@ -58,7 +58,9 @@ def embellish(di, df, market, freq):
         df['vwap'] = df['amount'] / df['volume'].replace(0, np.nan) * VWAP_SCALE.get(market, 1.0)
     if ADJ != 'none' and 'close' in df.columns:
         raw = df.copy()
-        _adj = getattr(di, '_apply_adjustment_fast', None) or di._apply_adjustment     # 【B66】整表版（算法相同）；没有就退回逐标的版
+        # 【B66】标的多的帧走整表版（算法相同；全市场从 7 分钟到几十秒），没有这个方法、或标的很少（factor init 是一只一只算的）就走逐标的版
+        _fast = getattr(di, '_apply_adjustment_fast', None)
+        _adj = (_fast if (_fast is not None and df.index.get_level_values('code').nunique() >= 30) else di._apply_adjustment)
         df = _adj(df, market, ADJ)
         if market in ('cn_stock', 'cn_fund'):
             hfq = _adj(raw, market, 'back')
