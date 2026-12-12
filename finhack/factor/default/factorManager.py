@@ -300,6 +300,90 @@ class factorManager:
             return False
 
     @staticmethod
+    def skipDisabled():
+        """环境变量 FINHACK_FACTOR_FORCE=1（true / yes / on 也算）→ True：跳过一切「已存在 / 已最新就跳过」的判断，全部重算。
+
+        【2026-12-12 走查 B59】指标引擎与 alpha 引擎对最后一个时间区间原来不管存不存在都要重算，
+        同一个项目当天再跑一次，时间全花在这上面；现在改成「库里的 pkl 已经不旧于它们的输入字段」才跳过。
+        但日期判断看不出「算法变了」：改了指标 / 公式的写法、换了复权口径之后，库里的 pkl 按日期看仍是
+        最新的。以前想强制重算只能删文件，现在多一个开关：
+            FINHACK_FACTOR_FORCE=1 finhack factor run task_list=all
+        """
+        return os.environ.get('FINHACK_FACTOR_FORCE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @staticmethod
+    def factorFilesUpToDate(names, input_fields, market='cn_stock', freq='1d', start_date='', end_date='',
+                            sample=12, code_list=None):
+        """names（同一个计算组一次写出的指标 / 公式因子）在 [start_date, end_date] 的每一年是不是都已经「不旧于」输入字段。
+
+        【2026-12-12 走查 B59】最后一个时间区间原来总是重算。这里按年份判断能不能跳过：
+          · 年份目录在；逐个标的目录看——输入字段齐全（{字段}.pkl 或 {字段}_0.pkl）的标的，names 的 pkl 必须都在
+            （有输入却没有产出 = 没算完，不算最新）；
+          · 再抽前 sample 只「输入齐全」的标的，读 pkl 比日期：names 里最早的最后一天不早于输入里最晚的最后一天
+            （给了 code_list 就按它抽）；
+          · 一个能抽的标的都没有（没有输入字段 / 年份目录是空的……）→ 不算最新，照原来的方式算。
+        任何一步取不到、读不出、日期写法不对都返回 False。只读 pkl，不写任何东西。"""
+        try:
+            sd, ed = str(start_date or ''), str(end_date or '')
+            if not (len(sd) == 8 and sd.isdigit()) or not (len(ed) == 8 and ed.isdigit()):
+                return False
+            names = [str(n) for n in (names or []) if str(n)]
+            fields = sorted({str(f) for f in (input_fields or []) if str(f)})
+            if not names or not fields:
+                return False
+
+            def _pick(d, x):
+                a = os.path.join(d, x + '.pkl')
+                if os.path.isfile(a):
+                    return a
+                b = os.path.join(d, x + '_0.pkl')
+                return b if os.path.isfile(b) else None
+
+            def _last(p):
+                s = pd.read_pickle(p)
+                idx = s.index if isinstance(s, (pd.Series, pd.DataFrame)) else pd.Index(list(range(len(s))))
+                return pd.to_datetime(pd.Series(list(idx))).max().date()
+
+            for y in range(int(sd[:4]), int(ed[:4]) + 1):
+                yd = os.path.join(str(DATA_DIR), 'factors', 'matrix', market, freq, str(y))
+                if not os.path.isdir(yd):
+                    return False
+                if code_list:
+                    codes = list(code_list)
+                else:
+                    codes = sorted(c for c in os.listdir(yd) if os.path.isdir(os.path.join(yd, c)))
+                checked, have_input = 0, False
+                # 第一遍：抽前 sample 只「输入齐全」的标的比日期（不最新就立刻返回，不必扫完）
+                for code in codes:
+                    d = os.path.join(yd, str(code))
+                    if not os.path.isdir(d):
+                        continue
+                    ins = [_pick(d, f) for f in fields]
+                    if any(p is None for p in ins):
+                        continue
+                    outs = [_pick(d, n) for n in names]
+                    if any(p is None for p in outs):
+                        return False
+                    have_input = True
+                    if checked >= sample:
+                        continue
+                    checked += 1
+                    if min(_last(p) for p in outs) < max(_last(p) for p in ins):
+                        return False
+                if not have_input:
+                    return False
+                # 第二遍：其余标的只看「有输入就必须有产出」
+                for code in codes:
+                    d = os.path.join(yd, str(code))
+                    if not os.path.isdir(d):
+                        continue
+                    if all(_pick(d, f) is not None for f in fields) and any(_pick(d, n) is None for n in names):
+                        return False
+            return True
+        except Exception:  # noqa: BLE001 —— 判断不了就按「不是最新」处理，照原来的方式算
+            return False
+
+    @staticmethod
     def saveFactors(df_factors, factor_list, market, freq, max_workers=8, buffer_size=50):
         """
         保存因子数据到存储系统

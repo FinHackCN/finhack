@@ -52,7 +52,8 @@ class indicatorEngine():
         codes = code_list
         if not codes:
             try:
-                codes = di.get_stock_list(market=market, use_cache=False)['code'].tolist()
+                codes = [c for c in di.get_stock_list(market=market, use_cache=False)['code'].tolist()
+                         if isinstance(c, str) and c.strip()]
             except Exception:
                 codes = None
         vs, ascale = indicatorEngine.UNIT_SCALE.get((market, freq), (1.0, 1.0))
@@ -470,7 +471,7 @@ class indicatorEngine():
         for parallel_group in parallel_groups:
             # 【2026-12-12 走查 B52】虚拟基础字段组那一层（close_0 / high_0 / …）：请求的区间内已经是最新就整层跳过，
             # 不再每次把全市场行情加载一遍；缺字段或 pkl 落后于行情（每天第一次运行、新项目……）照原来的方式算。
-            if (start_date and parallel_group
+            if (start_date and parallel_group and not factorManager.skipDisabled()
                     and all(graph[i]['is_base_field'] for i in [x for g in parallel_group for x in g])
                     and factorManager.baseFieldsUpToDate([x for g in parallel_group for x in g], market, freq, start_date, end_date)):
                 _names = sorted({str(x).rsplit('_', 1)[0] for x in [i for g in parallel_group for i in g]})
@@ -680,7 +681,11 @@ class indicatorEngine():
                 is_last_range = (i == len(time_ranges) - 1)
                 
                 # 如果不是最后一个区间，检查因子是否已存在
-                if not is_last_range:
+                # 【2026-12-12 走查 B59】最后一个区间原来不管存不存在都要重算（「可能来了新数据」）；
+                # 现在库里的 pkl 已经不旧于输入字段时也跳过：同一个项目当天再跑一次不再白算一遍，
+                # 非交易日（行情没有新 bar）的日更任务也不再整批重写。按需计算（save=False）永不跳过；
+                # FINHACK_FACTOR_FORCE=1 时两个区间的跳过都关闭（见 factorManager.skipDisabled）。
+                if not is_last_range and not factorManager.skipDisabled():
                     should_skip = True
                     for _need in indicator_list:
                         factor_info = factorManager.inspectFactor(_need, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True)
@@ -694,6 +699,11 @@ class indicatorEngine():
                     if should_skip:
                         Log.logger.info(f"时间区间 {range_start} - {range_end} 的所有因子已存在，跳过计算")
                         continue
+                elif (save and referenced_fields and not factorManager.skipDisabled()
+                      and factorManager.factorFilesUpToDate(indicator_list, referenced_fields, market, freq,
+                                                            range_start, range_end, code_list=code_list)):
+                    Log.logger.info(f"时间区间 {range_start} - {range_end} 的指标 {indicator_list} 已不旧于输入字段，跳过计算")
+                    continue
                 
                 # 加载该时间区间的依赖字段数据
                 # 根据频率调整起始日期，确保有足够的历史数据用于计算

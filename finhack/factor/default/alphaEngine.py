@@ -984,7 +984,10 @@ class alphaEngine():
                 is_last_range = (i == len(time_ranges) - 1)
                     
                 # 如果不是最后一个区间，检查因子是否已存在
-                if not is_last_range:
+                # 【2026-12-12 走查 B59】最后一个区间原来不管存不存在都要重算：纯公式清单当天第二次运行，
+                # 60 多秒全花在最后一个区间的重算上。现在库里的 pkl 已经不旧于公式依赖的字段时也跳过；
+                # FINHACK_FACTOR_FORCE=1 时两个区间的跳过都关闭（见 factorManager.skipDisabled）。
+                if not is_last_range and not factorManager.skipDisabled():
                     should_skip = True
                     factor_info = factorManager.inspectFactor(alpha_name, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True)
                     if not factor_info["exists"]:
@@ -996,6 +999,11 @@ class alphaEngine():
                     if should_skip:
                         Log.logger.info(f"时间区间 {range_start} - {range_end} 的Alpha因子已存在，跳过计算")
                         continue
+                elif (not factorManager.skipDisabled()
+                      and factorManager.factorFilesUpToDate([alpha_name], [s.replace('$', '', 1) for s in col_list],
+                                                            market, freq, range_start, range_end, code_list=code_list)):
+                    Log.logger.info(f"时间区间 {range_start} - {range_end} 的Alpha因子 {alpha_name} 已不旧于依赖字段，跳过计算")
+                    continue
                     
                 # 加载该时间区间的依赖字段数据
                 # 根据频率调整起始日期，确保有足够的历史数据用于计算

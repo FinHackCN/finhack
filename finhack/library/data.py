@@ -1679,6 +1679,7 @@ class DataInterface:
         
         if isinstance(codes, str):
             codes = [codes]
+        codes = self.clean_codes(codes) if codes else codes      # 【B61】显式传入的代码里混着 None / NaN 时，下面 sorted() 就会炸
         
         # 生成缓存键
         cache_key = self._generate_cache_key(
@@ -1793,11 +1794,11 @@ class DataInterface:
         all_factor_data = []
 
         # 确定要加载的股票代码
-        target_codes = codes
+        target_codes = self.clean_codes(codes) if codes else codes
         if target_codes is None:
             stock_list_df = self.get_stock_list(market=market)
             if not stock_list_df.empty:
-                target_codes = stock_list_df['code'].tolist()
+                target_codes = self.clean_codes(stock_list_df['code'].tolist())
             else:
                 logger.warning(f"无法获取市场 {market} 的股票列表，因子加载受限")
                 return pd.DataFrame()
@@ -1899,10 +1900,10 @@ class DataInterface:
         start_year = start_dt.year
         end_year = end_dt.year
 
-        target_codes = codes
+        target_codes = self.clean_codes(codes) if codes else codes
         if target_codes is None:
             sl = self.get_stock_list(market=market)
-            target_codes = sl['code'].tolist() if (sl is not None and not sl.empty) else []
+            target_codes = self.clean_codes(sl['code'].tolist()) if (sl is not None and not sl.empty) else []
         if not target_codes:
             return
 
@@ -2007,6 +2008,28 @@ class DataInterface:
     
     # ==================== 参考数据接口 ====================
     
+    @staticmethod
+    def clean_codes(codes):
+        """把标的代码清成「非空字符串」列表：None / NaN / 空串 / 纯空白一律丢掉，其它类型转成字符串并去掉首尾空白。
+
+        【2026-12-12 走查 B61】生产项目的 us_stock 合并清单里有 1 行代码为空（pandas 读成 NaN）：
+        _load_matrix_factors 拿它去拼路径，整次加载抛 TypeError 返回空表；回退到 get_klines 时，
+        与它同一批（200 只）的标的整批比较失败——那一批标的的指标每晚漏更新，日志里每天 100 多条
+        ERROR / WARNING。清单是数据，框架不该假设它没有脏行。"""
+        out, dropped = [], 0
+        for c in (codes if codes is not None else []):
+            if c is None or (isinstance(c, float) and c != c):
+                dropped += 1
+                continue
+            s = str(c).strip()
+            if not s or s.lower() in ('nan', 'none'):
+                dropped += 1
+                continue
+            out.append(s)
+        if dropped:
+            logger.warning(f"标的有 {dropped} 个代码为空（None / NaN / 空串），已忽略")
+        return out
+
     def get_stock_list(self, market: str = 'cn_stock', use_cache: bool = True) -> pd.DataFrame:
         """获取股票列表"""
         cache_key = f"stock_list_{market}"
@@ -2040,6 +2063,12 @@ class DataInterface:
 
         if os.path.exists(list_file):
             stock_list = pd.read_csv(list_file)
+            if 'code' in stock_list.columns:
+                # 【2026-12-12 走查 B61】代码列为空的行丢掉（pandas 读成 NaN，后面拼路径 / 比较都会出错）
+                _ok = stock_list['code'].map(lambda x: isinstance(x, str) and bool(x.strip()))
+                if not _ok.all():
+                    logger.warning(f"股票列表 {os.path.basename(list_file)} 里有 {int((~_ok).sum())} 行代码为空，已忽略")
+                    stock_list = stock_list[_ok]
             
             if use_cache:
                 self.metadata_cache.put(cache_key, stock_list)
