@@ -128,7 +128,8 @@ class TestTemplateIndicatorLibrary:
                     except SyntaxError as e:
                         bad.append('%s 编译失败：%s' % (_rel(p), e))
                 bad += ['%s 出现 %s' % (_rel(p), a) for a in AUTHOR_PATHS if a in text.lower()]
-        for d, _, fs in os.walk(LST):
+        for d, dirs, fs in os.walk(LST):
+            dirs[:] = [x for x in dirs if x != '__pycache__']      # 包被 import 过就会有 pyc，不是清单
             for f in fs:
                 text = open(os.path.join(d, f), encoding='utf-8').read().lower()
                 bad += ['%s 出现 %s' % (_rel(os.path.join(d, f)), a) for a in AUTHOR_PATHS if a in text]
@@ -142,9 +143,10 @@ class TestTemplateIndicatorLibrary:
 
     def test_unimplementable_entries_are_not_shipped(self):
         """index：生产清单里有、指标库里没有实现（生产也算不出来）；模板不带。"""
-        for d, _, fs in os.walk(LST):
+        for d, dirs, fs in os.walk(LST):
+            dirs[:] = [x for x in dirs if x != '__pycache__']      # 包被 import 过就会有 pyc，不是清单
             for f in fs:
-                if f.endswith('.py'):
+                if f.endswith('.py') or f.endswith('.pyc'):
                     continue
                 names = {l.strip() for l in open(os.path.join(d, f), encoding='utf-8')}
                 assert 'index' not in names, _rel(os.path.join(d, f))
