@@ -299,6 +299,9 @@ class TushareSaver:
                 Log.logger.warning(f"表 {table_name} 没有数据")
                 return False
             
+            # 【走查 B72 2026-12-13】库是逐日追加的，同一天重采 / 检查点恢复会留下重复行；导出前去重（只读库、不改库）
+            df = self._dedup_adj_rows(df, table_name)
+            
             # 重命名列
             if 'ts_code' in df.columns:
                 df.rename(columns={'ts_code': 'code'}, inplace=True)
@@ -315,6 +318,30 @@ class TushareSaver:
             Log.logger.error(f"处理复权因子表 {table_name} 时发生错误: {str(e)}")
             Log.logger.error(traceback.format_exc())
             return False
+
+    @staticmethod
+    def _dedup_adj_rows(df, table_name):
+        """复权因子表导出前去重（【走查 B72 2026-12-13】）。
+
+        库是逐日追加的（astockprice.getPrice），同一天重采或从检查点恢复会留下完全相同的重复行——生产库
+        cn_stock 因子表有 11,009 个重复 (ts_code, trade_date)，值都相同；另一条写因子表的路径
+        baseCollector.write_adj 是按 (code, date) 去重的，这里不去重的话两条路径导出的 CSV 行数不一样。
+        规则：(ts_code, trade_date, adj_factor) 三者都相同的只留一行；同一天因子取值不一致的（两个口径打架）
+        原样保留并告警——不替用户决定留哪个。只动导出的这份副本，库本身不改。
+        列不齐（没有 ts_code / trade_date / adj_factor）就不去重，照原样导出。"""
+        key = ['ts_code', 'trade_date', 'adj_factor']
+        if df is None or len(df) == 0 or not all(k in df.columns for k in key):
+            return df
+        n0 = len(df)
+        if not df.duplicated(key[:2], keep=False).any():
+            return df
+        n_conflict = int((df.groupby(key[:2], dropna=False)[key[2]].nunique(dropna=True) > 1).sum())
+        if n_conflict:
+            Log.logger.warning(f"表 {table_name} 有 {n_conflict} 个 (ts_code, trade_date) 的因子取值不一致（两个口径打架），"
+                               f"导出时原样保留、不替用户取舍——请先在库里核对")
+        out = df.drop_duplicates(key, keep='first')
+        Log.logger.info(f"表 {table_name} 导出前去重：{n0} → {len(out)} 行（去掉 {n0 - len(out)} 行完全重复的）")
+        return out
 
     def _process_calendar_table(self, table_name, output_configs):
         """处理单个交易日历表，支持多个输出位置"""
