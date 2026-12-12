@@ -1,18 +1,14 @@
 import numpy as np
+
+from finhack.factor.default.nodeRegistry import factor_node
 from finhack.market.astock.astock import AStock
 
 
-def close(df,p):
-        # print(p)
-        # print("p="+','.join(p))
-        # if len(p)==1:
-        #     p=[p,0]
-        df_c=df.copy()
-        df['close']=df_c['close']
-        return df
-
+@factor_node(family='basic', kind='mix',
+             inputs=lambda p: [], outputs=lambda p: ['circMv', 'dvRatio', 'dvTtm', 'floatShare', 'freeShare', 'pb', 'pe', 'peTtm', 'ps', 'psTtm', 'totalMv', 'totalShare', 'turnoverRate', 'turnoverRatef', 'volumeRatio'],
+             lookback=None, note='DB 外部源（AStock/tushare 对齐），列依赖在 DB 侧')
 def basic(df,p): 
-        df_basic=AStock.alignStockFactors(df,'astock_price_daily_basic','trade_date',filed='turnover_rate,turnover_rate_f,volume_ratio,pe,pe_ttm,pb,ps,ps_ttm,dv_ratio,dv_ttm,total_share,float_share,free_share,total_mv,circ_mv',conv=0,db='tushare')
+        df_basic=AStock.alignStockFactors(df,'astock_price_daily_basic','trade_date',filed='turnover_rate,turnover_rate_f,volume_ratio,pe,pe_ttm,pb,ps,ps_ttm,dv_ratio,dv_ttm,total_share,float_share,free_share,total_mv,circ_mv',conv=0)
         df['turnoverRate']=df_basic['turnover_rate']
         df['turnoverRatef']=df_basic['turnover_rate_f']
         df['volumeRatio']=df_basic['volume_ratio']

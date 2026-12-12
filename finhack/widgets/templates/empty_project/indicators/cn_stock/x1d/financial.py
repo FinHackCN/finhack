@@ -1,18 +1,42 @@
 import numpy as np
-from finhack.market.astock.astock import AStock
+import pandas as pd
+from runtime.constant import DATA_DIR
 
 
-#财务指标，anndate需要加1，防止未来函数
+#财务指标，ann_date+1 防未来函数
 def financeIndicator(df,p):
-            df_fi=AStock.alignStockFactors(df,'astock_finance_indicator','ann_date',filed='*',conv=3,db='tushare') 
-            df=df.reset_index(drop=0)
-            df_fi=df_fi.reset_index(drop=0)
-            
+            # 2026-11-01 对齐层重写（E1 入库验证暴露 alignStockFactors merge validate=one_to_one
+            # 被「同日多报告」炸穿：财务表 65.3 万行中 (code,ann_date) 重复 34.9 万——同日公告
+            # 多期报告/更正（年报+一季报同日等）。本实现的语义：
+            #   ① ann_date+1 天为可交易日（防未来函数，与原 conv=3 一致）；
+            #   ② 同一 (code, 对齐日) 多条报告取 end_date 最新一条（最新修正的财务状态）；
+            #   ③ merge_asof(backward) 对齐到「最近一次已公告」——与原 left-join+ffill 等价，
+            #     且公告前区间自然留 NaN（原实现 ffill 会把首条公告向前泄漏为 NaN→此处更严谨）。
+            csv = pd.read_csv(f'{DATA_DIR}/market/reference/cn_stock/astock_finance_indicator.csv',
+                              dtype={'code': str, 'ann_date': str, 'end_date': str})
+            csv = csv[csv['ann_date'].notna() & (csv['ann_date'].astype(str).str.strip() != '')]
+            _ann = pd.to_datetime(csv['ann_date'], format='%Y%m%d', errors='coerce')
+            csv['align_date'] = _ann + pd.Timedelta(days=1)     # datetime64 键（merge_asof 要求）
+            csv = csv.dropna(subset=['align_date'])
+            csv = csv.sort_values(['code', 'align_date', 'end_date']).drop_duplicates(
+                subset=['code', 'align_date'], keep='last')
+
+            df = df.reset_index()          # time/code 成列（与原实现一致；赋值段按行序位置对齐）
+            d = df.copy()
+            d['__rid'] = range(len(d))
+            d['align_date'] = pd.to_datetime(d['time']).dt.normalize()  # datetime64 键
+            parts = []
+            for code, g in d.groupby('code', sort=False):
+                f = csv[csv['code'] == code].sort_values('align_date')
+                parts.append(pd.merge_asof(g.sort_values('align_date'), f,
+                                           on='align_date', direction='backward'))
+            df_fi = pd.concat(parts).sort_values('__rid').reset_index(drop=True)
+            df_fi = df_fi.drop(columns=['__rid'])
+
             if df_fi.empty:
                 return df_fi
-            
-            if(len(df_fi)!=len(df)):
-                print('len(df_fi)!=len(df)!')
+            if len(df_fi) != len(df):
+                print(f'len(df_fi)={len(df_fi)} != len(df)={len(df)}!')
             
  
             df['eps']=df_fi['eps']

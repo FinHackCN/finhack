@@ -114,7 +114,6 @@ OBV_14_0
 ATR_14_0
 NATR_14_0
 VAR_14_0
-HTTRENDMODE_0
 turnoverRate_0
 turnoverRatef_0
 volumeRatio_0
@@ -167,7 +166,6 @@ DOJI_0
 DOJISTAR_0
 DRAGONFLYDOJI_0
 ENGULFING_0
-DOJISTAR_0
 EVENINGSTAR_0
 GAPSIDESIDEWHITE_0
 GRAVESTONEDOJI_0
@@ -211,21 +209,6 @@ UPSIDEGAP2CROWS_0
 XSIDEGAP3METHODS_0
 EVENINGDOJISTAR_0
 close_0
-turnoverRate_0
-turnoverRatef_0
-volumeRatio_0
-pe_0
-peTtm_0
-pb_0
-ps_0
-psTtm_0
-dvRatio_0
-dvTtm_0
-totalShare_0
-floatShare_0
-freeShare_0
-totalMv_0
-circMv_0
 eps_0
 dtEps_0
 totalRevenuePs_0
