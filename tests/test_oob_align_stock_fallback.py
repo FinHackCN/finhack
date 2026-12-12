@@ -136,3 +136,17 @@ class TestAlignStockFactorsFromDb:
         out = A.alignStockFactors(_frame(), 'stock_finhack_rim', 'date', filed='vp', conv=1, db='finhackcn')
         s = out.xs('600000.SH', level='code').sort_index()
         assert list(s['vp']) == [0, 10, 20, 30, 40] and s['vp'].dtype.kind in 'if'      # 转回数值（整数串 → int，小数串 → float）
+
+    def test_rows_without_a_table_row_keep_their_code(self, env):
+        """生产实测：某些交易日对不上表里的行时 ts_code 是 NaN，原实现把 code 覆盖成 NaN → (time, code) 重复、指标模块赋值失败。"""
+        A, state = env
+        base = _table_rows()
+        # 两只标的的第 1 天（区间第一天）都没有数据：向前填充填不了，原实现把这一天的 code 改成 NaN，
+        # 两行 (同一天, NaN) 挤在一起 → (time, code) 重复（生产实测：资金流组全市场 270 行）
+        state['result'] = base[base['trade_date'] != int(DAYS[0].strftime('%Y%m%d'))]
+        out = A.alignStockFactors(_frame(), 'astock_price_moneyflow', 'trade_date', filed='*', conv=0, db='tushare')
+        assert out.index.is_unique and len(out) == len(_frame())
+        assert set(out.index.get_level_values('code').unique()) == set(CODES)
+        # 表里 600000 的五天是 5,6,7,8,9，去掉第 1 天；第一天填不了是 NaN，之后照常 6,7,8,9
+        s = out.xs('600000.SH', level='code').sort_index()
+        assert pd.isna(s['buy_sm_vol'].iloc[0]) and list(s['buy_sm_vol'].iloc[1:]) == [6.0, 7.0, 8.0, 9.0]

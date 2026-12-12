@@ -632,7 +632,11 @@ def alignStockFactors(df, table, date, filed, conv=0, max_workers=10,db=None):
     if result_dfs:
         final_df = pd.concat(result_dfs)
         if 'code' in final_df.columns and 'ts_code' in final_df.columns:
-            final_df['code'] = final_df['ts_code']
+            # 【2026-12-12 走查 B62】只在 ts_code 非空时覆盖：原实现无条件覆盖，某只标的某些交易日对不上表里的行时 ts_code 是 NaN，
+            # code 被改成 NaN，这些行挤成一组 → 返回帧的 (time, code) 索引重复，指标模块赋值时报「cannot handle a non-unique multi-index」
+            # （生产实测：资金流组全市场 270 行 NaN）。表的代码列带后缀与否已在 _load_table_from_db 里统一，这里只是兜底。
+            _ts = final_df['ts_code']
+            final_df['code'] = _ts.where(_ts.notna(), final_df['code'])
         # 恢复原始索引结构
         if has_multi_index:
             # 确保有必要的列用于重建索引
