@@ -472,7 +472,10 @@ class indicatorEngine():
             # 【2026-12-12 走查 B52】虚拟基础字段组那一层（close_0 / high_0 / …）：请求的区间内已经是最新就整层跳过，
             # 不再每次把全市场行情加载一遍；缺字段或 pkl 落后于行情（每天第一次运行、新项目……）照原来的方式算。
             if (start_date and parallel_group and not factorManager.skipDisabled()
-                    and all(graph[i]['is_base_field'] for i in [x for g in parallel_group for x in g])
+                    # 【2026-12-12 走查 B66】清单里显式列出的基础字段组（amount_0 / adj_factor_0 / vwap_0 …）同样适用：
+                    # 它们与虚拟基础字段组是同一件事，原来只有虚拟的那一层会跳过
+                    and (all(graph[i]['is_base_field'] for i in [x for g in parallel_group for x in g])
+                         or indicatorEngine._isBaseGroup([x for g in parallel_group for x in g]))
                     and factorManager.baseFieldsUpToDate([x for g in parallel_group for x in g], market, freq, start_date, end_date)):
                 _names = sorted({str(x).rsplit('_', 1)[0] for x in [i for g in parallel_group for i in g]})
                 print(f"基础字段（{', '.join(_names)}）在 {start_date} ~ {end_date or 'now'} 已是最新，跳过重算", flush=True)

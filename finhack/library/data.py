@@ -2480,6 +2480,49 @@ class DataInterface:
         }
         return adj_type_mapping.get(adj_type, adj_type)
     
+    def _apply_adjustment_fast(self, df: pd.DataFrame, market: str, adj_type: str) -> pd.DataFrame:
+        """与 _apply_adjustment 同一套算法的整表版：前复权 = 价格 × 当日因子 ÷ 该标的最新因子；后复权 = ÷ 该标的首个因子；
+        因子按交易日向后对齐；该标的完全没有因子则不动。区别只是不再逐标的循环、逐标的去筛复权因子表
+        （merge_asof 按标的分组一次对齐）。
+
+        【2026-12-12 走查 B66】_apply_adjustment 对每只标的都做一次 merge_asof、并把整张复权因子表按代码筛一遍——
+        300 只标的前复权 + 后复权 23 秒，全市场 5600 只一次 7 分钟。基础字段入库（`finhack factor init`）与 `factor run` 的
+        基础字段组要用它，等于每跑一次因子都白等几分钟。这个版本同样的数据 1～2 秒，结果与 _apply_adjustment 逐值相同
+        （tests/test_oob_base_field_alignment.py::TestFastAdjustment 用真实的 DataInterface 对照）；对齐不了（带时区等）就退回逐标的版。"""
+        adj_type = self._normalize_adj_type(adj_type)
+        if df.empty or adj_type == 'none' or not MarketConfig.supports_adjustment(market):
+            return df
+        fields = [f for f in ('open', 'high', 'low', 'close', 'vwap') if f in df.columns]
+        if not fields or not isinstance(df.index, pd.MultiIndex) or 'code' not in df.index.names:
+            return df
+        try:
+            adj = self.get_adj_factors(market=market, codes=None, start_date=None, end_date=None, use_cache=True)
+            if adj.empty:
+                return df
+            grouped = adj.groupby('code', sort=False)['adj_factor']
+            first, last, count = grouped.first(), grouped.last(), grouped.count()
+            a = pd.DataFrame({'code': adj['code'].to_numpy(),
+                              'time': pd.to_datetime(adj['date'].astype(str), format='%Y%m%d'),
+                              'adj_factor': adj['adj_factor'].to_numpy()}).sort_values('time', kind='stable')
+            left = df.reset_index().sort_values('time', kind='stable')
+            m = pd.merge_asof(left, a, on='time', by='code', direction='backward')
+            code = m['code']
+            anchor = (code.map(last) if adj_type == 'front' else code.map(first)).astype(float)
+            has = (code.map(count).fillna(0) > 0).to_numpy()
+            m['_ratio'] = (m['adj_factor'] / anchor).to_numpy()
+            m.loc[~has, '_ratio'] = 1.0
+            m = m.set_index(['time', 'code']).reindex(df.index)
+            ratio = m['_ratio'].to_numpy()
+            out = df.copy()
+            for f in fields:
+                v = m[f].to_numpy()
+                # 与逐标的版一致：它用 DataFrame.update 回写，update 不覆盖 NaN——因子对不上的行（首个因子日之前）保持原价
+                out[f] = np.where(np.isnan(ratio), v, v * ratio)
+            return out
+        except Exception as e:
+            logger.warning(f"应用复权（整表版）失败: {e}，改用逐标的版")
+            return self._apply_adjustment(df, market, adj_type)
+
     def _apply_adjustment(self, df: pd.DataFrame, market: str, adj_type: str) -> pd.DataFrame:
         """
         应用复权计算

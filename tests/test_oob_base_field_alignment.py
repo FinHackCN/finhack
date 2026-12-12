@@ -285,3 +285,30 @@ class TestEngine:
             assert not any('high' in m and '_0.pkl' in m for m in msgs), msgs
         finally:
             interface.thread_pool.shutdown(wait=False)
+
+
+class TestFastAdjustment:
+    def test_fast_adjustment_equals_per_symbol_version(self, tmp_path):
+        """【B66】整表向量化的 _apply_adjustment_fast 与逐标的的 _apply_adjustment 逐值相同（真实的 DataInterface + 复权因子 CSV）。"""
+        from finhack.library.data import DataInterface
+        interface = DataInterface(project_path=str(tmp_path))
+        try:
+            ref = os.path.join(interface.reference_data_dir, 'cn_stock')
+            os.makedirs(ref)
+            days = pd.bdate_range('2024-01-02', periods=40)
+            rows = [(c, int(d.strftime('%Y%m%d')), (6.0 if (c.endswith('SH') and d >= days[20]) else 2.0) if c.endswith('SH') else 1.0)
+                    for c in ('000001.SZ', '600000.SH') for d in days[10:]]                 # 前十天没有因子
+            pd.DataFrame(rows, columns=['code', 'date', 'adj_factor']).to_csv(os.path.join(ref, 'cn_stock_adj.csv'), index=False)
+            idx = pd.MultiIndex.from_product([days, ['000001.SZ', '600000.SH', '300001.SZ']], names=['time', 'code'])
+            df = pd.DataFrame({'open': 1.0, 'high': 2.0, 'low': 0.5, 'close': 1.5, 'vwap': 1.2, 'volume': 10.0}, index=idx)
+            for t in ('front', 'back', 'qfq', 'hfq', 'none'):
+                pd.testing.assert_frame_equal(interface._apply_adjustment(df.copy(), 'cn_stock', t),
+                                              interface._apply_adjustment_fast(df.copy(), 'cn_stock', t), check_exact=True)
+            f = interface._apply_adjustment_fast(df.copy(), 'cn_stock', 'front')
+            assert f.loc[(days[9], '000001.SZ'), 'close'] == 1.5 and f.loc[(days[10], '000001.SZ'), 'close'] == 1.5   # 首个因子日之前：保持原价（与逐标的版相同）
+            assert f.loc[(days[15], '600000.SH'), 'close'] == 1.5 * 2.0 / 6.0 and f.loc[(days[30], '600000.SH'), 'close'] == 1.5
+            assert (f.xs('300001.SZ', level='code')['close'] == 1.5).all()
+            b = interface._apply_adjustment_fast(df.copy(), 'cn_stock', 'back')
+            assert b.loc[(days[15], '600000.SH'), 'close'] == 1.5 and b.loc[(days[30], '600000.SH'), 'close'] == 1.5 * 3.0
+        finally:
+            interface.thread_pool.shutdown(wait=False)

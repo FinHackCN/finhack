@@ -58,9 +58,10 @@ def embellish(di, df, market, freq):
         df['vwap'] = df['amount'] / df['volume'].replace(0, np.nan) * VWAP_SCALE.get(market, 1.0)
     if ADJ != 'none' and 'close' in df.columns:
         raw = df.copy()
-        df = di._apply_adjustment(df, market, ADJ)
+        _adj = getattr(di, '_apply_adjustment_fast', None) or di._apply_adjustment     # 【B66】整表版（算法相同）；没有就退回逐标的版
+        df = _adj(df, market, ADJ)
         if market in ('cn_stock', 'cn_fund'):
-            hfq = di._apply_adjustment(raw, market, 'back')
+            hfq = _adj(raw, market, 'back')
             for c in ('open', 'high', 'low', 'close', 'vwap'):
                 if c in hfq.columns:
                     df[f'{c}_hfq'] = hfq[c]
