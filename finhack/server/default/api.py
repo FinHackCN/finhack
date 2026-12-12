@@ -85,13 +85,12 @@ def _guard_tasks():
     return None
 
 
-# 确保 finhack path
-_PKG = '/mnt/ssd2/finhack-dev/finhack'
-_PROJ = '/mnt/ssd2/finhack-dev/demo_project'
-_CACHE = '/mnt/ssd2/finhack-dev/demo_project/data/cache'
-for _p in [_PKG, _PROJ, _CACHE]:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# 确保项目运行期模块（runtime）与本项目可导入。
+# 【2026-12-12 走查 H1】原来这里写死了作者机器上的三个目录（生产源码树 / 生产项目 / 它的 data/cache）并插到
+# sys.path 最前：作者机器上别的项目的 dashboard 因此解析到生产项目（B07 同类）；别的机器上三个目录都不存在。
+# 现在取「已安装的 finhack 包」与「当前项目」——在原作者机器上以原项目启动时，得到的路径与原来逐字相同。
+from finhack.library.runtime_paths import ensure_importable as _ensure_importable
+_ensure_importable()
 
 
 # ===================== 查询接口 =====================
@@ -214,6 +213,14 @@ def model_delete():
     model_id = data.get('model_id', '')
     if not re.match(r'^\w+$', model_id):
         return jsonify({'error': 'invalid model_id'}), 400
+    # 实际产物路径（<当前项目>/data/）：模型本体 / pred pkl / pred 因子分片。
+    # 【2026-12-12 走查 H1】拿不到项目数据目录时，原来兜底到作者机器上的生产目录去 glob 删除——
+    # 现在先确定目录再动手：确定不了就报错，数据库记录与文件都不动。
+    from finhack.library.runtime_paths import data_dir as _data_dir
+    DATA_DIR = _data_dir()
+    if not DATA_DIR:
+        return jsonify({'error': '无法确定当前项目的数据目录（runtime.constant.BASE_DIR / FINHACK_PROJECT_PATH / '
+                                 '当前目录都不是 finhack 项目），没有删除任何东西'}), 500
     try:
         # 反查模型所属 market/freq（pred 因子目录定位）
         row = DB.select_to_df(
@@ -224,11 +231,6 @@ def model_delete():
             market = str(row.iloc[0].get('market') or 'cn_stock')
             freq = str(row.iloc[0].get('freq') or '1d')
         DB.delete(f"DELETE FROM auto_train WHERE hash='{model_id}'", 'finhack')
-        # 实际产物路径（demo_project/data/）：模型本体 / pred pkl / pred 因子分片
-        try:
-            from runtime.constant import DATA_DIR
-        except Exception:
-            DATA_DIR = '/mnt/ssd2/finhack-dev/demo_project/data'
         removed = 0
         for pat in [
             os.path.join(DATA_DIR, 'models', f'lgb_model_{model_id}.txt'),
@@ -577,15 +579,25 @@ td,th{{border:1px solid #eee;padding:6px 10px;text-align:left}}th{{background:#f
 # 方案：dashboard 三个写库入口与数据链共用 update_all.sh 的 flock 锁文件
 # （flock 跨进程语义，与组锁互补：组锁管 scheduler 内部排队，本锁管跨体系互斥）。
 # 拿不到锁 → 409 立即返回，前端可提示「数据链运行中，稍后重试」。
-_PKL_LOCK_PATH = '/data/ssd2/finhack-dev/demo_project/data/cache/runtime/update_all.lock'
+# 【2026-12-12 走查 H1】锁文件原来写死成作者机器上生产项目的路径；现在是「当前项目」的
+# data/cache/runtime/update_all.lock——dashboard 以哪个项目启动，就和那个项目的调度链互斥
+# （调度链脚本 daily_indicators.sh / monthly_factors_rebuild.sh 里的 LOCK_FILE 是同一个文件）。
+def _pkl_lock_path():
+    from finhack.library.runtime_paths import pkl_lock_path
+    p = pkl_lock_path()
+    if not p:
+        raise RuntimeError('无法确定当前项目目录，拿不到 pkl 树写锁文件（runtime.constant.BASE_DIR / '
+                           'FINHACK_PROJECT_PATH / 当前目录都不是 finhack 项目）')
+    return p
 
 
 def _try_pkl_lock(wait_s=3.0):
     """尝试获取 pkl 树写锁（非阻塞 + 短重试）。成功返回 (fd, '')；失败返回 (None, 当前持有者描述)。"""
     import fcntl
     import time as _t
-    os.makedirs(os.path.dirname(_PKL_LOCK_PATH), exist_ok=True)
-    fd = os.open(_PKL_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o666)
+    lock_path = _pkl_lock_path()
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
     deadline = _t.time() + wait_s
     while True:
         try:
@@ -2450,7 +2462,9 @@ def _sched_token():
     if _SCHED_TOKEN is None:
         try:
             import yaml
-            p = '/data/ssd2/finhack-dc/scheduler/tasks.yaml'
+            # finhack-dc 的配置文件位置：环境变量 FINHACK_DC_TASKS_YAML 可覆盖（别的机器上装在别处时用）
+            from finhack.library.runtime_paths import dc_tasks_yaml
+            p = dc_tasks_yaml()
             _SCHED_TOKEN = yaml.safe_load(open(p))['server']['api_token']
         except Exception:
             _SCHED_TOKEN = ''
@@ -2525,7 +2539,7 @@ def _vnd_dir():
 @api_bp.route('/vendors')
 def vendors():
     """回测引擎清单：能力矩阵（capability_matrix）+ 运行 env + 解释器可用性 + 历史结果数。"""
-    from finhack.api.functional import VENDOR_ENV
+    from finhack.api.functional import VENDOR_ENV, vendor_python as _vendor_py
     try:
         from finhack.trader.vendor_common.base import capability_matrix
     except Exception:
@@ -2533,7 +2547,7 @@ def vendors():
             return {}
     out = []
     for v, meta in VENDOR_ENV.items():
-        py = meta['py']
+        py = _vendor_py(v)                 # 运行时解析（环境变量 / 作者机器原路径 / 当前解释器，见 runtime_paths）
         cap = capability_matrix('native' if v == 'backtest' else v)
         if v == 'backtest':
             # native 结果是 data/backtest/*.pkl（/backtests 列表），不在 vendor_results 树

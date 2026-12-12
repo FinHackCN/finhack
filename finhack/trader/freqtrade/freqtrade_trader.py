@@ -126,8 +126,16 @@ class FreqtradeTrader:
 
     def _run_backtest(self, ws: Path) -> int:
         launcher = Path(__file__).parent / 'offline_launcher.py'
+        # 【2026-12-12 走查 H3】解释器原来写死 /root/anaconda3/envs/finhack/bin/python（别的机器上不存在 →
+        # FileNotFoundError）。现在按 runtime_paths.vendor_python 的规则：环境变量 FINHACK_VENDOR_PY_FREQTRADE /
+        # FINHACK_VENDOR_PY → 这个路径存在才沿用 → 当前解释器。
+        from finhack.library.runtime_paths import vendor_python
+        py = vendor_python('finhack', 'freqtrade')
+        if not os.path.isfile(py):
+            raise RuntimeError(f'[ft-trader] 找不到解释器 {py}（环境变量 FINHACK_VENDOR_PY_FREQTRADE / '
+                               f'FINHACK_VENDOR_PY 指的路径不存在）')
         r = subprocess.run(
-            ['/root/anaconda3/envs/finhack/bin/python', str(launcher),
+            [py, str(launcher),
              'backtesting', '-c', str(self._config_path)],
             capture_output=True, text=True, timeout=900)
         (ws / 'backtest.out').write_text(r.stdout + r.stderr)

@@ -20,27 +20,33 @@ import os
 import sys
 import threading
 
-_FINHACK_PKG = '/mnt/ssd2/finhack-dev/finhack'
-_PROJECT = '/mnt/ssd2/finhack-dev/demo_project'
+from finhack.library.runtime_paths import vendor_python as _vendor_python      # 解析规则集中在此（无导入副作用）
+from finhack.library.runtime_paths import package_dir as _package_dir
 
 # backtest() 经 sys.argv 拼 CLI 参数再调 main() —— 并发调用 argv 互踩，全局锁串行化
 _BT_LOCK = threading.Lock()
 
 
 def _ensure_path():
-    if _FINHACK_PKG not in sys.path:
-        sys.path.insert(0, _FINHACK_PKG)
-    cache = _PROJECT + '/data/cache'
-    if cache not in sys.path:
-        sys.path.insert(0, cache)
+    """保证项目运行期模块（runtime）可导入。
+
+    【2026-12-12 走查 H2】原来每次调用都把写死的「作者机器上的源码树 + 生产项目的 data/cache」插到 sys.path 最前：
+    在作者机器上别的项目里直接用函数式 API，import runtime 会解析到生产项目（B07 同类）；
+    在别的机器上两个目录都不存在，函数式 API 直接 ImportError。现在用当前项目，解析规则见 runtime_paths。"""
+    from finhack.library.runtime_paths import ensure_importable
+    return ensure_importable()
 
 
 def _project_path():
-    try:
-        from runtime.constant import BASE_DIR
-        return BASE_DIR
-    except Exception:
-        return _PROJECT
+    """当前项目目录（runtime.constant.BASE_DIR → 环境变量 FINHACK_PROJECT_PATH → 当前目录）。
+
+    【2026-12-12 走查 H2】原来取不到时落到作者机器上的生产项目；现在确定不了就报错并说明怎么办。"""
+    from finhack.library.runtime_paths import project_dir
+    proj = project_dir()
+    if not proj:
+        raise RuntimeError('无法确定 finhack 项目目录：请在项目目录下调用（没有项目就先 finhack project create 新建），'
+                           '或设置环境变量 FINHACK_PROJECT_PATH 指向项目目录')
+    return proj
 
 
 def compute_factors(task_list, market='cn_stock', freq='1d', start_date='', end_date='',
@@ -293,16 +299,28 @@ def monitor_models(today=None, only_models=None):
 # unitrader：Mode C 模拟盘（channel=paper，PaperChannel+三张表，纯 pandas 轻依赖）；
 #   实盘通道（qmt/ctp/binance/ibkr）接口已定型但未授权，webui 仅放行 paper。
 VENDOR_ENV = {
-    'backtest':   dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'nautilus':   dict(env='finhack-dev', py='/root/anaconda3/envs/finhack-dev/bin/python'),
-    'lean':       dict(env='finhack-dev', py='/root/anaconda3/envs/finhack-dev/bin/python'),
-    'unitrader':  dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'rqalpha':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'backtrader': dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'zipline':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'veighna':    dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
-    'freqtrade':  dict(env='finhack', py='/root/anaconda3/envs/finhack/bin/python'),
+    'backtest':   dict(env='finhack'),
+    'nautilus':   dict(env='finhack-dev'),
+    'lean':       dict(env='finhack-dev'),
+    'unitrader':  dict(env='finhack'),
+    'rqalpha':    dict(env='finhack'),
+    'backtrader': dict(env='finhack'),
+    'zipline':    dict(env='finhack'),
+    'veighna':    dict(env='finhack'),
+    'freqtrade':  dict(env='finhack'),
 }
+# 各 vendor 子进程用的解释器。【2026-12-12 走查 H2】原来写死 /root/anaconda3/envs/<env>/bin/python——
+# 别的机器上没有这个路径，外部引擎回测子进程直接 FileNotFoundError。现在的规则（见 runtime_paths.vendor_python）：
+# 环境变量 FINHACK_VENDOR_PY_<VENDOR> / FINHACK_VENDOR_PY → 上面 env 在作者机器上的原路径（存在才沿用）→ 当前解释器。
+for _v, _meta in VENDOR_ENV.items():
+    _meta['py'] = _vendor_python(_meta['env'], _v)
+
+
+def vendor_python(vendor):
+    """重新解析某个 vendor 该用的解释器（VENDOR_ENV[vendor]['py'] 是 import 时的值）。"""
+    if vendor not in VENDOR_ENV:
+        raise KeyError(f'未知 vendor: {vendor}（可选: {", ".join(VENDOR_ENV)}）')
+    return _vendor_python(VENDOR_ENV[vendor]['env'], vendor)
 
 
 def backtest_vendor_subprocess(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
@@ -327,7 +345,7 @@ def backtest_vendor_subprocess(strategy, market='cn_stock', freq='1d', start_dat
         at = market_context.get_account_type(market)
         account_type = {'CASH': 'stock', 'FUTURES': 'futures', 'CRYPTO': 'crypto'}.get(at, 'stock')
     proj = project_path or _project_path()
-    py = VENDOR_ENV[vendor]['py']
+    py = vendor_python(vendor)                      # 运行时再解析一次（环境变量改了也算）
     cls = vendor.capitalize() + 'Trader'          # rqalpha → RqalphaTrader（与 e2e 映射一致）
     # 额外标量参数注入子进程 Namespace（unitrader paper 的 channel/match_mode/slip 等；
     # 仅收 str/int/float/bool/None——复杂对象不跨进程传）
@@ -344,7 +362,7 @@ def backtest_vendor_subprocess(strategy, market='cn_stock', freq='1d', start_dat
         "[setattr(ns, k, v) for k, v in {extra!r}.items()];"
         "res = {cls}(args=ns).run();"
         "print('[vendor-runner] done', type(res).__name__)"
-    ).format(pkg=_FINHACK_PKG, proj=proj, v=vendor, cls=cls, market=market, freq=freq,
+    ).format(pkg=_package_dir(), proj=proj, v=vendor, cls=cls, market=market, freq=freq,
              s=start_date, e=end_date, st=strategy, cash=cash, at=account_type, extra=extra)
     argv = [py, '-c', runner]
 
