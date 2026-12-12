@@ -802,6 +802,15 @@ class TestTemplateMatchesDockerSh:
         assert not re.search(r'^\s*RUN\s+.*pip install finhack\s*$', dockerfile, re.M)   # PyPI 是旧包
         assert 'finhack/' not in _read(os.path.join(ROOT, '.dockerignore')).split()   # 源码要进镜像
 
+    def test_install_step_upgrades_pip_first(self):
+        """README 的安装步骤要先升级 pip 再装依赖：旧一点的 Python（如系统的 3.10）新建的 venv 自带 2022 年的 pip 22.0.2，
+        有已知漏洞（12-12 依赖漏洞复核时在 3.10 的干净环境里实测到）。CI 工作流里同样先升级。"""
+        readme = _read(os.path.join(ROOT, 'README.md'))
+        m = re.search(r'^(?P<up>python -m pip install --upgrade pip)\s*#\s*[^\n]*\n(?P<inst>pip install -e \.)', readme, re.M)
+        assert m, 'README 的安装代码块里没有「python -m pip install --upgrade pip」紧跟在「pip install -e .」之前'
+        ci = _read(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'))
+        assert ci.index('python -m pip install --upgrade pip') < ci.index('python -m pip install -e ".[dev]"')
+
 
 # ---------------------------------------------------------------------------
 # finhack server 的 /dashboard、/static 回退（2026-12-09 23:23 重启 dashboard 前预检发现）

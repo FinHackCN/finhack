@@ -49,6 +49,7 @@ git clone https://github.com/FinHackCN/finhack.git && cd finhack
 
 # 1) 建环境并安装（conda 或 venv 任选其一）
 conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
+python -m pip install --upgrade pip    # 先升 pip：旧一点的 Python（如系统的 3.10）新建的 venv 自带的 pip 版本很老，有已知漏洞
 pip install -e .                # 依赖按 requirements.txt 的锁定版本安装；可选: pip install -e ".[dev]"
 pip install -e ".[akshare]"    # 可选: 免费 A 股数据源, 无需任何 token（另有 yfinance / baostock, 或 ".[datasources]" 全装; 务必在上一行之后再装）
 
