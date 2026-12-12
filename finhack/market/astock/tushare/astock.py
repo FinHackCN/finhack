@@ -8,6 +8,7 @@ import numpy as np
 import hashlib
 import time
 import threading
+import re
 # 股票信息获取模块
 from datetime import timedelta
 from runtime.constant import *
@@ -405,6 +406,42 @@ def getStockDailyPriceByCode(code,where="",startdate='',enddate='',fq='hfq',db='
         
        
         
+_TABLE_CACHE = {}
+
+
+def _load_table_from_db(table, db, date_col=None, lo=None, hi=None):
+    """参考 CSV 不在时，按 db（项目 db.conf 里的连接名，如 'tushare' / 'finhackcn'）从库里读一张表。
+
+    【2026-12-12 走查 B62】alignStockFactors 的 db= 参数原来是个死参数——数据只认 CSV；而 collector/tushare/save.py 的
+    「表 → CSV」映射里没有 astock_price_moneyflow / astock_price_limit_list / stock_finhack_rim，模板里依赖它们的指标
+    （volumeprice.moneyflow / limit、mix_myfactors.rim）在任何项目里都算不出来。这里补上「CSV 不在就从库读」：
+    只读 [lo, hi] 区间内的行（按日期列）；同一个进程里同一（库, 表, 区间）只读一次；库里的代码列叫 ts_code 时补一列 code。
+    表名 / 列名只允许字母数字下划线；没传 db、名字不合法、读不到 → None。"""
+    if not db or not re.fullmatch(r'[A-Za-z0-9_]+', str(table)):
+        return None
+    key = (str(db), str(table), str(lo), str(hi))
+    if key not in _TABLE_CACHE:
+        try:
+            from finhack.library.db import DB
+            where = ''
+            if date_col and re.fullmatch(r'[A-Za-z0-9_]+', str(date_col)) and str(lo).isdigit() and str(hi).isdigit():
+                where = f" WHERE {date_col} >= '{int(lo)}' AND {date_col} <= '{int(hi)}'"
+            data = DB.select_to_df(f"SELECT * FROM {table}{where}", db)     # DB.select_to_df 出错时记日志、返回空表
+            if data is None or len(data) == 0:
+                print(f"从库 {db} 读 {table}：没有读到行（{where.strip() or '全表'}）")
+                _TABLE_CACHE[key] = None
+            else:
+                if 'code' not in data.columns and 'ts_code' in data.columns:
+                    data['code'] = data['ts_code'].astype(str)
+                for col in data.select_dtypes(include=['object']).columns:
+                    data[col] = data[col].astype(str).str.strip()
+                _TABLE_CACHE[key] = data.reset_index(drop=True)
+        except Exception as e:
+            print(f"从库 {db} 读 {table} 失败: {type(e).__name__}: {e}")
+            _TABLE_CACHE[key] = None
+    return _TABLE_CACHE[key]
+
+
 def alignStockFactors(df, table, date, filed, conv=0, max_workers=10,db=None):
     # 保存原始索引结构以便后续恢复
     has_multi_index = isinstance(df.index, pd.MultiIndex)
@@ -442,7 +479,16 @@ def alignStockFactors(df, table, date, filed, conv=0, max_workers=10,db=None):
         print(f"成功加载CSV数据: {csv_path}, 共{len(csv_data)}行")
     except Exception as e:
         print(f"加载CSV数据失败: {str(e)}")
-        return df  # 如果无法加载CSV数据，返回原始DataFrame
+        # 【2026-12-12 走查 B62】参考 CSV 不在时按 db 参数从库里读（collector 把数据采进了库，但 save.py 的
+        # 「表 → CSV」映射里没有这张表）。只读区间内的行。
+        _lo = str(df['trade_date'].min()) if 'trade_date' in df.columns and len(df) else None
+        _hi = str(df['trade_date'].max()) if 'trade_date' in df.columns and len(df) else None
+        csv_data = _load_table_from_db(table, db, date, _lo, _hi)
+        if csv_data is None:
+            print(f"【finhack】提示：{table} 既没有参考 CSV（{csv_path}），也没能从库 {db or '（没传 db=）'} 读到——"
+                  f"依赖它的指标算不出来。请确认 collector 已把这张表采进库、指标调用里传了 db= 参数。")
+            return df  # 取不到数据，返回原始 DataFrame
+        print(f"参考 CSV 不在，改从库 {db} 读 {table}（{_lo} ~ {_hi}）：{len(csv_data)} 行")
     
     # 定义处理单个股票的函数
     # 【性能修复】原实现每股执行 csv_data[csv_data['code']==code]，对 17M 行 CSV

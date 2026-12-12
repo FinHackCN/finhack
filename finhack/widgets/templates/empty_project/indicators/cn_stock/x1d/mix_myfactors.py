@@ -34,7 +34,7 @@ def xx123(df,p):
         return df
 
 def rim(df,p):
-        df_rim=AStock.alignStockFactors(df,'stock_finhack_rim','date',filed='industry,value,value_end,value_max,vp,vep,vmp,rcount',conv=1,db='finhackcn')
+        df_rim=AStock.alignStockFactors(df,'stock_finhack_rim','date',filed='name,industry,value,value_end,value_max,vp,vep,vmp,rcount',conv=1,db='finhackcn')   # 【B62】rimn 取 name，name 必须在 filed 里
         if df_rim.empty:
             return df
         df['rimn']=df_rim['name'].astype("string")
