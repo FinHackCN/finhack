@@ -2501,11 +2501,14 @@ class DataInterface:
             adj = adj[adj['code'].isin(df.index.get_level_values('code').unique())]
             if adj.empty:
                 return df
-            grouped = adj.groupby('code', sort=False)['adj_factor']
-            first, last = grouped.first(), grouped.last()
             a = pd.DataFrame({'code': adj['code'].to_numpy(),
                               'time': pd.to_datetime(adj['date'].astype(str), format='%Y%m%d'),
                               'adj_factor': adj['adj_factor'].to_numpy()}).sort_values('time', kind='stable')
+            # 【2026-12-12 晚 走查 B67】首个 / 最新因子按日期取：该标的最早的一天 / 最晚的一天（a 已按日期排好序）。
+            # 原来按文件行序取（groupby.first / last）：生产的 cn_stock_adj.csv 是「按日期分块追加」的，后补的历史块
+            # 排在文件后段（行序 ≠ 日期序），788 只标的的首行不是它最早的一天——后复权的基准取错。
+            grouped = a.groupby('code', sort=False)['adj_factor']
+            first, last = grouped.first(), grouped.last()
             left = df.reset_index().sort_values('time', kind='stable')
             m = pd.merge_asof(left, a, on='time', by='code', direction='backward')
             anchor = (m['code'].map(last) if adj_type == 'front' else m['code'].map(first)).astype(float).to_numpy()
@@ -2614,7 +2617,10 @@ class DataInterface:
                         end_date=None,  # 获取全部历史数据
                         use_cache=True
                     )
-                    latest_adj_factor = latest_adj_factors['adj_factor'].iloc[-1] if not latest_adj_factors.empty else 1.0
+                    # 【2026-12-12 晚 走查 B67】最新因子 = 该标的最晚一天的因子（按日期取），不是文件里的最后一行——
+                    # cn_stock_adj.csv 是按日期分块追加的，后补的历史块排在文件后段，行序 ≠ 日期序
+                    latest_adj_factor = (latest_adj_factors.sort_values('date', kind='stable')['adj_factor'].dropna().iloc[-1]
+                                         if not latest_adj_factors.empty else 1.0)
                     
                     for field in available_price_fields:
                         if field in merged_data.columns and not merged_data['adj_factor'].isna().all():
@@ -2630,7 +2636,9 @@ class DataInterface:
                         end_date=None,  # 获取全部历史数据
                         use_cache=True
                     )
-                    first_adj_factor = first_adj_factors['adj_factor'].iloc[0] if not first_adj_factors.empty else 1.0
+                    # 【走查 B67】首个因子 = 该标的最早一天的因子（按日期取），不是文件里的第一行
+                    first_adj_factor = (first_adj_factors.sort_values('date', kind='stable')['adj_factor'].dropna().iloc[0]
+                                        if not first_adj_factors.empty else 1.0)
                     
                     for field in available_price_fields:
                         if field in merged_data.columns and not merged_data['adj_factor'].isna().all():
