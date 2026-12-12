@@ -383,6 +383,7 @@ class indicatorEngine():
                     if '__' not in _f and _f.endswith('.py') and _f not in _seen:
                         _seen.add(_f)
                         subfiles.append((_p, _f))
+        best, best_len = None, 0      # 【走查 B63】已经找到的最长匹配（字段长度, 结果）；输出列名带下划线时后面可能有更长的
         for _dir, subfile in subfiles:
             if not '__' in subfile:
                 indicators=subfile.split('.py')
@@ -391,6 +392,7 @@ class indicatorEngine():
                 indicator_code=''
                 return_fileds=[]
                 find=False
+                hit_len = 0
                 # 【2026-12-12】指标模块是带中文注释的 UTF-8 源码；不带 encoding 时按系统区域设置解码，
                 # 在西文 Windows（cp1252）/ 非 UTF-8 区域设置下这里直接 UnicodeDecodeError，所有指标都解析不了。
                 with open(_dir+subfile, encoding='utf-8', errors='replace') as filecontent:
@@ -412,8 +414,15 @@ class indicatorEngine():
                         flist = pattern.findall(left)
                         return_fileds=return_fileds+flist
 
-                        if("df['"+indicator_filed+"_") in left or ("df['"+indicator_filed+"']") in left:
+                        # 【2026-12-12 晚 走查 B63】这一行给哪个字段赋值、它是不是本指标的输出列（等于指标名，或者是指标名
+                        # 按下划线切开的前缀）：取最长的那个。原来看的是首段 indicator_filed（第一个下划线之前）的文本匹配——
+                        # 输出列名自己带下划线时（adj_factor_0 的首段是 adj），前面别的模块里先出现一个只产出 adj 列的函数就会接走它。
+                        _hit = max((len(f) for f in flist if indicatorEngine._fieldMatches(indicator_name, f)), default=0)
+                        if not _hit and ("df['"+indicator_filed+"_") in left or ("df['"+indicator_filed+"']") in left:
+                            _hit = len(indicator_filed)      # 原来的文本匹配（正则的 \b 之外的写法，如 xxx_df['close']），保持不变
+                        if _hit:
                             find=True
+                            hit_len = max(hit_len, _hit)
                         if 'return ' in  line:
                             if find:
                                 # 收集代码中所有出现的字段
@@ -424,12 +433,26 @@ class indicatorEngine():
                                 # 计算引用的字段（所有字段减去返回的字段）
                                 referenced_fields = list(set(all_fields) - set(return_fileds))
                                 
-                                return indicators, function_name, indicator_code, return_fileds, referenced_fields
+                                if hit_len > best_len:
+                                    best_len, best = hit_len, (indicators, function_name, indicator_code, return_fileds, referenced_fields)
+                                # 输出列之后只剩 shift 位（close_0 / RSI_0 / adj_factor_0 对上了 adj_factor）：不会有更长的输出列名，
+                                # 立即返回（与原来的行为一致）；还没对上完整的输出列名（adj_factor_0 只对上了 adj）→
+                                # 后面的模块里可能有更长的（adj_factor），接着扫，最后取最长的那个
+                                _rest = indicator_name[hit_len:]
+                                if _rest == '' or (_rest.startswith('_') and _rest[1:].isdigit()):
+                                    return best
+                                # 这个函数已经记下：后面的函数各自重新匹配（与没对上的分支一样清掉累计的字段）
+                                find = False
+                                hit_len = 0
+                                indicator_code=''
+                                return_fileds=[]
                             else:
                                 indicator_code=''
                                 return_fileds=[]
                          
 
+        if best is not None:      # 【走查 B63】对上过（只是输出列之后不止 shift 位、扫完了也没找到更长的）
+            return best
         print('wrong indicator_name:'+indicator_name)       
         return False, False, False, [], []
 
@@ -567,6 +590,40 @@ class indicatorEngine():
         except Exception:  # noqa: BLE001 —— 日期写法不对就保持原样
             return start_date
         return (dt - datetime.timedelta(days=days - 366)).strftime('%Y%m%d')
+
+    @staticmethod
+    def _fieldMatches(name, field):
+        """字段 field 是不是指标名 name 的输出列：等于指标名（close），或者是指标名按下划线切开的前缀（RSI ← RSI_14_0）。"""
+        name, field = str(name), str(field)
+        return name == field or name.startswith(field + '_')
+
+    @staticmethod
+    def outputColumn(indicator_name, return_fields):
+        """指标名 <输出列>_<参数…>_<shift> 里的「输出列」：函数写出的字段（return_fields）里，等于指标名、或者是指标名
+        按下划线切开的前缀的最长一个；一个都对不上返回 None。
+
+        【2026-12-12 晚 走查 B63】原来直接取第一个下划线之前的那一段。输出列名自己带下划线时（基础字段组的 adj_factor_0）
+        切出来是 adj，在计算结果里找不到这一列，整组结果被丢弃——adj_factor_0.pkl 一个都没有，而基础字段组每天照旧
+        把全市场算一遍（生产 nightly 日志里每晚一条「计算结果中未找到预期的列: adj」）。"""
+        name = str(indicator_name)
+        best = None
+        for field in (return_fields or []):
+            field = str(field)
+            if indicatorEngine._fieldMatches(name, field) and (best is None or len(field) > len(best)):
+                best = field
+        return best
+
+    @staticmethod
+    def _nameParts(indicator_name, return_fields):
+        """指标名拆成 (输出列, 参数表 p, shift 位)。p[0] 是输出列名、p[1] 起是参数——时序 / 横截面函数按这个约定取参数
+        （模板里的 _n(p, 1, 90)）。输出列名不带下划线时与原来的 representative.split('_')[:-1] 完全相同；
+        对不上任何输出列时退回按第一个下划线切（之后照旧报「计算结果中未找到预期的列」）。"""
+        name = str(indicator_name)
+        col = indicatorEngine.outputColumn(name, return_fields) or name.split('_')[0]
+        if name == col:
+            return col, [col], '0'
+        rest = name[len(col) + 1:].split('_')
+        return col, [col] + rest[:-1], rest[-1]
 
     BASE_FIELD_NAMES = ('open', 'high', 'low', 'close', 'volume', 'amount', 'adj_factor', 'vwap', 'returns')
 
@@ -798,7 +855,7 @@ class indicatorEngine():
                             Log.logger.debug(f"股票代码样本: {stocks[:5]}{'...' if len(stocks) > 5 else ''}")
                             
                         code_results = []
-                        params = representative.split('_')[:-1]
+                        params = indicatorEngine._nameParts(representative, return_fields)[1]   # 【走查 B63】p[0] 是完整的输出列名
                         Log.logger.debug(f"指标参数: {params}")
     
                         for idx, code in enumerate(stocks):
@@ -858,7 +915,7 @@ class indicatorEngine():
                         Log.logger.info(f"准备计算 {len(dates)} 个交易日的横截面指标")
                             
                         date_results = []
-                        params = representative.split('_')[:-1]
+                        params = indicatorEngine._nameParts(representative, return_fields)[1]   # 【走查 B63】p[0] 是完整的输出列名
                         Log.logger.debug(f"指标参数: {params}")
                         
                         for idx, date in enumerate(dates):
@@ -898,7 +955,12 @@ class indicatorEngine():
                         raw_columns = {}
                         for indicator in indicator_list:
                             parts = indicator.split('_')
-                            factor_name = parts[0]
+                            # 【2026-12-12 晚 走查 B63】输出列 = 函数写出的字段里最长的那个前缀（原来取第一个下划线之前的一段：
+                            # adj_factor_0 取到 adj，计算结果里找不到这一列，整组结果被丢弃）；指标名按输出列重新拆开，
+                            # parts[0] 是完整的输出列名，之后的后缀与 shift 位照旧按 parts 取
+                            factor_name = indicatorEngine.outputColumn(indicator, return_fields) or parts[0]
+                            if len(str(indicator)) > len(factor_name):
+                                parts = [factor_name] + str(indicator)[len(factor_name) + 1:].split('_')
                             
                             if factor_name in result_df.columns:
                                 # 留一份副本：后面给这列做 shift 是整列替换，不能让副本跟着变
