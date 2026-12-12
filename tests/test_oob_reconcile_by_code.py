@@ -159,3 +159,44 @@ class TestReconcileByCode:
                                  limit=0, apply='true', request_interval=0)
         assert c.reconcile() is False
         assert len(_rows(project)) == len(DB_ROWS)
+
+
+class TestColumnProbePortability:
+    """12-13 端到端验证踩到的：框架的 SQLite 适配器对 0 行结果不带回列名（它把结果转成字典列表再建表），
+    所以取列名不能用 `WHERE 1=0`；生产采集库就是 SQLite。这里用真实的 SQLite 适配器 + 临时库复现。"""
+
+    @pytest.fixture
+    def sqlite_project(self, tmp_path, monkeypatch):
+        a = tmp_path / 'sp'
+        (a / 'data' / 'config').mkdir(parents=True)
+        (a / 'data' / 'db').mkdir()
+        sq = a / 'data' / 'db' / 'tushare.sqlite'
+        (a / 'data' / 'config' / 'db.conf').write_text(f'[tushare]\ntype=sqlite\ndb=tushare\npath={sq}\n', encoding='utf-8')
+        (a / 'data' / 'config' / 'ts.conf').write_text('[default]\ndb=tushare\ntoken=TEST\n', encoding='utf-8')
+        monkeypatch.setenv('FINHACK_CONFIG_DIR', str(a / 'data' / 'config') + os.sep)
+        import sqlite3
+        con = sqlite3.connect(str(sq))
+        con.execute(f'CREATE TABLE {TABLE}(ts_code TEXT, trade_date TEXT, adj_factor FLOAT)')
+        con.executemany(f'INSERT INTO {TABLE} VALUES (?,?,?)', DB_ROWS)
+        con.commit()
+        con.close()
+        from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
+        yield SimpleNamespace(a=str(a))
+        for name in ('tushare', 'default'):
+            ad = DbAdapterFactory._adapters.pop(name, None)
+            if ad is not None:
+                try:
+                    ad.close()
+                except Exception:
+                    pass
+
+    def test_where_1_0_really_has_no_columns_on_the_sqlite_adapter(self, sqlite_project):
+        from finhack.library.db import DB
+        assert list(DB.select_to_df(f'SELECT * FROM {TABLE} WHERE 1=0', 'tushare').columns) == []      # 复现前提
+
+    def test_reconcile_works_on_the_sqlite_adapter(self, sqlite_project):
+        from finhack.collector.tushare.helper import tsSHelper
+        r = tsSHelper.reconcileByCode(FakePro(), 'adj_factor', TABLE, 'tushare', CODES, since=SINCE, sleep=0)
+        assert r['checked'] == 3 and r['changed'] == ['920047.BJ', '920305.BJ'] and r['empty'] == ['920186.BJ']
+        r2 = tsSHelper.reconcileByCode(FakePro(), 'adj_factor', TABLE, 'tushare', ['920047.BJ', '920305.BJ'], since=SINCE, apply=True, sleep=0)
+        assert r2['after_apply_still_changed'] == [] and r2['rows_delete'] == 4 and r2['rows_insert'] == 4

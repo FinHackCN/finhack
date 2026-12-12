@@ -661,7 +661,11 @@ class tsSHelper:
         for name, v in (('table', table), ('api', api)):
             if not _re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', str(v)):
                 raise ValueError(f'{name} 只能是字母、数字、下划线：{v!r}')
-        cols = [str(c) for c in DB.select_to_df(f'SELECT * FROM {table} WHERE 1=0', db).columns]
+        # 取列名用 LIMIT 1 而不是 WHERE 1=0：框架的 SQLite 适配器把结果转成「字典列表」再建表，0 行时没有列名
+        # ——生产的采集库就是 SQLite（12-13 端到端验证时踩到）；表为空就明确报错，不猜列
+        cols = [str(c) for c in DB.select_to_df(f'SELECT * FROM {table} LIMIT 1', db).columns]
+        if not cols:
+            raise ValueError(f'表 {table} 读不到列（表不存在或为空）')
         if 'ts_code' not in cols or 'trade_date' not in cols:
             raise ValueError(f'表 {table} 要有 ts_code / trade_date 两列，实际 {cols}')
         value_cols = [c for c in cols if c not in ('ts_code', 'trade_date')]
