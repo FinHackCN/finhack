@@ -118,3 +118,12 @@ class TestAlignStockFactorsFromDb:
         _table_rows().rename(columns={'ts_code': 'code'}).to_csv(d / 'astock_price_moneyflow.csv', index=False)
         out = A.alignStockFactors(_frame(), 'astock_price_moneyflow', 'trade_date', filed='*', conv=0, db='tushare')
         assert state['calls'] == [] and 'buy_sm_vol' in out.columns
+
+    def test_dashed_dates_from_mysql_are_normalised(self, env):
+        """MySQL 的 DATE 列读出来是 2026-01-05：要与行情的 20260105 对得上（生产实测 RIM 表整列空）。"""
+        A, state = env
+        rows = [(c, c, '行业', float(i), d.strftime('%Y-%m-%d')) for c in CODES for i, d in enumerate(DAYS)]
+        state['result'] = pd.DataFrame(rows, columns=['code', 'ts_code', 'industry', 'vp', 'date'])
+        out = A.alignStockFactors(_frame(), 'stock_finhack_rim', 'date', filed='vp', conv=1, db='finhackcn')
+        s = out.xs('000001.SZ', level='code').sort_index()
+        assert list(s['vp']) == [0.0, 1.0, 2.0, 3.0, 4.0]

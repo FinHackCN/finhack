@@ -435,6 +435,10 @@ def _load_table_from_db(table, db, date_col=None, lo=None, hi=None):
                     data['code'] = data['ts_code'].astype(str)
                 for col in data.select_dtypes(include=['object']).columns:
                     data[col] = data[col].astype(str).str.strip()
+                # 日期列归一成 YYYYMMDD：CSV 里是这个写法，MySQL 的 DATE 列读出来是 2026-01-05（生产实测：RIM 表带横线 → 与行情的交易日对不上、整列空）
+                if date_col and date_col in data.columns:
+                    _d = data[date_col].astype(str).str.replace('-', '', regex=False).str.replace(' ', '', regex=False)
+                    data[date_col] = _d.str[:8]
                 _TABLE_CACHE[key] = data.reset_index(drop=True)
         except Exception as e:
             print(f"从库 {db} 读 {table} 失败: {type(e).__name__}: {e}")
