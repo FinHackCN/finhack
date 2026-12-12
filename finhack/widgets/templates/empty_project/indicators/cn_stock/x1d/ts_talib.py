@@ -112,7 +112,7 @@ def SMA(df,p):
 
 @factor_node(family='T3', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['T3'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 6 * _n(p, 1, 90))   # T3 是六重 EMA：热身 6×(周期-1) 根，默认 534 根（超过一年）
 def T3(df,p):
         df['T3'] =ta.T3(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -715,7 +715,7 @@ def MAX(df,p):
 
 @factor_node(family='MAXINDEX', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['MAXINDEX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: _n(p, 1, 90))   # 输出是「窗口内的位置下标」，加载起点一变值就跟着变：按真实热身（周期-1）声明，不触发额外预热
 def MAXINDEX(df,p):
         df['MAXINDEX']     = ta.MAXINDEX(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -731,7 +731,7 @@ def MIN(df,p):
 
 @factor_node(family='MININDEX', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['MININDEX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: _n(p, 1, 90))   # 输出是「窗口内的位置下标」，加载起点一变值就跟着变：按真实热身（周期-1）声明，不触发额外预热
 def MININDEX(df,p):
         df['MININDEX']     = ta.MININDEX(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -739,7 +739,7 @@ def MININDEX(df,p):
 
 @factor_node(family='MINMAXINDEX', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['MINIDX', 'MAXIDX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: _n(p, 1, 90))   # 输出是「窗口内的位置下标」，加载起点一变值就跟着变：按真实热身（周期-1）声明，不触发额外预热
 def MINMAXINDEX(df,p):
         df['MINIDX'], df['MAXIDX'] = ta.MINMAXINDEX(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 

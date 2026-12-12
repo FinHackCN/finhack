@@ -268,6 +268,63 @@ class TestParameterVariants:
                 assert np.allclose(got.values, r.values), ('RSI_0 在 %s 不是按 90 日算的' % y)
 
 
+class TestLongWarmup:
+    """B54：日线引擎按年切区间、只提前一年加载（约 244 根），多重重叠指标的热身更长——T3(90) 要 534 根（整年是空），
+    TEMA / ADXR / TRIX 要 267~268 根（每年开头约 25 根是空）。现在按指标声明的 lookback 再往前加载。"""
+
+    def test_extend_start_by_declared_lookback(self, env):
+        E, _panel_, _state = env
+        ext = E.indicatorEngine.extendStartForLookback
+        # 540 根：540×1.6+15=879 天 > 一年，再提前 879-366=513 天
+        assert ext('20230101', 540, '1d') == (pd.Timestamp('2023-01-01') - pd.Timedelta(days=513)).strftime('%Y%m%d')
+        # 270 根：447 天，再提前 81 天
+        assert ext('20230101', 270, '1d') == (pd.Timestamp('2023-01-01') - pd.Timedelta(days=81)).strftime('%Y%m%d')
+        # 不超过一年的保持原样；其它频率不做；声明读不出来的不影响
+        assert ext('20230101', 90, '1d') == '20230101'
+        assert ext('20230101', 200, '1d') == '20230101', '200 根 = 335 天，不超过一年，保持原样'
+        assert ext('20230101', 225, '1d') == (pd.Timestamp('2023-01-01') - pd.Timedelta(days=9)).strftime('%Y%m%d')
+        for f in ('1m', '5m', '1h', '1w', '1s'):
+            assert ext('20230101', 540, f) == '20230101', f
+
+    def test_declared_lookback_of_template_functions(self, env):
+        E, _panel_, _state = env
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ts_talib_lb', os.path.join(IND, '_common', 'x1d', 'ts_talib.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        dl = E.indicatorEngine._declaredLookback
+        assert dl(mod.T3, 'T3_14_0') == 84 and dl(mod.T3, 'T3_0') == 540, 'T3 是六重 EMA：热身 6×(周期-1)'
+        assert dl(mod.TEMA, 'TEMA_0') == 270 and dl(mod.EMA, 'EMA_14_0') == 270      # 模板里写死的保守声明
+        assert dl(mod.BOP, 'BOP_0') is None                                          # 没有声明（不用预热）
+        assert dl(lambda df, p: df, 'X_0') is None                                   # 普通函数
+        assert dl(mod.T3, 'T3_abc_0') == 540                                        # 周期不像数字 → 模板按默认周期 90 求预热
+        assert dl(mod.MAXINDEX, 'MAXINDEX_120_0') == 120                             # 索引类按真实热身声明（不额外预热）
+
+    def test_long_warmup_indicators_are_not_blank(self, env):
+        E, panel, state = env
+        names = ['T3_0', 'TEMA_0', 'ADXR_0', 'TRIX_0', 'T3_14_0']
+        _run(E, names)
+        for n in names:
+            assert n in state['saved'], '%s 没有落盘（落盘的：%s）' % (n, sorted(state['saved']))
+            for code in CODES:
+                g = state['saved'][n].xs(code, level='code')
+                g.index = pd.DatetimeIndex(g.index)
+                g = g[g.index.year == 2024]
+                assert len(g) > 100 and g.notna().all(), '%s %s 有 %d 个空值（共 %d 行）' % (n, code, int(g.isna().sum()), len(g))
+        # T3(90) 的值与「整段面板直调」一致（修复前整年是空，根本比不了）
+        for code in CODES:
+            s_ = panel.xs(code, level='code')
+            ref = pd.Series(np.asarray(ta.T3(s_['close'].values.astype(float), 90)), index=s_.index)
+            got = state['saved']['T3_0'].xs(code, level='code')
+            got.index = pd.DatetimeIndex(got.index)
+            got = got[got.index.year == 2024]
+            r = ref[ref.index.year == 2024]
+            assert np.allclose(got.values, r.values, rtol=1e-4, atol=1e-6), code
+        # T3 的加载窗口被提前到两年多以前；只提前一年的话 2024 年初之前只有 ~310 根，不够 534 根
+        wins = [w for w, ld in zip(state['windows'], state['loads']) if ld == ('close',)]
+        assert any(w[0] < '20211001' for w in wins), wins
+
+
 class TestUnchangedBehaviour:
     """回归：组里每个函数只有一个变体时，落盘的列名与值和原来一样。"""
 

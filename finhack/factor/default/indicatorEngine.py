@@ -528,6 +528,42 @@ class indicatorEngine():
         
         print(f"指标组计算完成")
 
+    @staticmethod
+    def _declaredLookback(func, representative):
+        """指标函数用 @factor_node(lookback=…) 声明的预热长度（根数）；没声明、读不出、或不是正整数 → None。
+
+        representative 是组内第一个指标名（<函数>_<参数…>_<shift>），声明的 lookback 按它的参数求值。"""
+        decl = getattr(func, '__factor_node__', None)
+        lb = getattr(decl, 'lookback', None)
+        if not callable(lb):
+            return None
+        try:
+            v = int(lb(str(representative).split('_')[:-1]))
+        except Exception:  # noqa: BLE001 —— 声明写得不对就当没声明
+            return None
+        return v if v > 0 else None
+
+    @staticmethod
+    def extendStartForLookback(start_date, lookback_bars, freq):
+        """日线：把加载起点再提前，保证区间起点之前至少有 lookback_bars 根的预热数据。
+
+        【2026-12-12 走查 B54】引擎按年切区间、加载起点只提前一年（约 244 根）。TA-Lib 的多重重叠指标热身更长：
+        T3(90) 要 6×(90-1)=534 根，一年的窗口算出来整年是空；TEMA / ADXR / TRIX 要 267~268 根，每年开头约 25 根是空。
+        现在按指标自己声明的 lookback 再往前加载：一根日线按 1.6 个日历日估（含长假），另加 15 天余量；
+        需要的不超过一年（原窗口）时保持原样；其它频率不做（保持原窗口）。
+        start_date 传的是 adjustStartDateByFreq 已经提前过一年的日期，这里只在「需要的预热超过一年」时再往前。"""
+        f = str(freq).lower()
+        if 'd' not in f or any(c in f for c in 'whms'):      # 只处理日线（1d / d）；周 / 时 / 分 / 秒保持原窗口
+            return start_date
+        days = int(lookback_bars) * 1.6 + 15
+        if days <= 366:
+            return start_date
+        try:
+            dt = datetime.datetime.strptime(str(start_date)[:8], '%Y%m%d')
+        except Exception:  # noqa: BLE001 —— 日期写法不对就保持原样
+            return start_date
+        return (dt - datetime.timedelta(days=days - 366)).strftime('%Y%m%d')
+
     def computeIndicator(market, freq, indicator_list, process_num="auto", start_date="", end_date="", code_list=[], save=True):
         """
         计算指标，支持按时间分块计算
@@ -605,6 +641,11 @@ class indicatorEngine():
                 traceback.print_exc()
                 return
 
+            # 【2026-12-12 走查 B54】指标函数声明的预热长度（@factor_node(lookback=…)，单位：根数）；没声明 → None
+            lookback_bars = indicatorEngine._declaredLookback(func, representative)
+            if lookback_bars:
+                Log.logger.info(f"指标声明的预热长度: {lookback_bars} 根")
+
             # 3. 确定模块类型
             module_type = module_name.split('_')[0]  # mix, ts, cs等
             if module_type == 'basics':
@@ -657,6 +698,12 @@ class indicatorEngine():
                 # 加载该时间区间的依赖字段数据
                 # 根据频率调整起始日期，确保有足够的历史数据用于计算
                 adjusted_start_date = factorManager.adjustStartDateByFreq(range_start, freq)
+                # 【2026-12-12 走查 B54】指标声明的预热长度超过一年的窗口时，再往前加载（否则 T3 这类指标整年是空）
+                if lookback_bars:
+                    _extended = indicatorEngine.extendStartForLookback(adjusted_start_date, lookback_bars, freq)
+                    if _extended != adjusted_start_date:
+                        Log.logger.info(f"按指标预热长度（{lookback_bars} 根）再向前加载 - {adjusted_start_date} → {_extended}")
+                        adjusted_start_date = _extended
                 Log.logger.info(f"调整计算窗口 - 原始: {range_start}, 调整后: {adjusted_start_date}")
 
                 Log.logger.info(f"开始加载依赖数据 - 字段: {referenced_fields}")
