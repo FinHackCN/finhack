@@ -84,6 +84,13 @@ class indicatorEngine():
             if not kl.empty:
                 yield kl
 
+    @staticmethod
+    def _readListLines(f):
+        """清单文件里的条目：去掉首尾空白与空行；# 开头的注释行跳过。
+
+        【2026-12-12 晚 走查 B64】原来只跳过空行，写一行 # 说明就会多一条解析不到的指标名（wrong indicator_name）。"""
+        return [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+
     @lru_cache(None)
     def getIndicatorList(market,freq,task_list):
         """
@@ -95,8 +102,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
-                        lines = [line.strip() for line in f.readlines() if line.strip()]
+                        # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过
+                        lines = indicatorEngine._readListLines(f)
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:
@@ -109,8 +116,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
-                        lines = [line.strip() for line in f.readlines() if line.strip()]
+                        # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过
+                        lines = indicatorEngine._readListLines(f)
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:
@@ -123,8 +130,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
-                        lines = [line.strip() for line in f.readlines() if line.strip()]
+                        # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过
+                        lines = indicatorEngine._readListLines(f)
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:

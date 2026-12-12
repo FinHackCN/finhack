@@ -875,6 +875,10 @@ class alphaEngine():
                         lines = [line.strip() for line in f.readlines()]
                         file_name = os.path.splitext(file)[0]
                         for i, formula in enumerate(lines, 1):
+                            # 【2026-12-12 晚 走查 B64】# 开头的注释行不是公式；行号仍按文件里的物理行数——alpha 的名字是
+                            # {清单名}_{行号}（dashboard 新建因子时按「追加到末尾的下一行」命名），跳过注释但不能让后面的行改号
+                            if formula.startswith('#'):
+                                continue
                             alpha_name = f"{file_name}_{str(i).zfill(3)}"
                             alpha_list.append({"name": alpha_name, "formula": formula})
                             
@@ -885,6 +889,10 @@ class alphaEngine():
                         lines = [line.strip() for line in f.readlines()]
                         file_name = os.path.splitext(file)[0]
                         for i, formula in enumerate(lines, 1):
+                            # 【2026-12-12 晚 走查 B64】# 开头的注释行不是公式；行号仍按文件里的物理行数——alpha 的名字是
+                            # {清单名}_{行号}（dashboard 新建因子时按「追加到末尾的下一行」命名），跳过注释但不能让后面的行改号
+                            if formula.startswith('#'):
+                                continue
                             alpha_name = f"{file_name}_{str(i).zfill(3)}"
                             alpha_list.append({"name": alpha_name, "formula": formula})
                             

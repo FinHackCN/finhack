@@ -410,6 +410,8 @@ class preCheck():
             with ProcessPoolExecutor(max_workers=24) as pool:
                 for alpha in alphas:
                     i=i+1
+                    if str(alpha).strip().startswith('#'):     # 【走查 B64】注释行不是公式；行号照物理行数
+                        continue
                     alphaname=listname+'_'+str(i).zfill(3)
                     
                     #print(alphaname+":"+alpha)
