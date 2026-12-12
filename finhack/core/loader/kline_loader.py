@@ -117,75 +117,13 @@ class KlineLoader():
         klass.cache()
         
     def stop(self):
-        if global_var.args.vendor != None:
-            pids_path = os.path.join(BASE_DIR, "data/cache/runtime", f"{global_var.module_name}_{global_var.args.vendor}.pids")
-            process_name_pattern = f"{global_var.module_name}_{global_var.args.vendor}"
-        else:
-            pids_path = os.path.join(BASE_DIR, "data/cache/runtime", f"{global_var.module_name}.pids")
-            process_name_pattern = f"{global_var.module_name}"
-        
-        # 通过PID文件终止进程
-        fall_list = ""
-        pid_terminated = False
-        
-        try:
-            if os.path.exists(pids_path):
-                with open(pids_path, "r") as f:
-                    # 逐行读取文件内容
-                    line = f.readline()
-                    while line:
-                        # 处理每一行的内容
-                        try:
-                            pid = int(line.strip())
-                            import psutil
-                            if psutil.pid_exists(pid):
-                                try:
-                                    parent = psutil.Process(pid)
-                                    children = parent.children(recursive=True)
-                                    for child in children:
-                                        try:
-                                            child.terminate()  # 终止子进程
-                                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                                            pass
-                                    parent.terminate()  # 终止父进程
-                                    pid_terminated = True
-                                except psutil.NoSuchProcess:
-                                    pass
-                                except psutil.AccessDenied:
-                                    Log.logger.warning(f"无权限终止进程 PID: {pid}")
-                                    fall_list = fall_list + str(pid) + "\n"
-                                    
-                            # 等待进程终止
-                            import time
-                            time.sleep(1)
-                            if psutil.pid_exists(pid):
-                                try:
-                                    # 如果进程仍然存在，尝试强制终止
-                                    parent = psutil.Process(pid)
-                                    parent.kill()
-                                    time.sleep(0.5)
-                                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                                    pass
-                                    
-                            # 再次检查进程是否存在
-                            if psutil.pid_exists(pid):
-                                fall_list = fall_list + str(pid) + "\n"
-                        except ValueError:
-                            Log.logger.warning(f"PID文件中包含无效数据: {line.strip()}")
-                        # 读取下一行内容
-                        line = f.readline()
-                
-                with open(pids_path, "w") as f:
-                    f.write(fall_list)
-        except Exception as e:
-            Log.logger.error(f"通过PID终止进程时出错: {str(e)}")
-            import traceback
-            traceback.print_exc()
-        
-        # 输出结果
-        if fall_list == "" and pid_terminated:
-            Log.logger.info("停止任务成功！")
-        elif fall_list != "":
-            Log.logger.warning(f"部分进程停止失败！pid列表：{fall_list}")
-        elif not pid_terminated:
-            Log.logger.info("未找到需要停止的进程")
+        """【2026-12-12 开箱即用修复（走查 B47）】只停止「本项目」的该模块任务，且不会把 stop 命令自己杀掉。
+
+        原来按命令行做子串匹配：自己的命令行同样满足（退出码 143），别的项目的同类任务也会被一起杀；
+        .pids 文件里的 PID 被回收复用后还会杀到无关进程。规则与实现见 stop_helper。"""
+        from finhack.core.loader.stop_helper import stop_tasks
+        args = getattr(global_var, 'args', None)
+        stop_tasks(module_name=global_var.module_name,
+                   vendor=getattr(args, 'vendor', None),
+                   base_dir=BASE_DIR,
+                   log=Log.logger)

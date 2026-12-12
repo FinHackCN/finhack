@@ -97,10 +97,12 @@ def main():
             elif pid == 0:  # 子进程中执行
                 child_process_action(core)
         if pid != 0:  # 父进程中继续执行
-            Utils.write_pids(pid)
             if core.args.action == "stop":
+                # 【2026-12-12 走查 B47】stop 自己不是任务，不记进 .pids——
+                # 原来记了，这个 PID 一旦被回收再分给别的进程，下一次 stop 就会去终止它。
                 print("停止后台任务！")
             else:
+                Utils.write_pids(pid)
                 print("启动后台任务！")
     else:
         # 注册父进程退出时的清理函数
