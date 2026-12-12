@@ -31,7 +31,7 @@ FinHack®，一个易于拓展的量化金融框架，它在当前版本中集�
 
 > PyPI 上的 `finhack` 是 2024-04 的旧版本，请不要 `pip install finhack`，从本仓库源码安装。
 
-**环境要求**：Linux（Ubuntu 实测）、Python 3.10–3.13（四个版本均实测：安装 + 自带测试 + 全流程；依赖锁文件里的 numpy 2.2 已不支持 3.9）。
+**环境要求**：Linux（Ubuntu 实测）、Python 3.11–3.13，且 3.11 需要 3.11.5 及以上（三个版本均实测：安装 + 自带测试 + 全流程）。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版（`pip install` 会直接提示 Python 版本不符；需要 3.10 请用此前的提交）。
 **暂不支持 Python 3.14**：锁文件里 17 个带 C 扩展的依赖还没有 3.14 的预编译包，`pip install` 会转源码编译并失败（所以 `setup.py` 的 `python_requires` 写了 `<3.14`，会直接提示 Python 版本不符）。
 Windows / macOS 尚未在真机实测（核心命令行流程在「模拟 Windows 接口面」的走查里可通过）。已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。
 MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（缓存自动降级为文件），一键创建见 `script/docker.sh`。
@@ -40,7 +40,7 @@ MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（
 
 | job | 平台 | 内容 | 要求 |
 |---|---|---|---|
-| `pytest` | Ubuntu × Python 3.10 / 3.11 / 3.12 / 3.13 | 按下面的步骤安装 → 全部源码可编译 → 全量测试（零网络，不需要 MySQL / Redis / 行情）→ 命令行冒烟 | 必须通过 |
+| `pytest` | Ubuntu × Python 3.11 / 3.12 / 3.13 | 按下面的步骤安装 → 全部源码可编译 → 全量测试（零网络，不需要 MySQL / Redis / 行情）→ 命令行冒烟 | 必须通过 |
 | `smoke` | macOS / Windows / Ubuntu × Python 3.12 | 安装 → 关键模块导入（项目外与项目内）→ 命令行冒烟（版本、帮助、新建项目） | 必须通过 |
 | 〃 同一 job 的最后一步 | 同上 | 全量测试 | **观察项**：这两个平台的测试从未在真机上跑过，已知有测试依赖 POSIX 专有接口，失败不影响结论，日志上传留档，等清零后再转为必须通过 |
 
@@ -49,7 +49,7 @@ git clone https://github.com/FinHackCN/finhack.git && cd finhack
 
 # 1) 建环境并安装（conda 或 venv 任选其一）
 conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
-python -m pip install --upgrade pip    # 先升 pip：旧一点的 Python（如系统的 3.10）新建的 venv 自带的 pip 版本很老，有已知漏洞
+python -m pip install --upgrade pip    # 先升 pip：有些发行版 / 安装方式自带的 pip 版本很老，有已知漏洞（12-12 在系统的 3.10 上实测到 pip 22.0.2）
 pip install -e .                # 依赖按 requirements.txt 的锁定版本安装；可选: pip install -e ".[dev]"
 pip install -e ".[akshare]"    # 可选: 免费 A 股数据源, 无需任何 token（另有 yfinance / baostock, 或 ".[datasources]" 全装; 务必在上一行之后再装）
 

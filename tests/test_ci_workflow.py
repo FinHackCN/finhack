@@ -25,7 +25,7 @@ def _python_requires():
 
 
 def _supported_minor_versions(spec):
-    """从 '>=3.10,<3.14' 这类声明里列出受支持的 minor 版本（3.10、3.11、3.12、3.13）。"""
+    """从 '>=3.11.5,<3.14' 这类声明里列出受支持的 minor 版本（3.11、3.12、3.13）。"""
     lo = re.search(r'>=\s*3\.(\d+)', spec)
     hi = re.search(r'<\s*3\.(\d+)', spec)
     assert lo, '看不懂 python_requires：%s' % spec

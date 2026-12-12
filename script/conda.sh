@@ -2,7 +2,7 @@
 # 重建 finhack 的独立 Python 环境并从源码安装。
 # 用法（在本仓库根目录）：bash script/conda.sh
 # 【2026-12-09 开箱即用修复】原来写的是 python=3.9，而依赖锁文件 requirements.txt 里的
-# numpy==2.2.3 等要求 Python >= 3.10（实测环境 3.13），按 3.9 建环境后装不上依赖。
+# 锁文件要求 Python >= 3.11.5（实测环境 3.13），按 3.9 / 3.10 建环境后装不上依赖。
 set -e
 conda remove --name finhack --all -y 2>/dev/null || true
 conda create --name finhack python=3.12 -y

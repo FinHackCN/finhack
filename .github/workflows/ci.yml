@@ -2,7 +2,7 @@ name: CI
 
 # 持续集成：每次推送到 new / main、每个 PR，以及手动触发时跑。
 #
-#   pytest  —— Linux 上受支持的每个 Python 版本（3.10～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
+#   pytest  —— Linux 上受支持的每个 Python 版本（3.11～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
 #              必须全绿。不需要任何外部服务（MySQL / Redis / 行情）：测试全部零网络，冒烟只验证「没装数据库时命令给出指引」。
 #   smoke   —— macOS / Windows / Linux 各一个 job（Python 3.12）：安装 → 关键模块导入 → 命令行冒烟。
 #              安装与冒烟必须通过；随后的全量测试目前是**观察项**（continue-on-error，日志上传留档）——
@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.11', '3.12', '3.13']
+        python: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
