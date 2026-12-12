@@ -127,3 +127,12 @@ class TestAlignStockFactorsFromDb:
         out = A.alignStockFactors(_frame(), 'stock_finhack_rim', 'date', filed='vp', conv=1, db='finhackcn')
         s = out.xs('000001.SZ', level='code').sort_index()
         assert list(s['vp']) == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+    def test_code_without_suffix_and_numeric_strings(self, env):
+        """生产实测：stock_finhack_rim 的 code 是 000001（不带后缀）、ts_code 才是 000001.SZ；vp / vep 在库里读成了字符串。"""
+        A, state = env
+        rows = [(c.split('.')[0], c, '行业', str(10 * i), int(d.strftime('%Y%m%d'))) for c in CODES for i, d in enumerate(DAYS)]
+        state['result'] = pd.DataFrame(rows, columns=['code', 'ts_code', 'industry', 'vp', 'date'])
+        out = A.alignStockFactors(_frame(), 'stock_finhack_rim', 'date', filed='vp', conv=1, db='finhackcn')
+        s = out.xs('600000.SH', level='code').sort_index()
+        assert list(s['vp']) == [0.0, 10.0, 20.0, 30.0, 40.0] and s['vp'].dtype.kind == 'f'

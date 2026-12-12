@@ -431,10 +431,15 @@ def _load_table_from_db(table, db, date_col=None, lo=None, hi=None):
                 print(f"从库 {db} 读 {table}：没有读到行（{where.strip() or '全表'}）")
                 _TABLE_CACHE[key] = None
             else:
-                if 'code' not in data.columns and 'ts_code' in data.columns:
-                    data['code'] = data['ts_code'].astype(str)
-                for col in data.select_dtypes(include=['object']).columns:
-                    data[col] = data[col].astype(str).str.strip()
+                if 'ts_code' in data.columns:
+                    data['code'] = data['ts_code'].astype(str)      # ts_code 带交易所后缀、与行情的代码一致；有的表 code 列不带后缀（生产实测 stock_finhack_rim 的 code 是 000001）
+                elif 'code' in data.columns:
+                    data['code'] = data['code'].astype(str)
+                for col in data.columns:
+                    if data[col].dtype == object:
+                        s_ = data[col].astype(str).str.strip()
+                        conv = pd.to_numeric(s_, errors='coerce')    # 库里读成字符串的数值列（生产实测 RIM 表的 vp / vep 是 object）转回数值；名称 / 行业这类转不了的保持字符串
+                        data[col] = conv if (len(s_) and conv.notna().mean() >= 0.9) else s_
                 # 日期列归一成 YYYYMMDD：CSV 里是这个写法，MySQL 的 DATE 列读出来是 2026-01-05（生产实测：RIM 表带横线 → 与行情的交易日对不上、整列空）
                 if date_col and date_col in data.columns:
                     _d = data[date_col].astype(str).str.replace('-', '', regex=False).str.replace(' ', '', regex=False)
