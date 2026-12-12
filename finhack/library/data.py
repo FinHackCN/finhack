@@ -2508,8 +2508,8 @@ class DataInterface:
                               'adj_factor': adj['adj_factor'].to_numpy()}).sort_values('time', kind='stable')
             left = df.reset_index().sort_values('time', kind='stable')
             m = pd.merge_asof(left, a, on='time', by='code', direction='backward')
-            m = m.set_index(['time', 'code']).reindex(df.index)          # 回到原来的行序
             anchor = (m['code'].map(last) if adj_type == 'front' else m['code'].map(first)).astype(float).to_numpy()
+            m = m.set_index(['time', 'code']).reindex(df.index)          # 回到原来的行序
             factor = m['adj_factor'].to_numpy(dtype=float)
             ok = ~np.isnan(factor) & ~np.isnan(anchor)                      # 该标的有因子、且这一行对得上因子
             out = df.copy()

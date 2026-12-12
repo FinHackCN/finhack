@@ -301,9 +301,16 @@ class TestFastAdjustment:
             pd.DataFrame(rows, columns=['code', 'date', 'adj_factor']).to_csv(os.path.join(ref, 'cn_stock_adj.csv'), index=False)
             idx = pd.MultiIndex.from_product([days, ['000001.SZ', '600000.SH', '300001.SZ']], names=['time', 'code'])
             df = pd.DataFrame({'open': 1.0, 'high': 2.0, 'low': 0.5, 'close': 1.5, 'vwap': 1.2, 'volume': 10.0}, index=idx)
+            slow = interface._apply_adjustment
             for t in ('front', 'back', 'qfq', 'hfq', 'none'):
-                pd.testing.assert_frame_equal(interface._apply_adjustment(df.copy(), 'cn_stock', t),
-                                              interface._apply_adjustment_fast(df.copy(), 'cn_stock', t), check_exact=True)
+                ref = slow(df.copy(), 'cn_stock', t)
+                # 整表版出任何错都会退回逐标的版——这里把退路堵死，确认它真的是自己算出来的
+                def _no_fallback(*a, **k):
+                    raise AssertionError('整表版退回了逐标的版')
+                interface._apply_adjustment = _no_fallback
+                got = interface._apply_adjustment_fast(df.copy(), 'cn_stock', t)
+                interface._apply_adjustment = slow
+                pd.testing.assert_frame_equal(ref, got, check_exact=True)
             f = interface._apply_adjustment_fast(df.copy(), 'cn_stock', 'front')
             assert f.loc[(days[9], '000001.SZ'), 'close'] == 1.5 and f.loc[(days[10], '000001.SZ'), 'close'] == 1.5   # 首个因子日之前：保持原价（与逐标的版相同）
             assert f.loc[(days[15], '600000.SH'), 'close'] == 1.5 * 2.0 / 6.0 and f.loc[(days[30], '600000.SH'), 'close'] == 1.5
