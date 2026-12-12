@@ -1792,6 +1792,7 @@ class DataInterface:
         end_year = end_dt.year
 
         all_factor_data = []
+        fallback_names = set()      # 【2026-12-12 走查 B57】没有 {名}.pkl、按旧文件名 {名}_0.pkl 读到的字段
 
         # 确定要加载的股票代码
         target_codes = self.clean_codes(codes) if codes else codes
@@ -1826,6 +1827,8 @@ class DataInterface:
                         if os.path.exists(potential_file):
                             factor_file = potential_file
                             break
+                    if factor_file is not None and factor_file.endswith('_0.pkl'):
+                        fallback_names.add(factor_name)
                     
                     if factor_file is None:
                         logger.debug(f"Factor file not found for {factor_name} in {stock_path}")
@@ -1885,6 +1888,11 @@ class DataInterface:
         result_df = result_df.sort_index()
         
         logger.info(f"Successfully loaded factors: {existing_cols}, missing: {list(missing_cols)}")
+        if fallback_names:
+            # 【2026-12-12 走查 B57】说清读的是哪个口径：factor run 的基础字段组写的是 {字段}_0.pkl（2026-12-12 起与
+            # factor init 同口径：有复权因子的市场前复权）；更早的项目里那份是未复权价——重跑一次 factor run 会按同一口径重写。
+            logger.info(f"字段 {sorted(fallback_names)} 没有 {{名}}.pkl，按 {{名}}_0.pkl 读取"
+                        f"（factor run 的基础字段组写的；2026-12-12 之前写的是未复权价，重跑 factor run 会按 factor init 的口径重写）")
         return result_df[factor_names]
     
     def _iter_matrix_factors_by_code_chunk(self, factor_names: List[str], codes: List[str],

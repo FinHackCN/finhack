@@ -565,6 +565,15 @@ class indicatorEngine():
             return start_date
         return (dt - datetime.timedelta(days=days - 366)).strftime('%Y%m%d')
 
+    BASE_FIELD_NAMES = ('open', 'high', 'low', 'close', 'volume', 'amount', 'adj_factor', 'vwap', 'returns')
+
+    @staticmethod
+    def _isBaseGroup(indicator_list):
+        """一组指标是不是「基础字段组」（close_0 / high_0 / …）：它们只读行情，不依赖市场基本面数据源。
+        【2026-12-12 走查 B57】mix 模块的「暂不支持 cn_stock / cn_fund 以外的市场」拦截对它们不适用。"""
+        return bool(indicator_list) and all(str(x).endswith('_0') and str(x)[:-2] in indicatorEngine.BASE_FIELD_NAMES
+                                           for x in indicator_list)
+
     def computeIndicator(market, freq, indicator_list, process_num="auto", start_date="", end_date="", code_list=[], save=True):
         """
         计算指标，支持按时间分块计算
@@ -663,7 +672,7 @@ class indicatorEngine():
             Log.logger.info(f"指标模块类型: {module_type}")
             # 【市场适配】mix 型依赖市场基本面数据源(如 AStock 对齐财务/资金流)，
             # 当前仅 cn_stock 有数据源——其他市场明确失败而非静默空产出
-            if module_type == "mix" and market not in ('cn_stock', 'cn_fund'):
+            if module_type == "mix" and market not in ('cn_stock', 'cn_fund') and not indicatorEngine._isBaseGroup(indicator_list):
                 Log.logger.error(
                     f"mix 模块 {module_name} 依赖市场基本面数据源，暂不支持 {market}"
                     f"（当前仅 cn_stock/cn_fund 接入 AStock）——跳过该指标组")
@@ -749,8 +758,10 @@ class indicatorEngine():
     
                     if module_type == "mix":
                         Log.logger.info("执行mix类型指标计算")
+                        # 【2026-12-12 走查 B57】mix 函数的参数追加市场与频率（p[2] / p[3]）：基础字段组原来写死 cn_stock，
+                        # 其它市场一律「暂不支持」。只用到 p[0] / p[1] 的 mix 模块不受影响。
                         try:
-                            result_df = func(df_ref, [range_start, range_end])
+                            result_df = func(df_ref, [range_start, range_end, market, freq])
                             Log.logger.info(f"mix指标计算完成，结果数据量: {len(result_df) if result_df is not None else 0}")
                         except Exception as e:
                             Log.logger.error(f"mix指标计算失败: {str(e)}")

@@ -46,6 +46,29 @@ def default_process_num(process_num='auto'):
     return max(1, int(process_num))
 
 
+def embellish(di, df, market, freq):
+    """给一份原始行情（索引 time, code；列 open / high / low / close / volume / amount）加上 vwap、复权、*_hfq、returns。
+
+    基础字段的口径只在这里定义一次：`finhack factor init` 与 `factor run` 的基础字段组（模板 indicators/_common/x1d/mix_ohlcv.py）
+    都调它。【2026-12-12 走查 B57】原来两处各写一份——factor init 写前复权，基础字段组写原始价；加载字段 close 时
+    「有 close.pkl 读它、没有就读 close_0.pkl」，于是同一个字段在「做过 factor init」和「只跑过 factor run」的项目里口径不一样。
+    有复权因子的市场（市场配置里的 adj）价格按前复权（ADJ），A 股另存后复权列 *_hfq；没有复权因子的市场保持原始价。
+    返回的列 = FIELDS + HFQ_FIELDS 里存在的那些。"""
+    if 'amount' in df.columns and 'volume' in df.columns:
+        df['vwap'] = df['amount'] / df['volume'].replace(0, np.nan) * VWAP_SCALE.get(market, 1.0)
+    if ADJ != 'none' and 'close' in df.columns:
+        raw = df.copy()
+        df = di._apply_adjustment(df, market, ADJ)
+        if market in ('cn_stock', 'cn_fund'):
+            hfq = di._apply_adjustment(raw, market, 'back')
+            for c in ('open', 'high', 'low', 'close', 'vwap'):
+                if c in hfq.columns:
+                    df[f'{c}_hfq'] = hfq[c]
+    if 'close' in df.columns:
+        df['returns'] = df.groupby('code')['close'].pct_change()
+    return df[[c for c in FIELDS + HFQ_FIELDS if c in df.columns]]
+
+
 def build_base_fields(di, code, market, freq, start_date, end_date):
     """单只标的：取行情 → 算 vwap/复权/returns → 返回 (code, status, rows)。
 
@@ -73,19 +96,8 @@ def build_base_fields(di, code, market, freq, start_date, end_date):
         df = kl[keep].set_index(['time', 'code']).sort_index().astype(float)
         if df.index.duplicated().any():
             df = df[~df.index.duplicated(keep='last')]
-        if 'amount' in df.columns and 'volume' in df.columns:
-            df['vwap'] = df['amount'] / df['volume'].replace(0, np.nan) * VWAP_SCALE.get(market, 1.0)
-        if ADJ != 'none' and 'close' in df.columns:
-            raw = df.copy()
-            df = di._apply_adjustment(df, market, ADJ)
-            if market in ('cn_stock', 'cn_fund'):
-                hfq = di._apply_adjustment(raw, market, 'back')
-                for c in ('open', 'high', 'low', 'close', 'vwap'):
-                    if c in hfq.columns:
-                        df[f'{c}_hfq'] = hfq[c]
-        if 'close' in df.columns:
-            df['returns'] = df.groupby('code')['close'].pct_change()
-        cols = [c for c in FIELDS + HFQ_FIELDS if c in df.columns]
+        df = embellish(di, df, market, freq)
+        cols = list(df.columns)
         di.save_factors(df[cols], cols, market=market, freq=freq, factor_type='matrix')
         return (code, 'ok', len(df))
     except Exception as e:  # noqa: BLE001
