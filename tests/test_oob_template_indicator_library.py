@@ -240,19 +240,65 @@ class TestEveryTimeseriesEntryComputes:
             assert 'T3' in out.columns and out['T3'].notna().sum() > 0
             np.testing.assert_allclose(out['T3'].dropna().values, ta.T3(df['close'], 90).dropna().values)
 
-    @pytest.mark.xfail(strict=True, reason='B50：ts_talib.py 里 `if len(p)<=2: p=[p,90]` 把显式传入的周期参数换成 90'
-                                             '（RSI_14_0 实际是 90 日、VAR_5/15/30 算出来一模一样）。修好之后把本标记去掉。')
+    # ---- B50：指标名里的周期参数要生效（修复前 ts_talib.py 的 `if len(p)<=2: p=[p,90]` 一律换成 90 日）----
+
     def test_period_in_the_indicator_name_is_honoured(self):
         """指标名里的周期参数应当生效：RSI_14_0 是 14 日，STDDEV_5_0 与 STDDEV_30_0 不该一样。"""
+        for i, rel in enumerate(('_common/x1d/ts_talib.py', 'cn_stock/x1d/ts_talib.py')):
+            mod = self._load(i, rel)
+            df = _sample_df(1200)
+            same = []
+            for name in ('EMA', 'RSI', 'STDDEV', 'VAR', 'ATR', 'ADX', 'WILLR', 'MAX', 'CCI', 'MOM', 'ROCR', 'BBANDS', 'MACD', 'APO'):
+                a = getattr(mod, name)(df.copy(), [name, '5'] + (['34', '7'] if name == 'MACD' else ['34'] if name == 'APO' else []))
+                b = getattr(mod, name)(df.copy(), [name, '30'] + (['50', '9'] if name == 'MACD' else ['50'] if name == 'APO' else []))
+                col = 'UPPER' if name == 'BBANDS' else name            # BBANDS 的输出列是 UPPER / MIDDLE / LOWER
+                if a[col].equals(b[col]):
+                    same.append(name)
+            assert same == [], '%s：这些指标换周期后结果完全相同：%s' % (rel, same)
+
+    def test_without_a_period_the_default_is_still_90(self):
+        """不带参数的指标名（EMA_0、MACD_0 …）与修复前一样用 90 日（生产一直就是这个口径）。"""
+        import talib as ta
         mod = self._load(0, '_common/x1d/ts_talib.py')
-        df = _sample_df()
-        same = []
-        for name in ('EMA', 'RSI', 'STDDEV', 'VAR', 'ATR', 'ADX', 'WILLR', 'MAX'):
-            a = getattr(mod, name)(df.copy(), [name, '5'])[name]
-            b = getattr(mod, name)(df.copy(), [name, '30'])[name]
-            if a.equals(b):
-                same.append(name)
-        assert same == [], '这些指标传 5 与传 30 的结果完全相同：%s' % same
+        df = _sample_df(1200)
+        close, high, low = df['close'].values, df['high'].values, df['low'].values
+        checks = [('EMA', ta.EMA(close, 90)), ('RSI', ta.RSI(close, 90)), ('STDDEV', ta.STDDEV(close, 90)),
+                  ('ATR', ta.ATR(high, low, close, 90)), ('ADX', ta.ADX(high, low, close, 90))]
+        for name, ref in checks:
+            out = getattr(mod, name)(df.copy(), [name])[name].values
+            ref = np.asarray(ref, dtype=float)
+            m = ~np.isnan(ref)
+            assert m.sum() > 100 and np.allclose(out[m], ref[m]), name
+        out = mod.MACD(df.copy(), ['MACD'])
+        ref = ta.MACD(close, 12, 26, 9)
+        m = ~np.isnan(ref[0])
+        assert np.allclose(out['MACD'].values[m], np.asarray(ref[0])[m])
+
+    def test_period_and_multi_parameter_values_match_talib(self):
+        """带参数时与直接调 TA-Lib、同样的参数逐值一致（含多参数函数 MACD / APO / SAR）。"""
+        import talib as ta
+        mod = self._load(0, '_common/x1d/ts_talib.py')
+        df = _sample_df(1200)
+        close, high, low = df['close'].values, df['high'].values, df['low'].values
+        out = mod.RSI(df.copy(), ['RSI', '14'])['RSI'].values
+        ref = np.asarray(ta.RSI(close, 14), dtype=float)
+        m = ~np.isnan(ref)
+        assert np.allclose(out[m], ref[m])
+        out = mod.MACD(df.copy(), ['MACD', '5', '30', '7'])
+        for col, r in zip(('MACD', 'MACDSIGNAL', 'MACDHIST'), ta.MACD(close, 5, 30, 7)):
+            r = np.asarray(r, dtype=float)
+            m = ~np.isnan(r)
+            assert np.allclose(out[col].values[m], r[m]), col
+        out = mod.APO(df.copy(), ['APO', '5', '30'])['APO'].values
+        ref = np.asarray(ta.APO(close, 5, 30), dtype=float)
+        m = ~np.isnan(ref)
+        assert np.allclose(out[m], ref[m])
+        out = mod.SAR(df.copy(), ['SAR', '0.02', '0.2'])['SAR'].values
+        ref = np.asarray(ta.SAR(high, low, 0.02, 0.2), dtype=float)
+        m = ~np.isnan(ref)
+        assert m.sum() > 100 and np.allclose(out[m], ref[m])
+        # 参数写得不像数字：退回默认值而不是抛异常
+        assert mod.EMA(df.copy(), ['EMA', 'abc'])['EMA'].notna().sum() > 0
 
     @pytest.mark.xfail(strict=True, reason='B51（引擎 indicatorEngine.getAllIndicatorRelation）：同一个函数的多个参数化指标'
                                              '（RSI_0 与 RSI_14_0、VAR_5/15/30/14 …）被分到同一组，computeIndicator 对每组只调一次函数、'
