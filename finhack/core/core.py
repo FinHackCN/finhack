@@ -442,6 +442,7 @@ finhack collector fix --vendor=tushare --auto=true      # 自动修复质量异�
 finhack collector stop --vendor=tushare                 # 停止采集
 finhack collector save --vendor=tushare                 # 导出数据到CSV
 finhack collector count --vendor=tushare                # 数据库统计
+finhack collector reconcile --vendor=tushare table=astock_price_adj_factor api=adj_factor like=920%.BJ   # 按代码与数据源对账（只报告；加 apply=true 才改库；since=YYYYMMDD 只看这一天之后）
 
 ================================
 检查模块 (check)

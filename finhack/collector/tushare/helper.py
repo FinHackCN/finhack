@@ -631,3 +631,121 @@ class tsSHelper:
             _fb = (_dt.now() - _td(days=7)).strftime('%Y%m%d')
             Log.logger.critical(f"⚠️ 处理表 {table} 最后日期异常: {e}; 兜底回退近7天({_fb})而非2000, 请检查")
             return _fb
+
+
+    @staticmethod
+    def reconcileByCode(pro, api, table, db, codes, since=None, apply=False, sleep=0.5, batch=500):
+        """按代码对账（【走查 B72 2026-12-13】）：逐个代码取数据源「现在」的整段数据，与表里同 (ts_code, trade_date) 的行比。
+
+        为什么要它：按日接口的采集（astockprice.getPrice / getDataWithLastDate）只从库里最大日期往后追加——
+        数据源事后重述历史（生产库北交所 920 代码的复权因子被整段重写，表里 2025-09-19 起一半新一半旧）、
+        中间断采（缺 87 个交易日），采集器都发现不了也不会补。这里提供「按代码回查」这条路。
+
+        Args:
+            pro:    tushare 的 pro 对象；api: 接口名（按 ts_code 取，如 adj_factor）
+            table:  库里的表名（须有 ts_code / trade_date 两列，其余列当值列）；db: 连接名
+            codes:  要对账的代码；since: YYYYMMDD，只比 / 只改这一天及之后的行（不给 = 从头）
+            apply:  False 只报告；True 对有差异的代码「删 since 之后的行 → 追加数据源 since 之后的行」
+                    （since 之前的行不动——数据源已不返回的早期历史留在库里），做完再对账一遍
+            sleep:  两次接口调用之间的秒数；batch: 取库里行时每批多少个代码
+
+        Returns:
+            dict：codes / checked / calls（接口调用次数）/ empty（数据源已不返回）/ failed（取数失败，含原因）/
+                  value_diff（同一天取值不同）/ only_src（库里缺日期）/ only_db（库里有、数据源已不返回的日期）/
+                  changed（前三类之并集）；apply 时另有 rows_delete / rows_insert /
+                  after_apply_still_changed（改完后仍有差异 / 取不到的代码，应为空）。
+
+        注意：改库不是数据库事务——中途失败时重跑同一条命令即可（幂等）。表名 / 接口名只接受字母、数字、下划线。"""
+        import re as _re
+        import numpy as np
+        for name, v in (('table', table), ('api', api)):
+            if not _re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', str(v)):
+                raise ValueError(f'{name} 只能是字母、数字、下划线：{v!r}')
+        cols = [str(c) for c in DB.select_to_df(f'SELECT * FROM {table} WHERE 1=0', db).columns]
+        if 'ts_code' not in cols or 'trade_date' not in cols:
+            raise ValueError(f'表 {table} 要有 ts_code / trade_date 两列，实际 {cols}')
+        value_cols = [c for c in cols if c not in ('ts_code', 'trade_date')]
+        since = str(since) if since else '00000000'
+        f = getattr(pro, api)
+        codes = [str(c) for c in codes]
+        res = {'table': table, 'api': api, 'since': since, 'codes': len(codes), 'checked': 0, 'calls': 0, 'empty': [], 'failed': {},
+               'value_diff': [], 'only_src': [], 'only_db': [], 'changed': []}
+        src = {}
+        for code in codes:
+            res['calls'] += 1
+            try:
+                df = f(ts_code=code)
+            except Exception as e:  # noqa: BLE001 —— 取不到的代码不动，记下来
+                res['failed'][code] = f'{type(e).__name__}: {str(e)[:80]}'
+                continue
+            if df is None or len(df) == 0:
+                res['empty'].append(code)
+                continue
+            df = df.copy()
+            df['ts_code'] = df['ts_code'].astype(str).str.strip()
+            df['trade_date'] = df['trade_date'].astype(str).str.replace('-', '', regex=False).str.strip()
+            keep = [c for c in ['ts_code', 'trade_date'] + value_cols if c in df.columns]
+            df = df[keep].drop_duplicates(['ts_code', 'trade_date'], keep='last')
+            df = df[df['ts_code'] == code]                 # 接口偶尔把别的代码也带回来
+            src[code] = df.reset_index(drop=True)
+            if sleep:
+                time.sleep(sleep)
+
+        parts = []
+        for i in range(0, len(codes), batch):
+            part = codes[i:i + batch]
+            parts.append(DB.select_to_df(f"SELECT * FROM {table} WHERE ts_code IN ({','.join(repr(c) for c in part)})", db))
+        ours = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+        if len(ours):
+            ours['ts_code'] = ours['ts_code'].astype(str).str.strip()
+            ours['trade_date'] = ours['trade_date'].astype(str).str.replace('-', '', regex=False).str.strip()
+            ours = ours.drop_duplicates(['ts_code', 'trade_date'], keep='last')
+            ours = ours[ours['trade_date'] >= since].reset_index(drop=True)
+        res['checked'] = len(src)
+
+        def _same(a, b):
+            """两列值是否相同：能当数比的按数值比（相对误差 1e-9；一个空一个不空算不同，同为空算相同），其余按字符串比。"""
+            a2, b2 = pd.to_numeric(a, errors='coerce'), pd.to_numeric(b, errors='coerce')
+            num = a2.notna() | b2.notna()
+            ok = True
+            if num.any():
+                ok = bool(np.isclose(a2[num].to_numpy(dtype=float), b2[num].to_numpy(dtype=float), rtol=1e-9, atol=0.0).all())
+            rest = ~num
+            if rest.any():
+                ok = ok and bool((a[rest].astype(str).to_numpy() == b[rest].astype(str).to_numpy()).all())
+            return ok
+
+        for code, s in src.items():
+            s = s[s['trade_date'] >= since].set_index('trade_date')
+            o = ours[ours['ts_code'] == code].set_index('trade_date')
+            both = s.index.intersection(o.index)
+            diff = False
+            for c in value_cols:
+                if c in s.columns and c in o.columns and len(both) and not _same(s.loc[both, c], o.loc[both, c]):
+                    diff = True
+            add, drop = len(s.index.difference(o.index)), len(o.index.difference(s.index))
+            if diff:
+                res['value_diff'].append(code)
+            if add:
+                res['only_src'].append(code)
+            if drop:
+                res['only_db'].append(code)
+            if diff or add or drop:
+                res['changed'].append(code)
+        res['changed'] = sorted(res['changed'])
+        if not apply:
+            return res
+
+        res['rows_delete'] = res['rows_insert'] = 0
+        for code in res['changed']:
+            DB.delete(f"DELETE FROM {table} WHERE ts_code={code!r} AND trade_date >= {since!r}", db)
+            rows = src[code]
+            rows = rows[rows['trade_date'] >= since][[c for c in cols if c in rows.columns]]
+            res['rows_delete'] += int((ours['ts_code'] == code).sum())
+            res['rows_insert'] += len(rows)
+            if len(rows):
+                DB.safe_to_sql(rows, table, db, index=False, if_exists='append', chunksize=5000)
+        again = tsSHelper.reconcileByCode(pro, api, table, db, res['changed'], since=since, apply=False, sleep=sleep)
+        res['calls'] += again['calls']
+        res['after_apply_still_changed'] = sorted(set(again['changed']) | set(again['failed']) | set(again['empty']))
+        return res

@@ -1695,6 +1695,66 @@ class TushareCollector:
         
         print("="*80)
 
+    def reconcile(self):
+        """按代码对账（【走查 B72 2026-12-13】）：把表里每个代码的数据与数据源「现在」的值逐日比较并报告；apply=true 才改库。
+
+        用法：finhack collector reconcile --vendor=tushare table=astock_price_adj_factor api=adj_factor
+                                          [since=20250919] [like=920%.BJ] [limit=50] [apply=true]
+        为什么要它：按日接口的采集只从库里最大日期往后追加，数据源事后重述历史 / 中间断采都发现不了
+        （生产库北交所 920 代码的复权因子就被整段重写过）。细节见 tsSHelper.reconcileByCode。
+        返回 True = 没有「取数失败」，且（改库时）改完复核没有残留差异；有差异但只报告不算失败。"""
+        import re as _re
+        try:
+            a = self.args
+            cfgTS = Config.get_config('ts')
+            db = cfgTS['db']
+            table = str(getattr(a, 'table', None) or 'astock_price_adj_factor')
+            api = str(getattr(a, 'api', None) or 'adj_factor')
+            since = str(getattr(a, 'since', '') or '').strip()
+            like = str(getattr(a, 'like', '') or '').strip()
+            limit = int(getattr(a, 'limit', 0) or 0)
+            do_apply = str(getattr(a, 'apply', 'false') or 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+            interval = float(getattr(a, 'request_interval', 0.5) or 0.5)
+            for name, v in (('table', table), ('api', api)):
+                if not _re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', v):
+                    raise ValueError(f'{name} 只能是字母、数字、下划线（{v!r}）')
+            if like and not _re.match(r'^[0-9A-Za-z%._\-]+$', like):
+                raise ValueError(f'like 只能是代码字符与 % _（{like!r}）')
+            if since and not _re.match(r'^\d{8}$', since):
+                raise ValueError(f'since 要是 YYYYMMDD（{since!r}）')
+            ts.set_token(cfgTS['token'])
+            pro = ts.pro_api()
+            where = f"WHERE ts_code LIKE '{like}'" if like else ''
+            have = DB.select_to_df(f"SELECT DISTINCT ts_code FROM {table} {where} ORDER BY ts_code", db)
+            codes = [str(c).strip() for c in have['ts_code'].tolist() if str(c).strip()]
+            if limit > 0:
+                codes = codes[:limit]
+            mode = '改库' if do_apply else '只报告'
+            head = f"按代码对账：表 {table}、接口 {api}、{len(codes)} 个代码、since {since or '（不限）'}、{mode}"
+            print(head)
+            Log.logger.info(head)
+            res = tsSHelper.reconcileByCode(pro, api, table, db, codes, since=since or None, apply=do_apply, sleep=interval)
+
+            def show(names, n=30):
+                names = list(names)
+                return '：' + ' '.join(str(x) for x in names[:n]) + ('…' if len(names) > n else '') if names else ''
+
+            print(f"取到数据 {res['checked']} 个代码（接口调用 {res['calls']} 次）；数据源已不返回 {len(res['empty'])} 个{show(res['empty'], 10)}；"
+                  f"取数失败 {len(res['failed'])} 个{'：' + '；'.join(f'{k} {v}' for k, v in list(res['failed'].items())[:5]) if res['failed'] else ''}")
+            print(f"同一天取值不同 {len(res['value_diff'])} 个{show(res['value_diff'])}")
+            print(f"库里缺日期 {len(res['only_src'])} 个{show(res['only_src'])}；库里有、数据源已不返回的日期 {len(res['only_db'])} 个{show(res['only_db'])}")
+            print(f"有差异的代码共 {len(res['changed'])} 个{show(res['changed'])}")
+            if do_apply:
+                print(f"已改库：删 {res['rows_delete']} 行、写 {res['rows_insert']} 行；改完复核仍有差异 / 取不到的代码 "
+                      f"{len(res['after_apply_still_changed'])} 个{show(res['after_apply_still_changed'])}")
+            print("按代码对账完成（" + ("已改库" if do_apply else "只报告，库未动；确认无误后加 apply=true 再跑") + "）")
+            return not res['failed'] and not (do_apply and res['after_apply_still_changed'])
+        except Exception as e:
+            Log.logger.error(f"按代码对账出错：{e}")
+            Log.logger.error(traceback.format_exc())
+            print(f"按代码对账出错：{e}")
+            return False
+
     def count(self):
         """统计分析Tushare数据库"""
         try:
