@@ -137,7 +137,9 @@ class TestBaseFieldsUpToDate:
     def test_blank_end_date_means_today(self, fm):
         F, root, holder = fm
         today = _dt.date.today().strftime('%Y-%m-%d')
-        last = pd.Timestamp(today) - pd.Timedelta(days=1)
+        # 「昨天」若是周末 / 没有 bar 的日子，_write_fields（bdate_range）写不到那一天，会和假行情的最后一根对不上
+        # ——12-13（周日）全量回归时这条红过；取「昨天（含）之前最近的一个工作日」（2026-12-13）
+        last = _days((pd.Timestamp(today) - pd.Timedelta(days=1)).strftime('%Y-%m-%d'), 1)[0]
         y = last.year
         _write_fields(root, y, CODES, last.strftime('%Y-%m-%d'), fields=['close'])
         holder['di'] = _FakeDI({c: last.strftime('%Y-%m-%d') for c in CODES})
