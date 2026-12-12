@@ -94,7 +94,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        lines = [line.strip() for line in f.readlines()]
+                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
+                        lines = [line.strip() for line in f.readlines() if line.strip()]
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:
@@ -107,7 +108,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        lines = [line.strip() for line in f.readlines()]
+                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
+                        lines = [line.strip() for line in f.readlines() if line.strip()]
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:
@@ -120,7 +122,8 @@ class indicatorEngine():
             for file in files:
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
-                        lines = [line.strip() for line in f.readlines()]
+                        # 【2026-12-12 走查 B53】空白行跳过：原来空行会被补成指标名「_0」，每行记一句 wrong indicator_name
+                        lines = [line.strip() for line in f.readlines() if line.strip()]
                         # 对于不包含'_'的指标，在尾部添加_0
                         processed_lines = []
                         for line in lines:
@@ -326,7 +329,15 @@ class indicatorEngine():
             for indicator in level:
                 module_name = dependency_graph[indicator]['module']
                 func_name = dependency_graph[indicator]['function']
-                execution_key = f"{module_name}_{func_name}"
+                # 【2026-12-12 走查 B51】分组键带上指标参数（指标名 = <输出列>_<参数…>_<shift>，取中间的参数段）。
+                # 原来：同一层里同一个函数的全部指标并成一组，computeIndicator 对每组只按组内第一个
+                # 指标的参数算一遍、把输出列改名成第一个指标，其余变体「未找到预期的列」不产出——
+                # RSI_14_0 / VAR_5_0 / VAR_15_0 / VAR_30_0 这类带周期参数的指标一个都落不了盘。
+                # 现在同一函数、同一参数的指标仍在一组、只算一次（RSI_14_0 与 RSI_14_1；BBANDS 的
+                # UPPER_0 / MIDDLE_0 / LOWER_0 这类多输出列参数相同），参数不同的各自成组。
+                # 虚拟基础字段（base_data）没有参数，按原样分组。
+                params_key = '' if module_name == 'base_data' else '_'.join(indicator.split('_')[1:-1])
+                execution_key = f"{module_name}_{func_name}|{params_key}"
                 
                 if execution_key not in level_execution_groups:
                     level_execution_groups[execution_key] = []
@@ -422,11 +433,53 @@ class indicatorEngine():
         return False, False, False, [], []
 
 
+    @staticmethod
+    def resolveIndicatorList(indicator_list, market, freq):
+        """把清单里的指标名分成「解析得到指标函数的」与「解析不到的」（去重、保持原顺序）。
+
+        【2026-12-12 走查 B53】原来解析不到的条目只是各打印一句 wrong indicator_name 就被丢掉；
+        一张清单一条都解析不到时（典型：把 alpha 公式清单放进了 indicatorlist/ 目录），指标引擎
+        只算那组虚拟基础字段，命令行照样退出码 0、0 产出。"""
+        resolved, unresolved = [], []
+        seen = set()
+        for name in (indicator_list or []):
+            name = str(name).strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            module_name, func_name = indicatorEngine.getIndicatorInfo(name, market, freq)[:2]
+            (resolved if (module_name and func_name) else unresolved).append(name)
+        return resolved, unresolved
+
+
     def computeIndicatorBatch(market,freq,indicator_list,process_num="auto",start_date="",end_date="",code_list=[]):
-        indicator_relation = indicatorEngine.getAllIndicatorRelation(indicator_list, market, freq)
+        # 【2026-12-12 走查 B53】先分出解析得到 / 解析不到的条目，并返回一份统计（原来没有返回值）。
+        # 一条都解析不到时这里不中止（函数式 API 的调用方按返回值自己判断），只提示；
+        # 命令行 finhack factor run（taskRunner.runTask）会以退出码 2 结束并给出指引。
+        import sys as _sys
+        requested = [str(x).strip() for x in (indicator_list or []) if str(x).strip()]
+        resolved, unresolved = indicatorEngine.resolveIndicatorList(requested, market, freq)
+        if requested and not resolved:
+            print(f"【finhack】提示：{len(unresolved)} 条指标一条都解析不到指标函数"
+                  f"（前几个：{', '.join(unresolved[:8])}）——只算了引擎自带的基础字段组，没有指标产出。",
+                  file=_sys.stderr, flush=True)
+        indicator_relation = indicatorEngine.getAllIndicatorRelation(resolved, market, freq)
         parallel_groups=indicator_relation['parallel_groups']
+        graph = indicator_relation['dependency_graph']
+        skipped_base = False
         for parallel_group in parallel_groups:
+            # 【2026-12-12 走查 B52】虚拟基础字段组那一层（close_0 / high_0 / …）：请求的区间内已经是最新就整层跳过，
+            # 不再每次把全市场行情加载一遍；缺字段或 pkl 落后于行情（每天第一次运行、新项目……）照原来的方式算。
+            if (start_date and parallel_group
+                    and all(graph[i]['is_base_field'] for i in [x for g in parallel_group for x in g])
+                    and factorManager.baseFieldsUpToDate([x for g in parallel_group for x in g], market, freq, start_date, end_date)):
+                _names = sorted({str(x).rsplit('_', 1)[0] for x in [i for g in parallel_group for i in g]})
+                print(f"基础字段（{', '.join(_names)}）在 {start_date} ~ {end_date or 'now'} 已是最新，跳过重算", flush=True)
+                skipped_base = True
+                continue
             indicatorEngine.computeIndicatorByLevelGroup(market, freq,parallel_group,process_num, start_date, end_date, code_list)
+        return {'requested': len(requested), 'resolved': len(resolved), 'unresolved': unresolved,
+                'levels': len(parallel_groups), 'base_fields_skipped': skipped_base}
 
     
     #根据批量计算当前层级组下的指标
@@ -505,13 +558,16 @@ class indicatorEngine():
                 Log.logger.debug(f"end_date调整为当前日期: {end_date}")
                 
             # 1. 获取指标的计算函数和依赖关系
-            indicator = indicator_list[0]  # 取第一个指标作为代表
-            Log.logger.debug(f"分析指标信息，代表指标: {indicator}")
+            # 【2026-12-12 走查 B51】参数以组内第一个指标为准，单独用 representative 保存：原来下面几处循环
+            # （非最后区间的「已存在」检查、结果改名）也拿 indicator 当循环变量，循环结束后它变成组内最后一个
+            # 指标——于是最后一个区间（日增量就是当年这一段）实际按「最后一个指标的参数」算、却挂上第一个指标的名字。
+            representative = str(indicator_list[0])  # 取第一个指标作为代表
+            Log.logger.debug(f"分析指标信息，代表指标: {representative}")
             
-            module_name, func_name, indicator_code, return_fields, referenced_fields = indicatorEngine.getIndicatorInfo(indicator, market, freq)
+            module_name, func_name, indicator_code, return_fields, referenced_fields = indicatorEngine.getIndicatorInfo(representative, market, freq)
 
             if not module_name or not func_name:
-                Log.logger.error(f"无法获取指标信息: {indicator}")
+                Log.logger.error(f"无法获取指标信息: {representative}")
                 Log.logger.error(f"module_name: {module_name}, func_name: {func_name}")
                 return
                 
@@ -585,14 +641,14 @@ class indicatorEngine():
                 # 如果不是最后一个区间，检查因子是否已存在
                 if not is_last_range:
                     should_skip = True
-                    for indicator in indicator_list:
-                        factor_info = factorManager.inspectFactor(indicator, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True)
-                        if not factor_info["exists"]:
+                    for _need in indicator_list:
+                        factor_info = factorManager.inspectFactor(_need, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True)
+                        if not (factor_info or {}).get("exists"):
                             should_skip = False
-                            Log.logger.debug(f"因子 {indicator} 在时间区间 {range_start}-{range_end} 不存在，需要计算")
+                            Log.logger.debug(f"因子 {_need} 在时间区间 {range_start}-{range_end} 不存在，需要计算")
                             break
                         else:
-                            Log.logger.debug(f"因子 {indicator} 在时间区间 {range_start}-{range_end} 已存在")
+                            Log.logger.debug(f"因子 {_need} 在时间区间 {range_start}-{range_end} 已存在")
                     
                     if should_skip:
                         Log.logger.info(f"时间区间 {range_start} - {range_end} 的所有因子已存在，跳过计算")
@@ -671,7 +727,7 @@ class indicatorEngine():
                             Log.logger.debug(f"股票代码样本: {stocks[:5]}{'...' if len(stocks) > 5 else ''}")
                             
                         code_results = []
-                        params = indicator.split('_')[:-1]
+                        params = representative.split('_')[:-1]
                         Log.logger.debug(f"指标参数: {params}")
     
                         for idx, code in enumerate(stocks):
@@ -731,7 +787,7 @@ class indicatorEngine():
                         Log.logger.info(f"准备计算 {len(dates)} 个交易日的横截面指标")
                             
                         date_results = []
-                        params = indicator.split('_')[:-1]
+                        params = representative.split('_')[:-1]
                         Log.logger.debug(f"指标参数: {params}")
                         
                         for idx, date in enumerate(dates):
@@ -764,30 +820,43 @@ class indicatorEngine():
                         Log.logger.info("开始处理指标计算结果")
                         Log.logger.debug(f"原始结果列名: {list(result_df.columns)}")
                         
-                        # 处理每个指标的重命名和shift
+                        # 处理每个指标的重命名和 shift
+                        # 【2026-12-12 走查 B51】同一组里可能有多个指标共用这一次函数输出（同函数、同参数、
+                        # 只是 shift 位不同，如 RSI_14_0 与 RSI_14_1）。第一个指标把原始输出列改名成自己的
+                        # 指标名，之后的指标要从「改名前的原始列」取值再各自 shift——所以先留一份原始列。
+                        raw_columns = {}
                         for indicator in indicator_list:
                             parts = indicator.split('_')
                             factor_name = parts[0]
                             
-                            # 检查该列是否存在
                             if factor_name in result_df.columns:
+                                # 留一份副本：后面给这列做 shift 是整列替换，不能让副本跟着变
+                                raw_columns.setdefault(factor_name, result_df[factor_name].copy())
                                 # 确定后缀
                                 suffix = '_'.join(parts[1:]) if len(parts) > 1 else '0'
                                 new_column_name = f"{factor_name}_{suffix}"
                                 
                                 Log.logger.debug(f"重命名列: {factor_name} -> {new_column_name}")
                                 result_df.rename(columns={factor_name: new_column_name}, inplace=True)
-                                
-                                # 检查是否需要shift
-                                if len(parts) > 1 and parts[-1] != '0':
-                                    shift_value = int(parts[-1])
-                                    Log.logger.debug(f"对列 {new_column_name} 执行shift操作，偏移量: {shift_value}")
-                                    # 【修复】按 code 分组 shift：原全表整体 shift 会把上一只票的
-                                    # 尾部值串进下一只票开头(跨票污染)——多票 concat 后必须分组。
-                                    result_df[new_column_name] = result_df.groupby('code')[new_column_name].shift(shift_value)
+                            elif factor_name in raw_columns:
+                                # 确定后缀
+                                suffix = '_'.join(parts[1:]) if len(parts) > 1 else '0'
+                                new_column_name = f"{factor_name}_{suffix}"
+
+                                Log.logger.debug(f"复用同组已算出的列: {factor_name} -> {new_column_name}")
+                                result_df[new_column_name] = raw_columns[factor_name]
                             else:
                                 Log.logger.warning(f"计算结果中未找到预期的列: {factor_name}")
                                 Log.logger.warning(f"可用的列: {list(result_df.columns)}")
+                                continue
+                            
+                            # 检查是否需要shift
+                            if len(parts) > 1 and parts[-1] != '0':
+                                shift_value = int(parts[-1])
+                                Log.logger.debug(f"对列 {new_column_name} 执行shift操作，偏移量: {shift_value}")
+                                # 【修复】按 code 分组 shift：原全表整体 shift 会把上一只票的
+                                # 尾部值串进下一只票开头(跨票污染)——多票 concat 后必须分组。
+                                result_df[new_column_name] = result_df.groupby('code')[new_column_name].shift(shift_value)
                         
                         Log.logger.info(f"结果处理完成，最终列名: {list(result_df.columns)}")
                         

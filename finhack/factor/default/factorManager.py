@@ -236,6 +236,70 @@ class factorManager:
     
 
     @staticmethod
+    def baseFieldsUpToDate(base_indicators, market='cn_stock', freq='1d', start_date='', end_date='', sample=12):
+        """虚拟基础字段组（close_0 / high_0 / …）在 [start_date, end_date] 的每一年是不是都已经最新。
+
+        【2026-12-12 走查 B52】指标引擎每次批量计算都会把被依赖的基础字段当成一组「虚拟指标」重算一遍，
+        最后一个时间区间不管存不存在都算——全市场行情加载一遍；只入库了几只股票的新用户每跑一次
+        factor run 都要白等几分钟。这里按年份判断要不要重算：每个字段在该年份目录下有 pkl，且抽样的
+        每只标的、每个字段的 pkl 最后一天不早于「该标的这一年行情的最后一天」（停牌的标的按它自己行情的
+        最后一天比）。抽到的前几只标的（按代码排序取 sample 只）里只要有一只缺字段，就按「不是最新」处理
+        ——照原样重算，把缺的补上。任何一步取不到（没有行情接口、读不出 pkl、日期写法不对）都返回 False。
+
+        start_date 为空或不是 YYYYMMDD 时直接返回 False（不改变原来的行为）。"""
+        try:
+            sd, ed = str(start_date or ''), str(end_date or '')
+            if not (len(sd) == 8 and sd.isdigit()):
+                return False
+            if not (len(ed) == 8 and ed.isdigit()):
+                ed = datetime.datetime.now().strftime('%Y%m%d')
+            fields = sorted({str(x).rsplit('_', 1)[0] for x in base_indicators})
+            if not fields:
+                return False
+            di = get_data_interface()
+            for y in range(int(sd[:4]), int(ed[:4]) + 1):
+                yd = os.path.join(str(DATA_DIR), 'factors', 'matrix', market, freq, str(y))
+                if not os.path.isdir(yd):
+                    return False
+                y_end = ed if y == int(ed[:4]) else '%d1231' % y
+                y_start = max(sd, '%d0101' % y)
+                have = {}
+                for code in sorted(os.listdir(yd)):
+                    d = os.path.join(yd, code)
+                    if not os.path.isdir(d):
+                        continue
+                    # 抽到的前几只标的必须字段齐全：有一只缺字段就按「不是最新」处理，照原样重算把缺的补上
+                    if not all(os.path.isfile(os.path.join(d, f + '_0.pkl')) for f in fields):
+                        return False
+                    have[code] = d
+                    if len(have) >= sample:
+                        break
+                if not have:
+                    return False
+                # 行情最后一天：从区间起点往前多看 45 天，保证跨年 / 长假后也取得到最后一个交易日
+                look = (datetime.datetime.strptime(y_start, '%Y%m%d') - datetime.timedelta(days=45)).strftime('%Y%m%d')
+                for code, d in have.items():
+                    try:
+                        kl = di.get_klines(codes=[code], market=market, freq=freq,
+                                           start_date=look, end_date=y_end, use_cache=False)
+                    except Exception:  # noqa: BLE001 —— 取不到行情就按「不是最新」处理
+                        return False
+                    if kl is None or len(kl) == 0:
+                        continue                            # 这一年没有这只标的的行情（未上市 / 长期停牌），有 pkl 即可
+                    try:
+                        t = kl.index.get_level_values('time') if isinstance(kl.index, pd.MultiIndex) else kl.index
+                        last_bar = pd.to_datetime(pd.Series(t)).max().date()
+                    except Exception:  # noqa: BLE001
+                        return False
+                    for f in fields:
+                        s = pd.read_pickle(os.path.join(d, f + '_0.pkl'))
+                        if pd.to_datetime(pd.Series(s.index)).max().date() < last_bar:
+                            return False
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
     def saveFactors(df_factors, factor_list, market, freq, max_workers=8, buffer_size=50):
         """
         保存因子数据到存储系统

@@ -57,7 +57,10 @@ def compute_factors(task_list, market='cn_stock', freq='1d', start_date='', end_
         task_list: alphalist/indicatorlist 文件名列表，如 ['alpha191','alpha101'] 或 ['basics']
         kind: 'alpha' → alphaEngine（alpha 公式）；'indicator' → indicatorEngine（技术指标/基础字段）
     Returns:
-        alpha: computeAlphaBatch 结果；indicator: None（批量计算+落盘）
+        alpha: computeAlphaBatch 结果；
+        indicator: 统计 dict {requested, resolved, unresolved, levels}（批量计算+落盘；
+                   【2026-12-12】原来返回 None。unresolved 是清单里解析不到指标函数的条目——
+                   全部解析不到时不会有任何指标产出，命令行入口会以退出码 2 结束，这里只提示不抛异常）
     """
     _ensure_path()
     if kind == 'alpha':

@@ -32,6 +32,10 @@ def _run(monkeypatch, alpha_list, indicator_list, missing, capsys):
     monkeypatch.setattr(tr, 'task_lists_found', lambda *a, **k: ['alpha101'])
     monkeypatch.setattr(tr.factorTiming, 'install', lambda *a, **k: None)
     monkeypatch.setattr(tr.indicatorEngine, 'getIndicatorList', lambda *a, **k: list(indicator_list))
+    # B53（2026-12-12）：runTask 开算前会把清单条目分成「解析得到 / 解析不到」、算完后查落盘；
+    # 这里指标目录指不到模板，按「全部解析得到、全部已落盘」处理，只看各步骤的先后顺序
+    monkeypatch.setattr(tr.indicatorEngine, 'resolveIndicatorList', lambda lst, *a, **k: (list(lst), []))
+    monkeypatch.setattr(tr.factorManager, 'inspectFactor', lambda *a, **k: {'exists': True})
     monkeypatch.setattr(tr.indicatorEngine, 'computeIndicatorBatch', lambda *a, **k: calls.append('indicators'))
     monkeypatch.setattr(tr.alphaEngine, 'get_alpha_list', lambda *a, **k: list(alpha_list))
     monkeypatch.setattr(tr.alphaEngine, 'computeAlphaBatch', lambda *a, **k: calls.append('alpha'))

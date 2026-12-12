@@ -271,6 +271,35 @@ def task_list_hint(market, freq, task_list):
         f"清单里每行一个公式，例如 alpha101 的写法；目录：{where}")
 
 
+def _year_range(start_date, end_date):
+    """inspectFactor 只认 YYYYMMDD（None = 不限年份）：空串 / 'now' / 其它写法一律按「不限年份」。"""
+    def _ok(s):
+        s = str(s or '').strip()
+        return len(s) == 8 and s.isdigit()
+    sd, ed = str(start_date or '').strip(), str(end_date or '').strip()
+    return (sd, ed) if (_ok(sd) and _ok(ed)) else (None, None)
+
+
+def indicator_unresolved_hint(market, freq, task_list, names):
+    return (
+        f"【finhack】因子计算中止（退出码 2）：清单 {task_list} 里 {len(names)} 条指标，一条都解析不到指标函数。\n"
+        "常见原因：\n"
+        f"  1) 公式清单放错了目录：alpha 公式（alpha101 那种写法）要放在 data/config/factorlist/alphalist/{market}/x{freq}/ 下，"
+        "算出来的因子名是 <清单名>_<序号>；\n"
+        "  2) 指标名与指标函数对不上：指标名写成 <函数名>_<参数…>_<shift>（不带参数就是 <函数名>_0），"
+        "指标模块在 indicators/<市场或 _common>/x1d/ 下，函数里要有 df['<函数名>…'] = … 的赋值。\n"
+        f"解析不到的条目（前 10 个）：{', '.join(names[:10])}")
+
+
+def indicator_no_output_hint(market, freq, names, start_date, end_date):
+    return (
+        f"【finhack】因子计算中止（退出码 2）：{len(names)} 个指标都能解析，但 {market}/{freq} 在 "
+        f"{start_date or '全部年份'} ~ {end_date or '全部年份'} 下一个都没有落盘。\n"
+        "常见原因：①行情基础字段没有入库（先做 finhack factor init market=… freq=…）；"
+        "②指标计算时缺数据或缺服务，看上面的 ERROR / WARNING 日志；③指定的日期区间里没有交易日。\n"
+        f"没有产出的指标（前 10 个）：{', '.join(names[:10])}")
+
+
 class taskRunner:
     @staticmethod
     def runTask(args):
@@ -300,6 +329,17 @@ class taskRunner:
         indicator_list = indicatorEngine.getIndicatorList(args.market,args.freq,task_list)
         alpha_list = alphaEngine.get_alpha_list(args.market,args.freq,task_list)
 
+        # 【2026-12-12 走查 B53】清单里的指标一条都解析不到时，原来各打印一句 wrong indicator_name 就被丢掉，
+        # 引擎只算那组虚拟基础字段，命令行照样退出码 0、0 产出（典型：把公式清单放进了 indicatorlist/ 目录）。
+        # 现在开算之前先分出「解析得到 / 解析不到」：全部解析不到 → 指引并非零退出；部分解析不到 → 提示后继续。
+        resolved, unresolved = indicatorEngine.resolveIndicatorList(indicator_list, args.market, args.freq)
+        if indicator_list and not resolved:
+            print(indicator_unresolved_hint(args.market, args.freq, task_list, unresolved), file=sys.stderr, flush=True)
+            sys.exit(2)
+        if unresolved:
+            print(f"【finhack】提示：清单 {task_list} 里有 {len(unresolved)} 条指标解析不到指标函数，已跳过："
+                  f"{', '.join(unresolved[:10])}{'…' if len(unresolved) > 10 else ''}", file=sys.stderr, flush=True)
+
         def _guard_base_fields():
             # B06：开算前先确认基础字段在。一个都没有（新项目还没做「行情 → 基础字段入库」的典型
             # 状态）→ 给出指引并非零退出，而不是逐因子记一句日志后 exit 0；只是部分缺失 → 告警后继续
@@ -320,10 +360,34 @@ class taskRunner:
         # 把 close_0/high_0/… 按全市场现算一遍（一个季度 78 秒、每个标的一套 pkl），于是「一个都没有就中止
         # 并指引 factor init」永远轮不到触发——新项目不改配置直接 factor run 会闷头算全市场。
         # 带指标任务的清单保持原顺序（指标可能正好产出基础字段，算完再查）。
-        if alpha_list and not indicator_list:
+        if alpha_list and not resolved:
             _guard_base_fields()
         indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
-        if alpha_list and indicator_list:
+        if alpha_list and resolved:
             _guard_base_fields()
+
+        # 【2026-12-12 走查 B53】落盘后验：指标都能解析、却一个都没落盘（没做基础字段入库、缺服务、
+        # 区间内没有交易日、子进程全部出错……）同样不能退出码 0。只是部分指标没产出 → 提示后继续
+        # （财务 / 资金流这类依赖外部数据源的指标，在没有数据的项目里本来就算不出来）。
+        if resolved:
+            _sd, _ed = _year_range(getattr(args, 'start_date', ''), getattr(args, 'end_date', ''))
+            _persisted = []
+            for _n in resolved:
+                try:
+                    _info = factorManager.inspectFactor(_n, market=args.market, freq=args.freq,
+                                                        start_date=_sd, end_date=_ed, only_exists=True)
+                except Exception:  # noqa: BLE001 —— 检查本身出错按「没有」处理
+                    _info = None
+                if (_info or {}).get('exists'):
+                    _persisted.append(_n)
+            if not _persisted:
+                print(indicator_no_output_hint(args.market, args.freq, resolved,
+                                               getattr(args, 'start_date', ''), getattr(args, 'end_date', '')),
+                      file=sys.stderr, flush=True)
+                sys.exit(2)
+            if len(_persisted) < len(resolved):
+                _miss = [n for n in resolved if n not in _persisted]
+                print(f"【finhack】提示：{len(_miss)} 个指标在本次区间内没有落盘（缺数据源或计算失败，看上面的日志）："
+                      f"{', '.join(_miss[:10])}{'…' if len(_miss) > 10 else ''}", file=sys.stderr, flush=True)
         # 保持原样：无条件调用（空清单由 computeAlphaBatch 自己处理）
         alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))

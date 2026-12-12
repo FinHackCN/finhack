@@ -300,18 +300,23 @@ class TestEveryTimeseriesEntryComputes:
         # 参数写得不像数字：退回默认值而不是抛异常
         assert mod.EMA(df.copy(), ['EMA', 'abc'])['EMA'].notna().sum() > 0
 
-    @pytest.mark.xfail(strict=True, reason='B51（引擎 indicatorEngine.getAllIndicatorRelation）：同一个函数的多个参数化指标'
-                                             '（RSI_0 与 RSI_14_0、VAR_5/15/30/14 …）被分到同一组，computeIndicator 对每组只调一次函数、'
-                                             '把输出列改名成组里第一个指标——其余变体「未找到预期的列」不产出。修好之后把本标记去掉。')
     def test_variants_of_one_function_are_not_lumped_into_one_group(self, _engine):
-        """清单里同一个函数的多个参数化指标（RSI_0 / RSI_14_0）不能被塞进同一组：一组只算一次，另一个就没了。"""
+        """清单里同一个函数的多个参数化指标（RSI_0 / RSI_14_0）不能被塞进同一组：一组只算一次，另一个就没了。
+
+        2026-12-12 引擎侧已修（indicatorEngine 的分组键带上参数段）：同函数、同参数的指标——包括 BBANDS 的
+        UPPER_0 / MIDDLE_0 / LOWER_0 这类多输出列——仍在同一组只算一次；参数不同的各自成组。
+        """
         E = _engine
         names = E.indicatorEngine.getIndicatorList('cn_stock', '1d', 'woldy')
-        groups = E.indicatorEngine.getAllIndicatorRelation(names, 'cn_stock', '1d')['parallel_groups']
+        rel = E.indicatorEngine.getAllIndicatorRelation(names, 'cn_stock', '1d')
+        graph = rel['dependency_graph']
         lumped = []
-        for level in groups:
+        for level in rel['parallel_groups']:
             for group in level:
-                funcs = [str(item).split('_')[0] for item in group]
-                if len(set(funcs)) != len(funcs):
+                by_func = {}
+                for item in group:
+                    params = '' if graph[item]['is_base_field'] else '_'.join(item.split('_')[1:-1])
+                    by_func.setdefault(graph[item]['function'], set()).add(params)
+                if any(len(v) > 1 for v in by_func.values()):
                     lumped.append(group)
         assert lumped == [], '这些组里同一个函数出现了多个参数化指标：%s' % lumped
