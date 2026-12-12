@@ -32,7 +32,7 @@ def BBANDS(df,p):
 
 @factor_node(family='DEMA', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['DEMA'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 6 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 6（两重 EMA），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def DEMA(df,p):
         df['DEMA']=ta.DEMA(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -40,7 +40,7 @@ def DEMA(df,p):
 
 @factor_node(family='EMA', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['EMA'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 4 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 4（单层 EMA 每根衰减 2/(n+1)），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def EMA(df,p):
         df['EMA'] =ta.EMA(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -112,7 +112,7 @@ def SMA(df,p):
 
 @factor_node(family='T3', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['T3'],
-             lookback=lambda p: 6 * _n(p, 1, 90))   # T3 是六重 EMA：热身 6×(周期-1) 根，默认 534 根（超过一年）
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（六重 EMA 级联），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def T3(df,p):
         df['T3'] =ta.T3(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -120,7 +120,7 @@ def T3(df,p):
 
 @factor_node(family='TEMA', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['TEMA'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 7 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 7（三重 EMA），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def TEMA(df,p):
         df['TEMA']=ta.TEMA(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -144,7 +144,7 @@ def WMA(df,p):
 
 @factor_node(family='ADX', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['ADX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 12 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 12（DX 再做一层 Wilder 平滑，级联），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def ADX(df,p):
         df['ADX']=ta.ADX(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -152,7 +152,7 @@ def ADX(df,p):
 
 @factor_node(family='ADXR', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['ADXR'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 12 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 12（ADX 的再平均），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def ADXR(df,p):
         df['ADXR']=ta.ADXR(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -208,7 +208,7 @@ def CMO(df,p):
 
 @factor_node(family='DX', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['DX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 10 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 10（由平滑后的 ±DI 算出，级联残差按 x·e^-x 衰减），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def DX(df,p):
         df['DX'] =ta.DX(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -248,7 +248,7 @@ def MFI(df,p):
 
 @factor_node(family='MINUSDI', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['MINUSDI'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（单层 Wilder 平滑），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def MINUS_DI(df,p):
         df['MINUSDI']     = ta.MINUS_DI(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -272,7 +272,7 @@ def MOM(df,p):
 
 @factor_node(family='PLUSDI', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['PLUSDI'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（单层 Wilder 平滑），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def PLUS_DI(df,p):
         df['PLUSDI']      = ta.PLUS_DI(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -320,7 +320,7 @@ def ROCR100(df,p):
 
 @factor_node(family='RSI', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['RSI'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（单层 Wilder 平滑），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def RSI(df,p):
         df['RSI']=ta.RSI(df['close'],_n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -344,7 +344,7 @@ def STOCHF(df,p):
 
 @factor_node(family='STOCHRSI', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['FASTKRSI', 'FASTDRSI'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（先 RSI（Wilder）再做窗口），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def STOCHRSI(df,p):
         df['FASTKRSI'], df['FASTDRSI'] = ta.STOCHRSI(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -352,7 +352,7 @@ def STOCHRSI(df,p):
 
 @factor_node(family='TRIX', kind='ts',
              inputs=lambda p: ['close'], outputs=lambda p: ['TRIX'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 10 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 10（三重 EMA 的变化率，数值小、相对差放大），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def TRIX(df,p):
         df['TRIX']=ta.TRIX(df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -400,7 +400,7 @@ def OBV(df,p):
 
 @factor_node(family='ATR', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['ATR'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（单层 Wilder 平滑），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def ATR(df,p):
         df['ATR']=ta.ATR(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
@@ -408,7 +408,7 @@ def ATR(df,p):
 
 @factor_node(family='NATR', kind='ts',
              inputs=lambda p: ['close', 'high', 'low'], outputs=lambda p: ['NATR'],
-             lookback=lambda p: 270)
+             lookback=lambda p: 8 * _n(p, 1, 90))   # 【B58】递归类指标：预热 = 周期 × 8（ATR 的归一化），引擎据此把加载起点再往前挪；原来写死 270 根不够
 def NATR(df,p):
         df['NATR']=ta.NATR(df['high'], df['low'], df['close'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 

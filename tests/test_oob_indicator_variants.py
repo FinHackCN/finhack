@@ -293,11 +293,11 @@ class TestLongWarmup:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         dl = E.indicatorEngine._declaredLookback
-        assert dl(mod.T3, 'T3_14_0') == 84 and dl(mod.T3, 'T3_0') == 540, 'T3 是六重 EMA：热身 6×(周期-1)'
-        assert dl(mod.TEMA, 'TEMA_0') == 270 and dl(mod.EMA, 'EMA_14_0') == 270      # 模板里写死的保守声明
+        assert dl(mod.T3, 'T3_14_0') == 112 and dl(mod.T3, 'T3_0') == 720, 'T3 是六重 EMA 级联：【B58】起按 8×周期预热（原 6×(周期-1) 的残差 1.6e-3）'
         assert dl(mod.BOP, 'BOP_0') is None                                          # 没有声明（不用预热）
         assert dl(lambda df, p: df, 'X_0') is None                                   # 普通函数
-        assert dl(mod.T3, 'T3_abc_0') == 540                                        # 周期不像数字 → 模板按默认周期 90 求预热
+        assert dl(mod.T3, 'T3_abc_0') == 720                                        # 周期不像数字 → 模板按默认周期 90 求预热
+        # 【B58】递归类指标改按「周期 × 倍数」声明（T3 8×、TEMA 7×、EMA 4×），倍数的依据见 tests/test_oob_recursive_warmup.py
         assert dl(mod.MAXINDEX, 'MAXINDEX_120_0') == 120                             # 索引类按真实热身声明（不额外预热）
 
     def test_long_warmup_indicators_are_not_blank(self, env):
