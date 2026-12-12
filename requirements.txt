@@ -8,7 +8,7 @@ alphalens-reloaded==0.4.5
     # via -r requirements.in
 annotated-types==0.7.0
     # via pydantic
-anyio==4.8.0
+anyio==4.14.2
     # via
     #   httpx
     #   openai
@@ -59,23 +59,24 @@ empyrical-reloaded==0.5.11
     #   alphalens-reloaded
 executing==2.2.0
     # via stack-data
-filelock==3.17.0
+filelock==4.3.0; python_version >= "3.11"
+filelock==3.20.3; python_version < "3.11"
     # via -r requirements.in
 flask==3.1.3
     # via -r requirements.in
-fonttools==4.56.0
+fonttools==4.60.2
     # via matplotlib
 frozendict==2.4.6
     # via yfinance
-fsspec==2025.2.0
+fsspec==2026.6.0
     # via dask
 gplearn==0.4.2
     # via -r requirements.in
 grpcio==1.70.0
     # via -r requirements.in
-h11==0.14.0
+h11==0.16.0
     # via httpcore
-httpcore==1.0.7
+httpcore==1.0.9
     # via httpx
 httpx==0.28.1
     # via openai
@@ -90,7 +91,7 @@ itsdangerous==2.2.0
     # via flask
 jedi==0.19.2
     # via ipython
-jinja2==3.1.5
+jinja2==3.1.6
     # via flask
 jiter==0.8.2
     # via openai
@@ -104,7 +105,7 @@ locket==1.0.0
     # via partd
 loguru==0.7.3
     # via -r requirements.in
-lxml==5.3.1
+lxml==6.1.0
     # via tushare
 # 【2026-12-09】补声明：trainer/lightgbm 是核心训练路径的顶层 import，此前未声明（全新环境装完即缺）。
 # 版本对齐生产环境。mysql-connector / mysql-connector-python / mysql-connector-repackaged 三个包
@@ -176,7 +177,8 @@ peewee==3.17.3
     #   yfinance
 pexpect==4.9.0
     # via ipython
-pillow==11.1.0
+pillow==13.0.0; python_version >= "3.11"
+pillow==12.3.0; python_version < "3.11"
     # via matplotlib
 platformdirs==4.3.6
     # via yfinance
@@ -184,7 +186,7 @@ plotext==5.3.2
     # via -r requirements.in
 prompt-toolkit==3.0.50
     # via ipython
-protobuf==5.29.3
+protobuf==5.29.6
     # via -r requirements.in
 psutil==7.0.0
     # via
@@ -194,13 +196,13 @@ ptyprocess==0.7.0
     # via pexpect
 pure-eval==0.2.3
     # via stack-data
-pyarrow==19.0.1
+pyarrow==23.0.1
     # via -r requirements.in
 pydantic==2.10.6
     # via openai
 pydantic-core==2.27.2
     # via pydantic
-pygments==2.19.1
+pygments==2.20.0
     # via ipython
 pymysql==1.1.1
     # via -r requirements.in
@@ -248,7 +250,8 @@ sniffio==1.3.1
     # via
     #   anyio
     #   openai
-soupsieve==2.6
+soupsieve==4.0.0; python_version >= "3.11"
+soupsieve==2.10.0; python_version < "3.11"
     # via beautifulsoup4
 sqlalchemy==2.0.38
     # via -r requirements.in
@@ -294,7 +297,7 @@ wcwidth==0.2.13
     # via prompt-toolkit
 websocket-client==1.8.0
     # via tushare
-werkzeug==3.1.6
+werkzeug==3.1.9
     # via flask
 yfinance>=0.2.65
     # via quantstats
