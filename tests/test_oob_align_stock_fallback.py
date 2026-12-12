@@ -135,4 +135,4 @@ class TestAlignStockFactorsFromDb:
         state['result'] = pd.DataFrame(rows, columns=['code', 'ts_code', 'industry', 'vp', 'date'])
         out = A.alignStockFactors(_frame(), 'stock_finhack_rim', 'date', filed='vp', conv=1, db='finhackcn')
         s = out.xs('600000.SH', level='code').sort_index()
-        assert list(s['vp']) == [0.0, 10.0, 20.0, 30.0, 40.0] and s['vp'].dtype.kind == 'f'
+        assert list(s['vp']) == [0, 10, 20, 30, 40] and s['vp'].dtype.kind in 'if'      # 转回数值（整数串 → int，小数串 → float）
