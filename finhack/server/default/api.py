@@ -1225,7 +1225,7 @@ def factor_delete():
 @api_bp.route('/analysis_record', methods=['DELETE'])
 def analysis_record_delete():
     """删除分析记录（factors_analysis 行，不动因子文件/pkl）——榜单废记录治理。
-    body {factor_names:[...]}（≤200，\w+ 校验）。"""
+    body {factor_names:[...]}（≤200，\\w+ 校验）。"""
     from finhack.library.db import DB
     data = request.get_json(silent=True) or {}
     names = data.get('factor_names') or []

@@ -36,6 +36,14 @@ FinHack®，一个易于拓展的量化金融框架，它在当前版本中集�
 Windows / macOS 尚未在真机实测（核心命令行流程在「模拟 Windows 接口面」的走查里可通过）。已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。
 MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（缓存自动降级为文件），一键创建见 `script/docker.sh`。
 
+**持续集成**（`.github/workflows/ci.yml`，每次推送与 PR 自动跑，记录见 [Actions](https://github.com/FinHackCN/finhack/actions/workflows/ci.yml)）：
+
+| job | 平台 | 内容 | 要求 |
+|---|---|---|---|
+| `pytest` | Ubuntu × Python 3.10 / 3.11 / 3.12 / 3.13 | 按下面的步骤安装 → 全部源码可编译 → 全量测试（零网络，不需要 MySQL / Redis / 行情）→ 命令行冒烟 | 必须通过 |
+| `smoke` | macOS / Windows / Ubuntu × Python 3.12 | 安装 → 关键模块导入（项目外与项目内）→ 命令行冒烟（版本、帮助、新建项目） | 必须通过 |
+| 〃 同一 job 的最后一步 | 同上 | 全量测试 | **观察项**：这两个平台的测试从未在真机上跑过，已知有测试依赖 POSIX 专有接口，失败不影响结论，日志上传留档，等清零后再转为必须通过 |
+
 ```bash
 git clone https://github.com/FinHackCN/finhack.git && cd finhack
 

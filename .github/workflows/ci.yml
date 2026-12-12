@@ -1,0 +1,117 @@
+name: CI
+
+# 持续集成：每次推送到 new / main、每个 PR，以及手动触发时跑。
+#
+#   pytest  —— Linux 上受支持的每个 Python 版本（3.10～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
+#              必须全绿。不需要任何外部服务（MySQL / Redis / 行情）：测试全部零网络，冒烟只验证「没装数据库时命令给出指引」。
+#   smoke   —— macOS / Windows / Linux 各一个 job（Python 3.12）：安装 → 关键模块导入 → 命令行冒烟。
+#              安装与冒烟必须通过；随后的全量测试目前是**观察项**（continue-on-error，日志上传留档）——
+#              这两个平台上的测试从未在真机上跑过，已知若干测试依赖 POSIX 专有接口（fcntl / fork / /proc），失败是预期内的，
+#              结果用来逐步把跨平台问题清掉，等清零后再去掉 continue-on-error。
+#
+# 运行记录与徽章：https://github.com/FinHackCN/finhack/actions/workflows/ci.yml
+
+on:
+  push:
+    branches: [new, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  FINHACK_LOG_LEVEL: WARNING
+
+jobs:
+  pytest:
+    name: pytest (ubuntu, py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: 安装（README「安装（从源码）」的路径）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 全部源码可编译
+        run: python -m compileall -q -f finhack tests examples setup.py
+      - name: 全量测试（零网络，不需要 MySQL / Redis / 行情）
+        run: python -m pytest -q -p no:cacheprovider tests
+      - name: 命令行冒烟（版本、帮助、新建项目、没入库时给指引）
+        run: |
+          set -euo pipefail
+          FH="python -m finhack.core.command.finhack"
+          $FH --version
+          $FH -h
+          $FH project create -p "$RUNNER_TEMP/smoke_project"
+          cd "$RUNNER_TEMP/smoke_project"
+          # 没做基础字段入库就 factor run：应当退出码 2 并给出中文指引（而不是 traceback 或静默成功）
+          set +e
+          $FH factor run market=cn_stock freq=1d task_list=alpha101
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+
+  smoke:
+    name: 安装与冒烟 (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+        python: ['3.12']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: 安装（README「安装（从源码）」的路径）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 全部源码可编译
+        run: python -m compileall -q -f finhack tests examples setup.py
+      - name: 关键模块可导入（项目外：命令行入口、dashboard API、函数式 API、路径解析）
+        run: |
+          python -c "import finhack, finhack.core.command.finhack, finhack.server.default.api, finhack.api.functional, finhack.library.runtime_paths; print('import ok')"
+      - name: 命令行冒烟
+        run: |
+          set -euo pipefail
+          FH="python -m finhack.core.command.finhack"
+          $FH --version
+          $FH -h
+          $FH project create -p "$RUNNER_TEMP/smoke_project"
+      - name: 关键模块可导入（项目内：指标引擎、alpha 引擎、回测、训练——它们依赖项目级的 runtime 模块）
+        run: |
+          cd "$RUNNER_TEMP/smoke_project"
+          python -c "import sys; sys.path[:0] = ['.', 'data/cache']; import runtime.constant; import finhack.factor.default.indicatorEngine, finhack.factor.default.alphaEngine, finhack.trader.backtest.backtest_trader, finhack.trainer.lightgbm.lightgbm_trainer; print('import in project ok')"
+      - name: 全量测试（跨平台观察项：已知有测试依赖 POSIX 专有接口，失败不影响本 job 的结论）
+        continue-on-error: true
+        run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
+      - name: 上传测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-${{ matrix.os }}-py${{ matrix.python }}
+          path: pytest.log
+          if-no-files-found: ignore
