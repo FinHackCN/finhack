@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """akshare 免费数据源采集器单测——全程 mock，不碰网络。
 
-用 FakeAk 顶替 akshare 客户端：返回结构照抄 akshare 源码里的真实列名（stock_info_a_code_name /
-tool_trade_date_hist_sina / stock_zh_a_hist），这样 mock 与真实接口「同构」，测试过了才说明真跑得通。
-覆盖：落盘口径（手→股→落盘 手/千元）、复权因子、断点续抓、失败隔离与熔断、防覆盖护栏、dry_run、
+用 FakeAk 顶替 akshare 客户端：返回结构照抄 akshare 源码里的真实列名，这样 mock 与真实接口「同构」，测试过了才说明真跑得通。
+2026-12-13 的教训：akshare 1.20.45 / 1.20.46 把两个接口改了名（tool_trade_date_hist_sina → calendar_trade_date_hist_sina、
+stock_zh_a_hist → stock_zh_a_hist_em），这里的替身还是旧名——单测全绿，而按 README 新装的环境里第一只股票就失败。
+所以 FakeAk 保留旧名（= 旧版 akshare 的接口面），另加 FakeAkNewNames（= 新版的接口面），并且每个用例都对着
+**当前真实安装的 akshare 模块**核对一遍接口面（只取函数、不发请求）。
+覆盖：落盘口径（手→股→落盘 手/千元）、复权因子、断点续抓、失败隔离与熔断、防覆盖护栏、dry_run、新旧接口名、
 以及「模块顶层 import akshare」——这是框架能在缺包时给出中文提示的前提。
 """
 import ast
@@ -481,3 +484,118 @@ class TestFrameworkContract:
                                         ('0,0', (0.0, 0.0))])      # '0,0' = 两次零等待重试，不等于 '0'（不重试）
     def test_retry_waits_parsing(self, v, exp):
         assert ac._parse_waits(v, ac.DEFAULT_RETRY_WAITS) == exp
+
+
+# ---------------------------------------------------------------------------
+# 接口的新旧名字（akshare 1.20.45 / 1.20.46 改名）
+# ---------------------------------------------------------------------------
+class FakeAkNewNames(FakeAk):
+    """akshare ≥1.20.46 的接口面：只有新名，取旧名直接抛 AttributeError（与真实模块的 __getattr__ 行为一致）。"""
+
+    _RENAMED = {'stock_zh_a_hist': 'stock_zh_a_hist_em',
+                'tool_trade_date_hist_sina': 'calendar_trade_date_hist_sina'}
+
+    def __getattr__(self, name):
+        if name in self._RENAMED:
+            raise AttributeError(f'{name} 已更名，请改用 ak.{self._RENAMED[name]}')
+        raise AttributeError(name)
+
+    def calendar_trade_date_hist_sina(self):
+        return FakeAk.tool_trade_date_hist_sina(self)       # 列不变：trade_date（date 对象）
+
+    def stock_zh_a_hist_em(self, symbol, period='daily', start_date='', end_date='', adjust=''):
+        df = FakeAk.stock_zh_a_hist(self, symbol, period, start_date, end_date, adjust)
+        if len(df):                                   # 新接口多一列「股票代码」，位置在第 2 列
+            df.insert(1, '股票代码', symbol)
+        return df
+
+
+class FakeAkNoNames:
+    """既没有新名也没有旧名的客户端（上游再改一次名的情形）。"""
+
+
+class TestApiNames:
+    def test_new_akshare_names_work_when_old_names_are_gone(self, tmp_path):
+        """按 README 新装的环境（akshare ≥1.20.46）：行情、复权因子、日历都要照常落盘。"""
+        c, ok, built = _run(tmp_path, FakeAkNewNames(days=DAYS))
+        assert ok, [r.errors for r in c.results if not r.ok]
+        assert c.stats['done'] == 2 and c.stats['failed'] == 0 and c.stats['adj_rows'] == 6
+        k = _read(_kpath(tmp_path, '600519.SH'))
+        assert len(k) == 3 and k['time'].iloc[0] == '2024-01-02 09:30:00+08:00'
+        assert k['volume'].tolist() == [1000.0, 2000.0, 3000.0]
+        assert os.path.exists(_kpath(tmp_path, '000001.SZ'))
+        cal = pd.read_csv(c.calendar_path('cn_stock'))
+        assert cal['cal_date'].tolist() == [20240104, 20240103, 20240102]
+        adj = pd.read_csv(c.adj_path('cn_stock'))
+        assert (adj['adj_factor'] == 2.0).all()
+        assert c._api_names == {'stock_zh_a_hist_em': 'stock_zh_a_hist_em',
+                                'calendar_trade_date_hist_sina': 'calendar_trade_date_hist_sina'}
+
+    def test_old_akshare_names_still_work(self, tmp_path):
+        """旧版 akshare（只有旧名）照常可用，不会被这次适配弄坏。"""
+        c, ok, _ = _run(tmp_path, FakeAk(days=DAYS))
+        assert ok and c.stats['done'] == 2 and c.stats['adj_rows'] == 6
+        assert c._api_names == {'stock_zh_a_hist_em': 'stock_zh_a_hist',
+                                'calendar_trade_date_hist_sina': 'tool_trade_date_hist_sina'}
+
+    def test_prefers_the_new_name_when_both_exist(self, tmp_path):
+        """两个名字都在（过渡期的 akshare）：走新名。"""
+        both = FakeAkNewNames(days=DAYS)
+        both.stock_zh_a_hist = lambda **kw: pytest.fail('新旧名并存时不应再调旧名')
+        both.tool_trade_date_hist_sina = lambda: pytest.fail('新旧名并存时不应再调旧名')
+        c, ok, _ = _run(tmp_path, both)
+        assert ok and c.stats['done'] == 2
+        assert set(c._api_names.values()) == {'stock_zh_a_hist_em', 'calendar_trade_date_hist_sina'}
+
+    def test_both_names_missing_gives_an_actionable_error(self, tmp_path):
+        c = ac.AkshareCollector(project_path=str(tmp_path), client=FakeAkNoNames())
+        for names in (ac._API_HIST, ac._API_CAL):
+            with pytest.raises(AttributeError, match='changelog'):
+                c._api(names)
+
+    def test_resolves_on_the_real_installed_akshare_module(self, tmp_path):
+        """对着**当前真实安装的** akshare 模块核对接口面（只取函数、不发请求）：
+        替身跟上游脱节就是 2026-12-13 那次「单测全绿、新装环境第一只股票就失败」的原因。"""
+        real = ac.ak
+        ver = getattr(real, '__version__', '?')
+        c = ac.AkshareCollector(project_path=str(tmp_path))
+        assert c._client is real
+        hist = c._api(ac._API_HIST)
+        cal = c._api(ac._API_CAL)
+        assert callable(hist) and callable(cal), f'akshare {ver} 上解析出的接口不可调用'
+        import inspect
+        params = list(inspect.signature(hist).parameters)
+        assert params[:5] == ['symbol', 'period', 'start_date', 'end_date', 'adjust'], params
+
+    def test_new_names_end_to_end_on_the_real_module_face(self, tmp_path, monkeypatch):
+        """在真实模块的接口面上走完「一只股票：日线 + 复权因子」（函数换成不发请求的桩，列名照抄真实接口）。"""
+        real = ac.ak
+        if getattr(real, 'stock_zh_a_hist_em', None) is None:
+            pytest.skip('已安装的 akshare 还是旧名（<1.20.46）；旧名路径由 test_old_akshare_names_still_work 覆盖')
+        calls = []
+
+        def fake_hist(symbol, period='daily', start_date='', end_date='', adjust=''):
+            calls.append((symbol, adjust, start_date, end_date))
+            price = 12.0 * (2.0 if adjust == 'hfq' else 1.0)
+            return pd.DataFrame([('2024-01-02', symbol, price * 1.01, price, price * 1.02, price * 0.99, 1000, 1000 * 100 * price)],
+                                columns=['日期', '股票代码', '开盘', '收盘', '最高', '最低', '成交量', '成交额'])
+
+        monkeypatch.setattr(real, 'stock_zh_a_hist_em', fake_hist)
+        c = ac.AkshareCollector(project_path=str(tmp_path),
+                                args=SimpleNamespace(start_date='20240101', end_date='20240131',
+                                                     request_interval=0, retry_waits='0'))
+        c.build_cache = lambda *a, **k: []
+        assert c.collect_one('600036.SH') == 'done'
+        k = _read(_kpath(tmp_path, '600036.SH'))
+        assert len(k) == 1 and k['close'].iloc[0] == 12.0 and k['volume'].iloc[0] == 1000.0   # 成交量样本不足 3 行：按「手」
+        assert calls == [('600036', '', '20240101', '20240131'), ('600036', 'hfq', '20240101', '20240131')]
+
+    def test_source_no_longer_calls_the_old_names_directly(self):
+        """防回归：采集器里不能再出现 self._client.<旧名>(...) 的直接调用，只能经 _api 解析。"""
+        tree = ast.parse(Path(ac.__file__).read_text(encoding='utf-8'))
+        old = {'stock_zh_a_hist', 'tool_trade_date_hist_sina'}
+        direct = [n.func.attr for n in ast.walk(tree)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr in old and isinstance(n.func.value, ast.Attribute)
+                  and n.func.value.attr == '_client']
+        assert direct == []

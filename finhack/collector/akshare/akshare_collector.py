@@ -30,7 +30,9 @@ akshare 免费数据源采集器 —— A 股日线 + 复权因子 + 交易日�
 
 已知限制（如实告知，不粉饰）：
     * 免费公开接口无 SLA：偶发限流/字段变动。连续多票失败会自动中止并保留断点，重跑即续。
-    * akshare 的 stock_zh_a_hist 以「代码是否 6 开头」判定市场，北交所（8/4/9 开头）能否取到数据取决于
+    * 行情接口在 akshare 1.20.46 由 stock_zh_a_hist 改名为 stock_zh_a_hist_em，交易日历接口在 1.20.45 由
+      tool_trade_date_hist_sina 改名为 calendar_trade_date_hist_sina；两套名字都认（新名优先，见 _API_HIST / _API_CAL）。
+    * 行情接口以「代码是否 6 开头」判定市场，北交所（8/4/9 开头）能否取到数据取决于
       东方财富的市场编码，实测结果见 docs/数据源接入规范.md；取不到的会记 DEBUG 并跳过，不会写空文件。
     * 复权因子取「后复权收盘 / 不复权收盘」。注意：它只保证**自身是自洽的比例**（下游前后复权只用因子比值）。
       2026-12-10 实测与 tushare 的 adj_factor 相比，基准差一个常数（正常），但一个月内的比值序列还有
@@ -62,6 +64,12 @@ logger = logging.getLogger('finhack.collector.akshare')
 MARKET = 'cn_stock'
 DEFAULT_START = '20100101'
 DB_TABLE = 'astock_price_daily'   # 写库模式的落表：沿用 tushare 表名与列名，导出器才认得
+# 用到的两个接口的新旧名字（新名在前）。akshare 1.20.45 / 1.20.46 把它们改了名，新版里取旧名直接抛
+# AttributeError（2026-12-13 净室实测：按 README `pip install -e ".[akshare]"` 装到 1.20.78，README 的
+# 「没有 token，五分钟跑通」第一只股票就失败、连续 10 只后熔断；日历 likewise 取不到，只是被降级成告警）。
+# 参数与这里用到的列改名前后一致（新行情接口多一列「股票代码」，按列名取值不受影响）。
+_API_HIST = ('stock_zh_a_hist_em', 'stock_zh_a_hist')
+_API_CAL = ('calendar_trade_date_hist_sina', 'tool_trade_date_hist_sina')
 _HEAD_GAP_HINT_DAYS = 10          # 头部缺口超过这么多天，才提示用户「可以 backfill」；节假日的细微空档不打扰
 # 单次请求的重试退避（秒）。公开接口与出口链路都会偶发断连——2026-12-10 实测同一分钟内 7 次请求里 6 次
 # ProxyError，隔几秒重试即恢复。重试仍失败才算该票失败（计入连续失败熔断）。
@@ -159,6 +167,7 @@ class AkshareCollector(BaseCollector):
     def __init__(self, args=None, project_path: Optional[str] = None, client=None):
         super().__init__(args, project_path, source='akshare')
         self._client = client if client is not None else ak      # 可注入：单测 mock，不碰网络
+        self._api_names = {}                                     # {接口: 本次实际调用的名字}，日志只打一次
         today = dt.date.today().strftime('%Y%m%d')
         self.start_date = _to_d8(getattr(args, 'start_date', None), DEFAULT_START)
         self.end_date = _to_d8(getattr(args, 'end_date', None), today)
@@ -236,7 +245,7 @@ class AkshareCollector(BaseCollector):
         """交易日历（新浪）。取不到不阻断——DataInterface 无日历时回退为「排周末」，
         但 A 股节假日会不准，所以明确告警让用户知道。"""
         try:
-            raw = self._client.tool_trade_date_hist_sina()       # 列: trade_date (date 对象)，均为开市日
+            raw = self._api(_API_CAL)()                        # 列: trade_date (date 对象)，均为开市日
         except Exception as e:
             logger.warning('交易日历获取失败(%s: %s)——回测日历将按「排周末」近似，节假日可能不准；'
                             '可稍后单独重跑或手工提供 %s', type(e).__name__, str(e)[:120], self.calendar_path(MARKET))
@@ -317,14 +326,35 @@ class AkshareCollector(BaseCollector):
             if self.request_interval:
                 time.sleep(self.request_interval)
             try:
-                return self._client.stock_zh_a_hist(symbol=code[:6], period='daily',
-                                                    start_date=start, end_date=end, adjust=adjust)
+                return self._api(_API_HIST)(symbol=code[:6], period='daily',
+                                            start_date=start, end_date=end, adjust=adjust)
             except Exception as e:
                 last = e
                 if attempt + 1 < len(waits):
                     logger.info('%s %s 行情请求失败(%s: %s)，%.0fs 后重试(%d/%d)', code, adjust or '不复权',
                                 type(e).__name__, str(e)[:80], waits[attempt + 1], attempt + 1, len(waits) - 1)
         raise last
+
+    def _api(self, names: Sequence[str]):
+        """在客户端上按先后顺序找一个存在的接口并返回（不发请求）。
+
+        新名优先；新版 akshare 里没有旧名、旧版 akshare 里没有新名，两种安装都要能用。
+        真实用法见 _API_HIST / _API_CAL；这里同时是单测核对「替身与真实模块接口面一致」的入口。
+        """
+        missing = []
+        for name in names:
+            fn = getattr(self._client, name, None)       # 模块级 __getattr__ 对已改名的接口抛 AttributeError，同样落到 None
+            if fn is not None:
+                if self._api_names.get(names[0]) != name:
+                    self._api_names[names[0]] = name
+                    logger.info('akshare 接口 %s：本次调用 %s（%s）', names[0], name,
+                                '新名' if name == names[0] else '旧名')
+                return fn
+            missing.append(name)
+        ver = getattr(self._client, '__version__', '') or ''
+        raise AttributeError(
+            f'当前 akshare{(" " + ver) if ver else ""} 里找不到接口 {names[0]}（旧名 {names[1]} 也没有）：'
+            '上游可能又改了名，请到 https://akshare.akfamily.xyz/changelog.html#changelog-rename 核对后更新 _API_HIST / _API_CAL')
 
     def _resolve_shares_per_unit(self, raw: pd.DataFrame, code: str) -> float:
         """返回「1 个源成交量单位 = 多少股」。探测成功才缓存——样本不足时不固化，留给后面的票再判。"""
