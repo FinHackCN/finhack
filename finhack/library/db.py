@@ -363,6 +363,38 @@ class DB:
         finally:
             DB._write_lock.release()
     
+    # 「表不存在」的报错：SQLite「no such table: x」/ DuckDB「Table with name x does not exist!」/
+    # MySQL「Table 'db.x' doesn't exist」。括号里是表名。
+    _MISSING_TABLE = re.compile(
+        r"(?i)no\s+such\s+table:\s*[`\"'\[]?(\w+)"
+        r"|table\s+with\s+name\s+[`\"'\[]?(\w+)[`\"'\]]?\s+does\s+not\s+exist"
+        r"|table\s+[`\"'\[]?(?:\w+\.)?(\w+)[`\"'\]]?\s+doesn'?t\s+exist")
+    _DELETE_TARGET = re.compile(r"(?i)^\s*(?:/\*.*?\*/\s*)?delete\s+from\s+[`\"'\[]?(\w+)")
+
+    @staticmethod
+    def _deleted_missing_table(sql: str) -> bool:
+        """刚才那次 DELETE 失败，是不是因为要删的表根本不存在。
+
+        「先删当天、再追加」的采集器在空库上第一次跑时表还没建（全量采集从 2000-01-04 起逐日删、写）：
+        表都没有，就没有旧数据可删，删除的目的已经达到——算成功，不能让它停下来。
+        只认「报错里的表名 == DELETE FROM 的表名」这一种情形，别的一律不算。
+        """
+        from finhack.library.monitor import last_db_error
+        err = last_db_error()
+        if err is None:
+            return False
+        target = DB._DELETE_TARGET.match(sql or '')
+        if not target:
+            return False
+        m = DB._MISSING_TABLE.search(str(err))
+        if not m:
+            return False
+        missing = next((g for g in m.groups() if g), None)
+        if not missing or missing.lower() != target.group(1).lower():
+            return False
+        Log.logger.info(f"表 {missing} 还不存在，没有旧数据要删，删除按已完成处理")
+        return True
+
     @staticmethod
     def delete(sql: str, connection='default', raise_on_fail: bool = False) -> bool:
         """
@@ -371,10 +403,10 @@ class DB:
         Args:
             sql: SQL语句
             connection: 数据库连接名
-            raise_on_fail: 拿不到写入锁（等 5 分钟）或执行异常时是否抛出
+            raise_on_fail: 拿不到写入锁（等 5 分钟）、SQL 出错或执行异常时是否抛出
 
         Returns:
-            删除是否真的执行了。拿不到锁或执行异常时，默认（历史行为）只记 ERROR 日志并返回
+            删除是否真的执行了。拿不到锁、SQL 出错或执行异常时，默认（历史行为）只记 ERROR 日志并返回
             False；raise_on_fail=True 时直接抛出。「先删当天、再追加」的调用方必须检查结果——
             删除没执行而后面照样追加，表里就是同一天两份（2026-10-28 的 A 股日线 11,140 行 = 5,570×2）。
         """
@@ -401,11 +433,20 @@ class DB:
 
             adapter = DbAdapterFactory.get_adapter(connection)
             try:
-                adapter.delete(sql)
+                deleted = adapter.delete(sql)
             except Exception as e:
                 if raise_on_fail:
                     raise
                 Log.logger.error(f"执行删除异常: {str(e)}")
+                return False
+            # 适配器只有在 SQL 真的执行了才返回 True。SQL 出错（列名写错…）时适配器不抛——
+            # dbMonitor 记一条 ERROR 就返回 None——原来这里不看返回值一律算成功（2026-12-13 实测：
+            # DELETE FROM 不存在的表、列名拼错，经 DB.delete 都返回 True）。
+            if deleted is not True and not DB._deleted_missing_table(sql):
+                msg = f"删除没有执行（SQL 出错，详见上面的 ERROR 日志）: {sql[:100]}"
+                if raise_on_fail:
+                    raise RuntimeError(msg)
+                Log.logger.error(msg)
                 return False
             return True
         finally:

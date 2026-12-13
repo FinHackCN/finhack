@@ -180,8 +180,12 @@ class SQLiteAdapter(DbAdapter):
             raise sqlite3.OperationalError("获取数据库连接失败，原因未知")
     
     @dbMonitor
-    def exec_sql(self, sql: str) -> None:
-        """执行SQL语句，兼容MySQL和SQLite语法差异，增强重试机制"""
+    def exec_sql(self, sql: str) -> bool:
+        """执行SQL语句，兼容MySQL和SQLite语法差异，增强重试机制。
+
+        Returns:
+            True 表示执行了。出错时不抛（dbMonitor 记 ERROR 后返回 None / False）——delete 靠它判断删没删。
+        """
         # 预处理SQL，确保兼容SQLite语法
         sql = self._adapt_sql_for_sqlite(sql)
         
@@ -198,7 +202,7 @@ class SQLiteAdapter(DbAdapter):
                 cursor.execute(sql)
                 conn.commit()
                 Log.logger.debug(f"成功执行SQL: {sql[:100]}...")
-                return
+                return True
                 
             except Exception as e:
                 if conn:
@@ -280,13 +284,13 @@ class SQLiteAdapter(DbAdapter):
         try:
             cursor.execute(sql)
             columns = [col[0] for col in cursor.description]
-            results = cursor.fetchall()
-            # 将结果转换为字典列表
-            dict_results = []
-            for row in results:
-                dict_results.append({columns[i]: row[i] for i in range(len(columns))})
-            # 创建DataFrame
-            results_df = pd.DataFrame(dict_results)
+            rows = cursor.fetchall()
+            # 直接按列建表（SELECT a, a、自连接的同名列都保留）。原来是先把每行转成字典再建表：
+            # 字典的键不能重复，结果集里有同名列时会丢列。
+            if rows:
+                results_df = pd.DataFrame([tuple(row) for row in rows], columns=columns)
+            else:
+                results_df = pd.DataFrame()
         except Exception as e:
             Log.logger.error(f"SQLite查询错误: {str(e)}\nSQL: {sql}")
             results_df = pd.DataFrame()
@@ -627,9 +631,14 @@ class SQLiteAdapter(DbAdapter):
             return False
     
     @dbMonitor
-    def delete(self, sql: str) -> None:
-        """执行删除操作"""
-        self.exec_sql(sql)
+    def delete(self, sql: str) -> bool:
+        """执行删除操作。真的执行了才返回 True。
+
+        失败时 exec_sql 外面的 dbMonitor 已经记过 ERROR（不抛）并返回 None / False，这里不能跟着返回——
+        DB.delete 靠返回值判断「删没删」：原来这里把 dbMonitor 的返回值原样透传（None），DB.delete 看到没抛异常
+        就当删成功了，「先删当天再追加」的采集器照常追加，表里就是同一天两份。
+        """
+        return self.exec_sql(sql) is True
     
     def table_exists(self, table_name: str) -> bool:
         """检查表是否存在"""

@@ -74,8 +74,8 @@ class MySQLAdapter(DbAdapter):
         return db, db.cursor()
     
     @dbMonitor
-    def exec_sql(self, sql: str) -> None:
-        """执行SQL语句"""
+    def exec_sql(self, sql: str) -> bool:
+        """执行SQL语句（出错时抛异常；True 表示执行了——delete 靠它判断删没删）"""
         # 预处理SQL，确保索引语句包含列长度（对于TEXT/BLOB类型）
         sql = self._adapt_sql_for_mysql(sql)
         
@@ -83,6 +83,7 @@ class MySQLAdapter(DbAdapter):
         try:
             cursor.execute(sql)
             db.commit()
+            return True                 # True 表示执行了：delete 靠它判断删没删
         except Exception as e:
             Log.logger.error(f"MySQL执行SQL错误: {str(e)}\nSQL: {sql}")
             raise
@@ -361,9 +362,14 @@ class MySQLAdapter(DbAdapter):
             return False
     
     @dbMonitor
-    def delete(self, sql: str) -> None:
-        """执行删除操作"""
-        self.exec_sql(sql)
+    def delete(self, sql: str) -> bool:
+        """执行删除操作。真的执行了才返回 True。
+
+        失败时 exec_sql 外面的 dbMonitor 已经记过 ERROR（不抛）并返回 None / False，这里不能跟着返回——
+        DB.delete 靠返回值判断「删没删」：原来这里把 dbMonitor 的返回值原样透传（None），DB.delete 看到没抛异常
+        就当删成功了，「先删当天再追加」的采集器照常追加，表里就是同一天两份。
+        """
+        return self.exec_sql(sql) is True
     
     def table_exists(self, table_name: str) -> bool:
         """检查表是否存在"""

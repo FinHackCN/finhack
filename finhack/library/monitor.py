@@ -1,7 +1,24 @@
+import re
+import threading
 import time
 from finhack.library.alert import alert
 import traceback
 import finhack.library.log as Log
+
+# dbMonitor 咽掉的最近一次数据库异常（线程内）。它失败时不抛异常、只按方法名返回空结果 / None / False，
+# 调用方拿不到出错原因；DB.delete 靠它区分「DELETE 的目标表不存在（没有旧数据，目的已达到）」和
+# 真正的 SQL 错误——原来两者都算成功（2026-12-13 实测）。
+_last_error = threading.local()
+
+# 只有这些才是「已存在 / 重复」：原来只要错误信息里带 exist 或 duplicate 就直接当已存在、不记日志返回 False，
+# 「table does not exist」「column does not exist」这类真正的错误也被咽掉了。
+_ALREADY_EXISTS = re.compile(
+    r"(?i)already exists|duplicate column|duplicate entry|duplicate key|unique constraint")
+
+
+def last_db_error():
+    """本线程最近一次被 dbMonitor 咽掉的数据库异常；没有则返回 None。"""
+    return getattr(_last_error, 'value', None)
 
 class tsMonitor:
     """
@@ -84,6 +101,7 @@ class dbMonitor:
         def wrapper(*args, **kwargs):
             res = None
             try_times = 0
+            _last_error.value = None
             
             # 设置最大重试次数和延迟
             max_retries = 5
@@ -103,9 +121,10 @@ class dbMonitor:
                 except Exception as e:
                     error_msg = str(e).lower()
                     
-                    # 特定错误不需要重试
-                    if "exist" in error_msg or 'duplicate' in error_msg:
+                    # 「已存在 / 重复键」：不需要重试，按原语义不记 ERROR、直接返回 False
+                    if _ALREADY_EXISTS.search(str(e)):
                         Log.logger.info(f"{func_name}: {str(e)}")
+                        _last_error.value = e
                         return False
                     
                     # 数据库锁定或连接错误需要重试
@@ -136,6 +155,7 @@ class dbMonitor:
                         # 记录详细错误信息
                         info = traceback.format_exc()
                         Log.logger.error(f"{func_name}: 数据库操作失败，{str(e)}\n{info}")
+                        _last_error.value = e
                         
                         # 如果是非重试错误或已达到最大重试次数，则停止重试
                         if try_times >= max_retries:
