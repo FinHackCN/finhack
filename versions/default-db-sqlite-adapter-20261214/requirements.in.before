@@ -1,0 +1,34 @@
+Bottleneck
+Flask
+PyMySQL
+QuantStats
+Requests
+SQLAlchemy
+alphalens_reloaded
+cloudpickle
+dask
+empyrical_reloaded
+filelock
+gplearn
+grpcio
+loguru
+# trainer/lightgbm 的顶层 import（核心训练路径）；MySQL 访问只用 PyMySQL，
+# mysql-connector / mysql-connector-python / mysql_connector_repackaged 全仓无人 import，已移除
+lightgbm
+matplotlib
+numpy
+objgraph
+openai
+pandarallel
+pandas
+plotext
+protobuf
+psutil
+redis
+scipy
+setuptools
+tabulate
+tushare
+pyarrow
+TA-Lib
+duckdb

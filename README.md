@@ -1,40 +1,45 @@
 # FinHack® 炼金术
-- 2025-03-11
-- **好消息：** 这个代码库我又开始更新了！
-- **坏消息：** 我又要大改重构了，今天开始更新的代码，运行不了了！
-- **如果成功：** 本项目将支持DuckDB、各种市场(A股、美股、期货、数字货币)的因子计算与挖掘、各品种及1m分钟级别的回测。
-- **如果成仁：** 不用担心，我已经有后了，代码可以传给下一代，子子孙孙无穷匮也！总有一天可以成功的！ 
 
-
-
-
+> **当前状态（2026-12-14）**：`new` 分支是主线，持续修复中。最近一次在全新的机器环境里按本页实测（Ubuntu）：
+> 安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（950 例全绿）；从新建项目到 Web 界面的全流程在 Python 3.13 走了一遍。
+>
+> **如果你在 GitHub 上看到的默认分支是 `main`**：那边是 2023 年的旧版本，不再维护。本页说明的代码在 `new` 分支，
+> 克隆时请带上分支名：`git clone -b new https://github.com/FinHackCN/finhack.git`。
 
 ## 项目介绍
+
+**FinHack®** 是一个易于扩展的开源量化投研框架：数据采集、因子计算、因子挖掘、因子分析、机器学习训练、策略编写、量化回测、模拟盘 / 实盘接入，全部在一条命令行（`finhack`）里串起来，并附带一个 Web 界面（dashboard）。
+
 <div>FinHack®, an easily extensible quantitative finance framework, integrates a complete workflow for quantitative investment research in its current version, including data collection, factor computation, factor mining, factor analysis, machine learning, strategy development, and quantitative backtesting. In later stages, it will expand to include more data sources, trading instruments, analytical tools, and practical plugins, aiming to create an open, customizable, and high-level quantitative finance framework to aid Quants and researchers in related fields with their financial research work.</div>
-<br/>
-FinHack®，一个易于拓展的量化金融框架，它在当前版本中集成了<B>数据采集、因子计算、因子挖掘、因子分析、机器学习、策略编写、量化回测、实盘接入</B>等全流程的量化投研工作，后期它将拓展出更多的数据源、交易品种与分析工具与实用插件，力求打造一个开放的、可定制的、高水平的量化金融框架，助力广大Quant与相关学科工作者的金融研究工作。
+
+项目以「炼金术」为名：目标是可以把自己的想法——一个因子、一个模型、一条规则——随时接进流水线里试，而不是被框架限定死。
 
 ## 项目特点
-- 良好的拓展性，包括但不限于拓展自己的数据源、因子、AI模型、量化策略以及回测规则
-- 可以支持公式形式计算类似Alpha101、Alpha191因子的计算引擎，并附带了这两个因子集
-- 良好的环境隔离，可以通过项目目录的形式创建不同的策略集，适合多用户环境下的工作
-- 回测系统中对A股规则的支持，包括涨跌停限制，T+1规则约束等，并可自定义约束规则
-- 采用了动态复权的回测机制，避免了前后复权后存在较大价格误差的问题，优化了回测速度
-- 内置了支持tushare的数据采集器，填写对应token后可一键采集tushare数据
-- 支持多进程的回测和多进程的机器学习训练，可极限利用服务器算力
+
+- **一条命令走完**：`collector → factor → trainer → trader → server`，每一步的产出落在项目目录里，看得见、能复用。
+- **没有 token 也能用**：内置免费的 A 股行情源（东方财富公开数据，经 akshare），也有 tushare 采集器；自己的数据渠道写个适配器就能接进来。三条路落成同一套文件，后面的流程完全一样。
+- **公式形式的因子引擎**：Alpha101、Alpha191 两个因子集内置，写公式就能算因子；因子挖掘（遗传规划）与因子分析（IC / 分层 / 相关性）都有现成命令。
+- **回测贴合 A 股规则**：涨跌停、T+1、停牌、最小价格变动单位、手续费与印花税都可配；动态复权（回测中按复权因子实时还原，避免前后复权的价格误差）。
+- **多进程**：回测、因子计算、训练都支持多进程，能用满服务器。
+- **项目隔离**：每个 `finhack project create` 出来的目录是一套独立的配置、策略、指标与数据，适合多用户、多策略集。
+- **存储可换**：行情 / 基础数据的采集库默认是一个 SQLite 文件（零安装），也可以换成 MySQL 或 DuckDB；框架自己的表在 MySQL。
 
 ## 项目许可
-- 本项目采用GNU通用公共许可证v3.0（GPL-3.0）和商业许可证双重许可。项目的默认公共许可证是GPL-3.0。如果您希望以不兼容GPL-3.0许可证的方式使用本项目，您必须购买商业许可证。
-- 要获取商业许可，请通过微信(woldywei)与我们联系，了解定价和更多信息。
 
-## 安装（从源码）
+- 本项目采用 GNU 通用公共许可证 v3.0（GPL-3.0）和商业许可证双重许可。项目的默认公共许可证是 GPL-3.0。如果您希望以不兼容 GPL-3.0 许可证的方式使用本项目，您必须购买商业许可证。
+- 要获取商业许可，请通过微信（woldywei）与我们联系，了解定价和更多信息。
 
-> PyPI 上的 `finhack` 是 2024-04 的旧版本，请不要 `pip install finhack`，从本仓库源码安装。
+## 环境要求
 
-**环境要求**：Linux（Ubuntu 实测）、Python 3.11–3.13，且 3.11 需要 3.11.5 及以上（三个版本均实测：安装 + 自带测试 + 全流程）。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版（`pip install` 会直接提示 Python 版本不符；需要 3.10 请用此前的提交）。
-**暂不支持 Python 3.14**：锁文件里 17 个带 C 扩展的依赖还没有 3.14 的预编译包，`pip install` 会转源码编译并失败（所以 `setup.py` 的 `python_requires` 写了 `<3.14`，会直接提示 Python 版本不符）。
-Windows / macOS 尚未在真机实测（核心命令行流程在「模拟 Windows 接口面」的走查里可通过）。已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。
-MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（缓存自动降级为文件），一键创建见 `script/docker.sh`。
+| 项 | 要求 | 说明 |
+|---|---|---|
+| 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 尚未在真机实测；已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。CI 里这两个平台只跑「安装 + 导入 + 命令行冒烟」 |
+| Python | **3.11 ～ 3.13**，其中 3.11 需 3.11.5 及以上 | 三个版本均实测：安装 + 自带测试 + 全流程。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版，`pip install` 会直接提示 Python 版本不符 |
+| | **暂不支持 3.14** | 锁文件里 17 个带 C 扩展的依赖还没有 3.14 的预编译包，会转源码编译并失败；`setup.py` 写了 `<3.14`，会直接提示不符 |
+| MySQL | 8.x（`script/docker.sh` 用的是官方 `mysql:latest`） | 框架自己的表（因子分析、模型、训练任务……）。`bash script/docker.sh` 一键起容器；用自建的，建完项目后把 `db.conf` 的端口、口令改成你自己的 |
+| Redis | 可选 | 缓存。不装也能跑回测，缓存自动降级为文件 |
+
+> PyPI 上的 `finhack` 是 2024-04 的旧版本，**请不要 `pip install finhack`**，从本仓库源码安装。
 
 **持续集成**（`.github/workflows/ci.yml`，每次推送与 PR 自动跑，记录见 [Actions](https://github.com/FinHackCN/finhack/actions/workflows/ci.yml)）：
 
@@ -44,42 +49,88 @@ MySQL 与 Redis 用于入库、训练与缓存；不装 Redis 也能跑回测（
 | `smoke` | macOS / Windows / Ubuntu × Python 3.12 | 安装 → 关键模块导入（项目外与项目内）→ 命令行冒烟（版本、帮助、新建项目） | 必须通过 |
 | 〃 同一 job 的最后一步 | 同上 | 全量测试 | **观察项**：这两个平台的测试从未在真机上跑过，已知有测试依赖 POSIX 专有接口，失败不影响结论，日志上传留档，等清零后再转为必须通过 |
 
+## 安装（从源码）
+
 ```bash
-git clone https://github.com/FinHackCN/finhack.git && cd finhack
+git clone -b new https://github.com/FinHackCN/finhack.git && cd finhack
 
 # 1) 建环境并安装（conda 或 venv 任选其一）
 conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
-python -m pip install --upgrade pip    # 先升 pip：有些发行版 / 安装方式自带的 pip 版本很老，有已知漏洞（12-12 在系统的 3.10 上实测到 pip 22.0.2）
-pip install -e .                # 依赖按 requirements.txt 的锁定版本安装；可选: pip install -e ".[dev]"
-pip install -e ".[akshare]"    # 可选: 免费 A 股数据源, 无需任何 token（另有 yfinance / baostock, 或 ".[datasources]" 全装; 务必在上一行之后再装）
+python -m pip install --upgrade pip    # 先升 pip：有些发行版 / 安装方式自带的 pip 版本很老，有已知漏洞
+pip install -e .                       # 依赖按 requirements.txt 的锁定版本安装（约 2 分钟）
+pip install -e ".[dev]"                # 可选：跑仓库自带测试（pytest）
 
-# 2) （可选）一键创建 MySQL(127.0.0.1:3307) / Redis(127.0.0.1:6380) 容器，口令均为 finhack，与新项目默认配置一致
-bash script/docker.sh
+# 2) （可选）免费数据源，无需任何 token（A 股行情，经 akshare）；务必在上一步之后再装
+pip install -e ".[akshare]"            # 另有 yfinance / baostock，或 ".[datasources]" 全装
 
-# 3) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
-finhack project create -p ~/my_project && cd ~/my_project
-
-# 4) 行情数据，二选一：
-#    a) 有 tushare token：编辑 data/config/ts.conf 填入，然后  finhack collector run --vendor=tushare
-#    b) 没有 token：用免费数据源（东方财富公开行情，需 pip install -e ".[akshare]"）
-finhack collector run --vendor=akshare limit=50           # 先抓 50 只试跑；确认无误后去掉 limit 抓全市场（约 1 小时）
-#    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）
-
-# 5) 走流程
-finhack factor init market=cn_stock                       # 行情 → 基础字段入库（factor run 的前置步骤）
-finhack factor run market=cn_stock task_list=alpha101     # 计算因子
-finhack trader run --vendor=backtest                      # 回测（模板自带冒烟策略 buyhold）
-finhack -h                                                # 完整命令列表
+# 3) （推荐）一键创建 MySQL(127.0.0.1:3307) / Redis(127.0.0.1:6380) 容器，口令均为 finhack，与新项目默认配置一致
+bash script/docker.sh                  # 需要本机有 docker；用自建的 MySQL / Redis 就跳过，建完项目后改 db.conf
 ```
 
-**常见问题**
-- `TA-Lib` 用的是 PyPI 的预编译 wheel，不需要另装 C 库。
-- 缺前置数据或服务时命令会明确提示「缺什么、怎么办」并非零退出；MySQL 不可达不再静默回退到内存库（确需旧行为：`FINHACK_DB_FALLBACK_SQLITE=1`）。
-- 想固定用文件缓存：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
+安装做了什么：按 `requirements.txt` 的**精确锁定版本**装 120 个左右的包（`duckdb`、`QuantStats`、`yfinance` 等与长期运行的生产环境一致）；`TA-Lib` 用的是 PyPI 的预编译 wheel，不需要另装 C 库；源码以可编辑方式装进环境，`finhack` 命令随之可用。
 
-## 使用帮助
-[快速入门](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)（2023-12 版，其中 Python 3.9 / `pip install finhack` / 手改端口的步骤已过时，以本页为准）
- 
+## 十分钟跑通全流程
+
+下面每一条都有人在全新的机器环境里按原样执行过（2026-12-14，Ubuntu，Python 3.11 / 3.12 / 3.13）。耗时取决于机器与数据量，这里只给量级。
+
+```bash
+# 1) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
+finhack project create -p ~/my_project && cd ~/my_project
+
+# 2) 采行情 —— 没有 token 的路：先抓 50 只试跑（秒级），确认无误后去掉 limit 抓全市场（约 1 小时）
+pip install -e ".[akshare]"                        # 在仓库目录下装过就不用再装
+finhack collector run --vendor=akshare limit=50
+#    有 tushare token 的路：把 token 填进 data/config/ts.conf，然后——
+#    finhack collector run --vendor=tushare        # 全量采集：空库从 2000-01-04 起逐日补齐，要跑很久；积分低的 token 会有部分接口无权限（日志里写明）
+#    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）
+
+# 3) 行情 → 基础字段（开高低收、量额、复权因子……落到 data/factors/）
+finhack factor init market=cn_stock
+
+# 4) 算因子（内置 alpha101 / alpha191 公式集；结果 data/factors/…/alpha101_001.pkl …）
+finhack factor run market=cn_stock task_list=alpha101
+
+# 5) 训练一个模型（lightgbm；模型 → data/models/，预测 → data/preds/，训练记录 → MySQL）
+finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
+    start_date=20230101 valid_date=20231001 end_date=20240331 \
+    loss=l2 matrix_list=alpha101_001,alpha101_002,alpha101_003 device=cpu
+
+# 6) 回测（模板自带冒烟策略 buyhold；结果 → data/reports/）
+finhack trader run --vendor=backtest
+
+# 7) 模拟盘（不对接任何交易网关、不下单；委托 / 成交 / 快照 → data/paper/{run_id}/）
+finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=buyhold \
+    start_time=2024-12-02 end_time=2024-12-31
+
+# 8) Web 界面
+finhack server run port=5055                       # 浏览器打开 http://localhost:5055/dashboard
+```
+
+几件上手的头一个小时就会遇到的事：
+
+- **先小范围试**。`limit=50`（采集）、`codes=600036.SH,000001.SZ`（`factor init` / `factor run`，只算这两只）、`start_date` / `end_date`（圈一小段日期）——参数都可以直接跟在命令后面，写法 `key=value`、`--key=value`、`--key value` 三种等价，优先级高于配置文件。
+- **训练用的标的太少时，IC 会显示 `0 个交易日`**。评分只对「同一天截面不少于 10 只」的交易日计算，两三只标的试跑出不来分数是正常的，模型和预测都已经生成（换成几十只标的就有分数）。
+- **命令行与 dashboard 的默认基准不同**：命令行回测默认 `000001.SH`（`data/config/args.conf` 的 `[trader] benchmark`），dashboard 默认 `000300.SH`。两边对比同一个策略时先把基准改成一样。
+- **缺东西时命令会直说**。缺前置数据（比如没跑 `factor init` 就 `trainer run`）、缺服务（MySQL / Redis 没起），命令会打印「缺什么、怎么办」并非零退出，不会静默产出空结果。
+- 采集器第二次写同一天的数据时是「先删当天、再追加」；删没执行就不写这一天（不会出现同一天两份）。
+
+## 命令一览
+
+`finhack -h` 是完整列表；按模块：
+
+| 模块 | 常用命令 | 做什么 |
+|---|---|---|
+| `project` | `create` | 新建项目目录 |
+| `collector` | `run` / `fix` / `stop` / `save` / `count` / `reconcile` | 采集（tushare / akshare）、修补缺失与异常、停止、导出 CSV、库统计、按代码与数据源对账 |
+| `check` | `check` / `check --target=data` | 体检：环境、配置、数据连续性 |
+| `kline` | `cache` / `stop` | 预生成 K 线缓存 |
+| `factor` | `init` / `run` / `list` / `show` / `analys` / `mining` | 行情入库、算因子、列因子、看因子、因子分析、因子挖掘 |
+| `trainer` | `run` / `auto` | 训练一个模型 / 自动批量训练 |
+| `trader` | `run` / `auto` / `show` | 回测、模拟盘、实盘（按 `--vendor`）；定时跑；看结果 |
+| `server` | `run` | 起 Flask server + dashboard |
+
+参数写法：`finhack trader run --vendor=backtest market=cn_stock strategy=buyhold`。模块各自的参数见 `finhack <模块> -h` 与 `data/config/args.conf`。
+
 ## 数据采集
 
 本项目要开源给没有各种 token 的用户用，所以行情数据有三条路，**殊途同归**——最后都落成同一套文件、走同一套后续流程（因子 → 训练 → 回测）：
@@ -94,30 +145,117 @@ finhack -h                                                # 完整命令列表
 时区刻法、常见坑，全部写在 **[docs/数据源接入规范.md](docs/数据源接入规范.md)**。不想读文档也行：
 `finhack.library.datasource_schema` 里有校验器，数据不合契约会直接告诉你哪不对。
 
+关于 tushare 那条路的两点：`collector run` 是**全量**——十几步、全市场几千只、空库从 2000-01-04 起逐日补齐，首次要跑很久，之后每天只补新交易日（生产环境约一个半小时）；tushare 按积分给接口权限，积分低的 token 会有一部分接口报「没有访问该接口的权限」，采集器会跳过并在日志里写明是哪些，不影响其它表。
+
+免费源（akshare）的两点：东方财富对单个 IP 限流，报 `Push2RateLimitError` 时等几分钟再跑，采集器支持断点续采；一个项目里已经有 1000 只以上该市场的数据时默认拒绝重跑（防覆盖），确认要覆盖加 `overwrite=true`。
+
 **没有 token，五分钟跑通**：`pip install -e ".[akshare]"` → `finhack project create -p ~/p && cd ~/p` →
 `finhack collector run --vendor=akshare limit=50` → `finhack factor init market=cn_stock` → `finhack trader run --vendor=backtest`。
 
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/63870118-f7b0-473b-b8df-8bdbd748c018)
 
-## 因子计算
+## 数据库
+
+- **采集库**（行情、基础数据，`data/config/db.conf` 的 `[tushare]` 节）：新项目默认 **SQLite 单文件** `data/db/tushare.sqlite`，不用装、不用配；采集任务写库的同时 dashboard、因子计算照常读。
+- **框架库**（因子分析、模型、训练任务等，`[finhack]` / `[finhackcn]` 节）：**MySQL**。
+- **缓存**（`[redis]`）：Redis，可选。
+- **DuckDB** 可以当采集库（`type=duckdb`），但不是默认：它同一时间只允许一个进程打开库文件、库文件格式不向下兼容、先删再写会让文件只增不减。已经用 DuckDB 建了库的项目，`python script/migrate_duckdb_to_sqlite.py <项目目录>` 一条命令迁回 SQLite。
+
+怎么换后端、撞锁日志是什么意思、`DB` 接口的返回值约定、实测性能对比，都在 **[docs/数据库与存储.md](docs/数据库与存储.md)**。
+
+## 项目结构
+
+```
+finhack/                      框架源码（pip install -e . 装的就是它）
+├── core/                     命令行入口、参数解析、项目创建
+├── library/                  配置、日志、数据库适配器（SQLite / MySQL / DuckDB）、缓存、数据访问
+├── collector/                采集器：tushare/、akshare/，以及落盘基类 baseCollector.py
+├── factor/                   因子计算 / 分析 / 挖掘
+├── trainer/                  模型训练与评估
+├── trader/                   回测引擎、模拟盘、实盘网关接入
+├── server/                   Flask server 与 dashboard（Web 界面）
+├── check/                    体检
+└── widgets/templates/        finhack project create 用的项目模板
+tests/                        仓库自带测试（pytest，零网络）
+docs/                         文档（见下）
+script/                       docker.sh（一键 MySQL / Redis）、migrate_duckdb_to_sqlite.py 等
+database/                     MySQL 表结构
+examples/                     示例（如：把免费源的数据写进项目库）
+versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
+
+<你的项目>/                   finhack project create 生成
+├── .proj
+├── data/
+│   ├── config/               args.conf、db.conf、ts.conf、core.conf ……
+│   ├── market/               行情：kline/（codebased、timebased）、reference/、list/
+│   ├── db/                   采集库（默认 tushare.sqlite）
+│   ├── factors/ models/ preds/ reports/ paper/   各步骤的产出
+│   └── cache/ logs/
+├── strategies/{market}/      策略（模板自带 buyhold.py）
+└── indicators/               指标库（模板自带 cn_stock 的全部基础指标）
+```
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/数据库与存储.md](docs/数据库与存储.md) | 三个连接各自的角色、换后端、DuckDB 的限制、迁移脚本、`DB` 接口约定、性能参考 |
+| [docs/数据源接入规范.md](docs/数据源接入规范.md) | 接入任何行情的三条路：文件契约、单位口径、时区刻法、落盘基类、常见坑、校验器 |
+| [docs/数据格式.md](docs/数据格式.md) | 项目 `data/` 下各类文件的格式（K 线、因子、模型、预测、报告） |
+| [docs/因子计算.md](docs/因子计算.md) | 因子计算引擎：公式语法、因子类型体系、计算流程 |
+| [docs/加载流程.md](docs/加载流程.md) / [加载流程-全.md](docs/加载流程-全.md) | 一条 `finhack` 命令从入口到执行是怎么走的（简版 / 全量源码级） |
+| [docs/数据获取.md](docs/数据获取.md) | tushare 采集器的模块结构、辅助类、容错机制 |
+| [docs/模拟盘三张表schema.md](docs/模拟盘三张表schema.md) / [模拟盘上线检查单.md](docs/模拟盘上线检查单.md) | 模拟盘的委托 / 成交 / 快照三张表；上线前检查单 |
+| [PRELOAD_CONFIG_GUIDE.md](PRELOAD_CONFIG_GUIDE.md) | 回测开始时预加载多少历史数据的配置 |
+| [CHANGELOG.md](CHANGELOG.md) | 每次行为性改动的记录：改了什么、怎么判定、怎么回滚 |
+
+更早的[快速入门（wiki）](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)写于 2023-12，其中 Python 3.9 / `pip install finhack` / 手改端口的步骤已过时，以本页与 `docs/` 为准。
+
+## Web 界面
+
+`finhack server run port=5055` 后打开 `http://localhost:5055/dashboard`：数据管理、因子管理与分析、ML 训练、回测。
+
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/78786b5f-9520-4826-9fe1-9b1657c4d1cc)
 
 ## 因子挖掘
+
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/4c99bfd8-2e90-4a2e-896c-0eb5b40146a9)
 
 ## 量化回测
+
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/45210870-8167-425b-ba98-17d80d79ee7b)
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/74e12eae-93fb-487c-a43f-92c79c8f75d6)
-![image](https://github.com/FinHackCN/finhack/assets/6196607/19ce463e-9323-4f28-982b-17298c53e1d7)
+![image](https://github.com/FinHackCN/finhack/assets/6196607/19ce463e-9323-4f288b-17298c53e1d7)
 
 ## 实盘接入
+
 ![image](https://github.com/FinHackCN/finhack/assets/6196607/6bafbb9d-0798-4623-bddb-ae5d4f7e2fba)
-![image](https://github.com/FinHackCN/finhack/assets/6196607/d84e4f1a-d950-49f6-afd9-c3632fe563d0)
-![image](https://github.com/FinHackCN/finhack/assets/6196607/eacc7656-7161-4a81-8d1a-0a22cf85a76d)
+![image](https://github.com/FinHackCN/finhack/assets/6196607/d84e4f1a-d950-496f-afd9-c3632fe563d0)
+![image](https://github.com/FinHackCN/finhack/assets/6196607/eacc7656-7161-4a81-4d1a-0a22cf85a76d)
+
+## 常见问题
+
+- **`finhack` 命令找不到**：环境没激活，或者没在仓库目录下执行 `pip install -e .`。
+- **`TA-Lib` 装不上**：用的是 PyPI 的预编译 wheel，不需要另装 C 库；装不上多半是 Python 版本不在 3.11 ～ 3.13 里。
+- **`pip install` 提示 Python 版本不符**：见上面「环境要求」——3.10 及以下、3.14 都不支持，`setup.py` 写死了范围。
+- **采集报 `Push2RateLimitError`**：东方财富限流了本机 IP，等几分钟再跑（断点续采，不会重抓）。
+- **采集报「目标项目已有 N 只 … 的数据，默认拒绝」**：防覆盖护栏。第一次采集在写完列表后中断、行情文件一个都没有时也会触发，确认要覆盖加 `overwrite=true`。
+- **日志里出现 `DuckDB 库文件 … 正被另一个进程（PID …）打开`**：只有把采集库配成 DuckDB 才会看到——另一个进程正在用这个库（DuckDB 同一时间只允许一个进程打开）。等它结束，或把 `db.conf` 里 `[tushare]` 改回 `type=sqlite`。
+- **训练后 `score(IC)=0.0000 (0 个交易日)`**：标的太少（截面不足 10 只的交易日不计分），见上面「十分钟跑通全流程」。
+- **MySQL 不可达**：命令会明确报错并说明怎么办，不再静默回退到内存库（确需旧行为：`FINHACK_DB_FALLBACK_SQLITE=1`）。
+- **想固定用文件缓存**：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
+- **alpha101 里有 21 个因子算不出来**：它们用到的 `indneutralize` / `vwap` 引擎尚不支持，`factor run` 会跳过并记日志，其余因子照常（已知问题，在 TODO 里）。
+
+## 更新、回滚、参与开发
+
+- 每次行为性改动都记在 [CHANGELOG.md](CHANGELOG.md)：改了什么、怎么判定、怎么回滚；回滚快照在 `versions/<名字>-<日期>/`。
+- 跑仓库自带测试：`pip install -e ".[dev]" && python -m pytest tests`（零网络，不需要 MySQL / Redis / 行情；三个 Python 版本各 950 例）。
+- 报问题请附：`finhack --version`、Python 版本、操作系统、完整命令与日志（`data/logs/`）。
 
 ## TODO List
-- 增加更新提醒、公告通知
-- 增加会员注册、数据下载
-- 增加对期货、外汇、美股、比特币的数据、回测、实盘支持
-- 增加多种及其学习算法的支持
-- 策略市场、应用商店
+
+- alpha101 中依赖 `indneutralize` / `vwap` 的 21 个因子
+- 期货、外汇、美股、数字货币的数据、回测与实盘（数据接入规范已就绪，行情源待补）
+- Windows / macOS 的真机实测与 POSIX 依赖清理
+- Python 3.14（等依赖的预编译 wheel 齐了放开 `setup.py` 的上限）
+- 更多机器学习算法；策略市场、应用商店

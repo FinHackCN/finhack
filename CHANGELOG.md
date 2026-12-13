@@ -11,6 +11,48 @@
 
 ---
 
+## default-db-sqlite-adapter — 2026-12-14（快照于 `versions/default-db-sqlite-adapter-20261214/`）
+
+新项目的默认采集库从 DuckDB 改回 SQLite，DuckDB 适配器重写写入与查询路径，`DB.delete` 的失败语义补齐，
+锁文件里手工追加的依赖钉到与生产一致的版本；README 与文档按本轮净室实测重写。
+来源：2026-12-13 的 DuckDB 与 SQLite 对比实测（新项目默认库上一批全市场日线要 30～46 秒，tushare 全量采集走不通），
+用户裁决「全部修」。每个问题先写测试、在修复前的代码上确认是红的，再改到绿。
+
+**改了什么:**
+1. **DuckDB 适配器**（`999cf35`）：写入改成「注册视图 + INSERT … SELECT」整批一个事务（先删再写一批 5,370 行 30.6 秒 → 0.09 秒；
+   列类型按数据 float64 → DOUBLE、int64 → BIGINT，缺失写 NULL，不动调用方的 DataFrame，失败整批回滚，返回写入行数）；
+   `select` / `select_to_list` 一次 execute（5,370 行 4.95 秒 → 0.02 秒）；ISNULL 按括号配对改写（原来是字符串替换，
+   单参语义反转、带 IN (…) 时括号不配对）；`select_one` 返回 dict / None；库文件被别的进程占用时快速重试 1 秒后抛
+   `DuckDBLockConflictError`（原来被 dbMonitor 当可重试错误拖 31 秒后给空结果）。
+2. **失败语义**（`c73cd13`）：三个适配器的 `exec_sql` 成功返回 True、`delete` 据此返回真假，`DB.delete` 按返回值判断——
+   原来 SQL 出错时也返回 True（`DELETE FROM` 不存在的表、列名写错），「先删当天再追加」的采集器会带着旧数据追加；
+   「要删的表不存在」算成功（空库首采）；dbMonitor 记下被咽掉的异常、「已存在」只认 already exists / duplicate / unique
+   constraint（原来「does not exist」也被当成已存在咽掉）；SQLite `select_to_df` 不丢同名列。
+3. **默认库 / 迁移 / 钉版本 / 指引**（`ebcd518`）：模板 `db.conf` 的 `[tushare]` → `type=sqlite`、
+   `path=data/db/tushare.sqlite`；`script/migrate_duckdb_to_sqlite.py` 把已建的 DuckDB 库迁回 SQLite（旧库只读、逐表核对、
+   改配置前备份）；`duckdb==1.3.2`、`QuantStats==0.0.76`、`yfinance==0.2.65` 钉到与生产一致（锁文件里 4 个手工追加、
+   没走 pip-compile 的条目，`ta-lib>=0.6.6` 留待定）；`project create` 的指引与 `finhack -h` 补上免费数据源路径和
+   tushare 全量的量级说明（B90 / B91）。
+4. **文档**：README 重写（环境要求、安装、十分钟跑通全流程、命令一览、数据库、项目结构、文档索引、常见问题）；
+   新增 `docs/数据库与存储.md`；`docs/数据源接入规范.md` 更正默认库的说法。
+
+**判定规则:**
+- 新增测试 99 例（`test_duckdb_adapter_native_write` 22、`test_duckdb_adapter_query` 36、`test_db_adapter_failure_semantics` 23、
+  `test_duckdb_lock_conflict` 5（真实子进程持锁）、`test_migrate_duckdb_to_sqlite` 11（真实命令行）、`test_fresh_env` +2）；
+  **修复前是红的**：未改的 `9fe2b7c` 上四个适配器测试文件 86 例里 67 失败 + 2 错误。
+- 全量：`ebcd518` 干净导出，Python 3.11 / 3.12 / 3.13 各 950 passed / 0 failed（基线 `9fe2b7c`：851 / 778 / 778）。
+- 净室：三个版本全新 venv 按 README 安装，`pip install -e .` / `.[akshare]` / `.[dev]` 全部 rc=0，`pip check` 无冲突，
+  装到 duckdb 1.3.2 / QuantStats 0.0.76 / yfinance 0.2.65；按 README 新建的项目默认库是 SQLite，写一批 / 先删再写 /
+  建索引 / 点查全部正确。
+- **已知未决**：DuckDB「采集在写时别的进程读不了」是引擎固有的（靠默认库改 SQLite 规避）；DuckDB 文件只增不减
+  （B101，文档说明）；采集全败熔断后命令仍 rc=0（B89，依赖生产脚本语义）；`ta-lib` 钉哪个版本（生产 0.6.6 手工编译，
+  新用户 0.8.4 自带 C 库）。
+
+**回滚:** `cp versions/default-db-sqlite-adapter-20261214/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件，
+`pip install -e .` 重装一次；`finhack/core/core.py.before` 若工作树里还有别的会话的在途改动，只还原本快照涉及的两段。
+
+---
+
 ## datasource-contract — 2026-12-10（快照于 `versions/datasource-contract-20261210/`）
 
 数据源接入规范：让任何行情（内置采集器 / 自写适配器 / 已有文件 / 自己写库 / DataCenter）落成同一套文件、

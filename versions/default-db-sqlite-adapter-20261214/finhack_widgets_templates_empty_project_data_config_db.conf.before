@@ -1,0 +1,37 @@
+# 数据库与缓存连接配置。
+# 【默认值与仓库 script/docker.sh 一键创建的容器一致】：MySQL 映射到本机 3307（root/finhack），
+# Redis 映射到本机 6380（口令 finhack）。用自建服务就把下面的端口、口令改成你自己的。
+# 注意：口令/路径等取值不要带引号、不要加行内注释（本文件按 key=value 整行解析）。
+[tushare]
+type=duckdb
+db=tushare
+charset=utf8mb4
+path=data/db/tushare.duckdb
+
+[finhack]
+type=mysql
+host=127.0.0.1
+port=3307
+user=root
+password=finhack
+db=finhack
+charset=utf8mb4
+
+[finhackcn]
+type=mysql
+host=127.0.0.1
+port=3307
+user=root
+password=finhack
+db=finhack.cn
+charset=utf8mb4
+
+[redis]
+host=127.0.0.1
+port=6380
+password=finhack
+db=6
+
+[memcached]
+host=127.0.0.1
+port=11211
