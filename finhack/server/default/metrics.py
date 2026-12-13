@@ -4,6 +4,8 @@
 VaR/CVaR/kelly/win_rate/duration 用 numpy（参考 performance_analyzer.py:322-437）。"""
 import numpy as np
 
+from finhack.library.return_alignment import to_date_key
+
 
 def _safe(fn, *args, **kw):
     try:
@@ -78,16 +80,96 @@ def _max_dd_duration(equity):
     return int(max_dur)
 
 
-def compute_rich_indicators(returns, bench_returns=None, daily_history=None, period='daily', trades=None):
-    """返回分组富指标 dict。returns/bench_returns 为日收益率 list/np。"""
+def _finite(a):
+    a = np.asarray(a, dtype=float)
+    return a[np.isfinite(a)]
+
+
+def align_strategy_benchmark(returns, bench_returns, returns_dates=None, bench_dates=None):
+    """与基准日收益逐日配对的策略日收益（口径见 finhack/library/return_alignment.py）。
+
+    pkl 约定：bench_returns[i] 是基准在「回测第 i+2 个交易日」的收益——回测首日没有前收盘，
+    不参与；所以按位置配对时是 returns[1:] 对 bench_returns（原来是 returns[:n] 对
+    bench_returns[:n]，那是拿策略第 t 天对基准第 t+1 天）。新引擎的 pkl 带 bench_dates：
+    给了日期就按日期落位（基准缺收盘价的日子不参与）。任一侧不是有限数的那一天一起丢掉。
+    """
+    r_all = np.asarray(returns, dtype=float)
+    b_all = np.asarray(bench_returns, dtype=float)
+    idx = None
+    if returns_dates is not None and bench_dates is not None and len(bench_dates) == len(b_all):
+        pos = {}
+        for i, d in enumerate(returns_dates):
+            k = to_date_key(d)
+            if k is not None and k not in pos:
+                pos[k] = i
+        want = [to_date_key(d) for d in bench_dates]
+        if all(w is not None for w in want):
+            cand = [pos.get(w) for w in want]
+            if all(c is not None for c in cand) and all(cand[j] < cand[j + 1] for j in range(len(cand) - 1)):
+                idx = cand
+    if idx is not None:
+        s = r_all[idx]
+    elif len(r_all) == len(b_all) + 1:
+        s = r_all[1:]
+    elif len(r_all) == len(b_all):
+        s = r_all
+    else:
+        k = min(len(r_all), len(b_all))
+        s, b_all = r_all[-k:], b_all[-k:]
+    keep = np.isfinite(s) & np.isfinite(b_all)
+    return s[keep], b_all[keep]
+
+
+def bench_nav_aligned(n, bench_returns, dates=None, bench_dates=None):
+    """基准净值曲线，与策略净值（n 个点、每点一个交易日）同一天一个点。
+
+    bench_returns[i] 是基准在「第 i+2 个交易日」的收益 → 第 1 天是 0；给了日期就按日期落位
+    （新引擎的 pkl 带 bench_dates；基准缺收盘价的日子保持 0，不挪到别的日子上）。
+    返回长度 n 的 list；没有基准数据返回 []。
+    """
+    raw = np.asarray(bench_returns, dtype=float)
+    if not len(raw):
+        return []
+    m = len(raw)
+    slot = None
+    if dates is not None and bench_dates is not None and len(bench_dates) == m and n:
+        pos = {}
+        for i, d in enumerate(dates):
+            k = to_date_key(d)
+            if k is not None and k not in pos:
+                pos[k] = i
+        want = [to_date_key(d) for d in bench_dates]
+        if all(w is not None for w in want):
+            cand = [pos.get(w) for w in want]
+            if all(c is not None for c in cand) and all(cand[j] < cand[j + 1] for j in range(len(cand) - 1)):
+                slot = cand
+    if slot is None:
+        # 按位置：bench_returns 从第 2 个交易日起逐日落位（第 1 个点是 0）；
+        # 比策略交易日多出来的只留最后 n-1 个
+        k = min(m, n - 1)
+        if k <= 0:
+            return [0.0] * n
+        raw = raw[-k:] if k < m else raw
+        slot = list(range(1, k + 1))
+    out = np.zeros(n)
+    for j, s in enumerate(slot):
+        if np.isfinite(raw[j]):
+            out[s] = raw[j]
+    return (np.cumprod(1.0 + out) - 1.0).tolist()
+
+
+def compute_rich_indicators(returns, bench_returns=None, daily_history=None, period='daily', trades=None,
+                            bench_dates=None):
+    """返回分组富指标 dict。returns/bench_returns 为日收益率 list/np。
+    bench_dates（可选）：bench_returns 每个收益所在的交易日，与新引擎 pkl 的 performance['bench_dates'] 对应。"""
     import empyrical as ep
-    r = np.asarray(returns, dtype=float)
-    r = r[np.isfinite(r)]
-    b = np.asarray(bench_returns, dtype=float) if bench_returns is not None else np.array([])
-    if len(b):
-        b = b[np.isfinite(b)]
-    n = min(len(r), len(b))
-    rb, bb = (r[:n], b[:n]) if n > 1 else (r, np.array([]))
+    r = _finite(returns)
+    rb, bb = np.array([]), np.array([])
+    if bench_returns is not None and len(np.asarray(bench_returns, dtype=float)):
+        _rd = None
+        if daily_history:
+            _rd = [d.get('date') if isinstance(d, dict) else d for d in daily_history]
+        rb, bb = align_strategy_benchmark(returns, bench_returns, returns_dates=_rd, bench_dates=bench_dates)
 
     out = {'return': {}, 'risk': {}, 'benchmark': {}, 'trades': {}}
     P = dict(period=period)
@@ -126,10 +208,20 @@ def compute_rich_indicators(returns, bench_returns=None, daily_history=None, per
 
     # —— 基准相对 ——
     if len(bb) > 1:
-        ab = _safe(lambda: ep.alpha_beta(rb, bb))
-        if isinstance(ab, tuple) and len(ab) == 2:
-            out['benchmark']['alpha'] = _safe(lambda: float(ab[0]))
-            out['benchmark']['beta'] = _safe(lambda: float(ab[1]))
+        try:
+            ab = ep.alpha_beta(rb, bb)
+        except Exception:
+            ab = None
+        if ab is not None:
+            # empyrical 0.5.x 返回 ndarray([alpha, beta])，旧版返回 (alpha, beta)——两种都认；
+            # 原来只认 tuple，装了 0.5.x 时 alpha / beta 一直是空的
+            try:
+                arr = np.asarray(ab, dtype=float).reshape(-1)
+            except Exception:
+                arr = np.array([])
+            if arr.size == 2:
+                out['benchmark']['alpha'] = _safe(lambda: float(arr[0]))
+                out['benchmark']['beta'] = _safe(lambda: float(arr[1]))
         out['benchmark']['information_ratio'] = _safe(ep.excess_sharpe, rb, bb)
         out['benchmark']['excess_return'] = _safe(lambda: ep.cum_returns_final(rb) - ep.cum_returns_final(bb))
         # tracking_error = 年化 std(rb-bb)

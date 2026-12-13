@@ -428,13 +428,15 @@ def backtest_detail(instance_id):
     peak = np.maximum.accumulate(equity)
     drawdown = (equity / peak - 1).tolist()
 
-    # 基准净值（从 bench_returns）
-    bench_rets = np.array(perf.get('bench_returns', []), dtype=float)
-    bench_nav = (np.cumprod(1 + bench_rets) - 1).tolist() if len(bench_rets) else []
+    # 基准净值（从 bench_returns）——与 nav 同一天一个点。
+    # 【对齐口径 2026-12-13】bench_returns[i] 是基准在「第 i+2 个交易日」的收益（回测首日没有
+    # 前收盘）；原来直接拿它当第 1 天起算，基准 / 超额曲线比策略曲线整体早一天。
+    from finhack.server.default.metrics import bench_nav_aligned
+    bench_nav = bench_nav_aligned(len(nav), perf.get('bench_returns', []),
+                                  dates=dates, bench_dates=perf.get('bench_dates'))
 
-    # 超额（对齐长度）
-    n = min(len(nav), len(bench_nav))
-    excess_nav = [nav[i] - bench_nav[i] for i in range(n)] if n else []
+    # 超额（两条曲线同日期、等长，逐点相减）
+    excess_nav = [nav[i] - bench_nav[i] for i in range(len(nav))] if bench_nav else []
 
     # 交易分页
     all_trades = r.get('trades', []) or []
@@ -478,7 +480,7 @@ def _rich(perf, daily_history, trades):
             return {}
         return compute_rich_indicators(
             ret, bench if len(bench) else None,
-            daily_history=daily_history, trades=trades)
+            daily_history=daily_history, trades=trades, bench_dates=perf.get('bench_dates'))
     except Exception as e:
         return {'error': str(e)}
 

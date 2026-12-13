@@ -14,6 +14,7 @@ import pandas as pd
 import numpy as np
 
 import finhack.library.log as Log
+from finhack.library.return_alignment import align_daily_returns, align_positional, to_date_key
 
 from ..constants import (
     SHORT_POSITION_SUFFIX,
@@ -2784,34 +2785,82 @@ class BacktestEngine:
                     Log.logger.warning(f"无法获取基准数据: {benchmark}")
                     return
 
-            # 提取基准收盘价（处理 MultiIndex）
+            # 提取基准收盘价（处理 MultiIndex），同时记下每个收盘价的日期
+            # 【对齐口径 2026-12-13】策略日收益有 N 个（首日是「首日总资产 / 初始资金 - 1」），
+            # 基准日收益只有 N-1 个（首日没有前收盘）。原来按长度从头截断 strategy[:N-1] - bench[:N-1]，
+            # 等于拿策略第 t 天对基准第 t+1 天：日收益相关系数掉到 0 附近，跟踪误差被高估约 60%。
+            # 现在按交易日历逐日配对（finhack/library/return_alignment.py）：回测首日没有基准收益
+            # 可配，不参与；基准缺收盘价的日子不硬凑。
+            bench_dates = None
             if hasattr(benchmark_df.index, 'levels') and len(benchmark_df.index.levels) > 0:
                 # MultiIndex (time, symbol)，按 symbol 过滤
                 if benchmark in benchmark_df.index.get_level_values(1):
                     benchmark_prices = benchmark_df.loc[(slice(None), benchmark), 'close']
+                    bench_dates = benchmark_prices.index.get_level_values(0)
                 else:
                     Log.logger.warning(f"基准 {benchmark} 不在返回数据中")
                     return
             else:
                 # 单一 index，直接使用
                 benchmark_prices = benchmark_df['close']
+                if isinstance(benchmark_df.index, pd.DatetimeIndex):
+                    bench_dates = benchmark_df.index
+                elif 'time' in benchmark_df.columns:
+                    bench_dates = benchmark_df['time'].values
+                elif len(benchmark_df) and to_date_key(benchmark_df.index[0]) is not None:
+                    bench_dates = benchmark_df.index
 
-            # 计算基准日收益率
-            benchmark_returns = benchmark_prices.pct_change().dropna().values
+            # 基准自身的日收益（相邻两个收盘价之间），算基准波动用
+            benchmark_daily = benchmark_prices.pct_change().dropna().values
 
-            # 对齐收益率序列长度（取较小值）
-            min_len = min(len(strategy_returns_array), len(benchmark_returns))
-            if min_len < 2:
+            # 【对齐口径】策略第 i 个交易日的收益对基准在同一天的收益
+            hist_dates = [dh.get('date') if isinstance(dh, dict) else dh for dh in daily_history]
+            pairs = align_daily_returns(hist_dates, strategy_returns_array, bench_dates, benchmark_prices.values)
+            aligned_dates = None
+            if pairs is not None and len(pairs) >= 2:
+                idx = np.array([i for i, _ in pairs], dtype=int)
+                aligned_strategy_returns = np.asarray(strategy_returns_array, dtype=float)[idx]
+                aligned_benchmark_returns = np.array([r for _, r in pairs], dtype=float)
+                aligned_dates = [to_date_key(hist_dates[i]) for i in idx]
+                dropped = (len(strategy_returns_array) - 1) - len(pairs)
+                Log.logger.info(f"基准收益按交易日逐日配对 {len(pairs)} 天（回测首日没有基准前收盘，不参与）"
+                                + (f"；{dropped} 天因基准缺收盘价未配对" if dropped > 0 else ""))
+            elif pairs is None:
+                # 拿不到日期（数据接口没给可识别的日期）：退回按位置、末一天对末一天
+                aligned_strategy_returns, aligned_benchmark_returns = align_positional(strategy_returns_array, benchmark_daily)
+                Log.logger.warning("基准数据没有可识别的日期索引，按位置对齐策略与基准的日收益（末一天对末一天）")
+            else:
+                Log.logger.warning("基准与策略的交易日能配上的天数不足，无法计算基准指标")
+                return
+
+            if len(aligned_strategy_returns) < 2:
                 Log.logger.warning("数据点不足，无法计算基准指标")
                 return
 
-            aligned_strategy_returns = strategy_returns_array[:min_len]
-            aligned_benchmark_returns = benchmark_returns[:min_len]
-
             # 计算基准指标
-            benchmark_total_return = (benchmark_prices.iloc[-1] / benchmark_prices.iloc[0]) - 1
-            benchmark_annual_return = (1 + benchmark_total_return) ** (annual_trading_days / trading_days) - 1
-            benchmark_volatility = np.std(aligned_benchmark_returns) * np.sqrt(annual_trading_days)
+            # 总收益 = 首末收盘价之间；年化期数 = 这两个收盘价之间隔的基准交易日数
+            # （原来用策略的 trading_days=N，而基准首末收盘价之间只有 N-1 期）
+            _bk = [to_date_key(d) for d in bench_dates] if bench_dates is not None else None
+            if _bk is not None and _bk and all(k is not None for k in _bk):
+                _cl = {}
+                for _k, _v in zip(_bk, benchmark_prices.values):
+                    try:
+                        _fv = float(_v)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(_fv):
+                        _cl[_k] = _fv
+                _seq = sorted(_cl.items())
+            else:
+                _seq = None
+            if _seq:
+                benchmark_total_return = (_seq[-1][1] / _seq[0][1]) - 1
+                benchmark_periods = len(_seq) - 1
+            else:
+                benchmark_total_return = (benchmark_prices.iloc[-1] / benchmark_prices.iloc[0]) - 1
+                benchmark_periods = len(benchmark_prices) - 1
+            benchmark_annual_return = (1 + benchmark_total_return) ** (annual_trading_days / max(benchmark_periods, 1)) - 1
+            benchmark_volatility = np.std(benchmark_daily) * np.sqrt(annual_trading_days)
 
             # 超额收益
             strategy_total_return = self.context['performance']['indicators']['total_return']
@@ -2822,7 +2871,9 @@ class BacktestEngine:
             tracking_error = np.std(excess_returns_daily) * np.sqrt(annual_trading_days)
 
             # 信息比率（年化超额收益 / 跟踪误差）
-            information_ratio = excess_return / tracking_error if tracking_error > 0 else 0
+            # 跟踪误差小到只剩浮点残差（策略与基准同涨同跌，比如指数复制策略）时按 0 处理——
+            # 否则「超额 / 1e-15」会算出十几位数的「信息比率」
+            information_ratio = excess_return / tracking_error if tracking_error > 1e-12 else 0
 
             # 更新绩效指标
             self.context['performance']['benchmark'] = {
@@ -2838,8 +2889,12 @@ class BacktestEngine:
             })
 
             # 持久化基准日收益序列（供 dashboard 画基准/超额净值曲线；此前算了即弃）
+            # 口径：bench_returns[i] 是基准在「回测第 i+2 个交易日」的收益（首日不参与）——
+            # 与 performance['returns'][1:] 逐位对应；bench_dates 记下每个收益落在哪一天。
             try:
                 self.context['performance']['bench_returns'] = [float(x) for x in aligned_benchmark_returns]
+                if aligned_dates is not None:
+                    self.context['performance']['bench_dates'] = list(aligned_dates)
             except Exception:
                 pass
 
