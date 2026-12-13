@@ -1785,7 +1785,10 @@ class DataInterface:
         # 统一处理时间格式
         start_date, end_date = self._normalize_dates(start_date, end_date)
         start_dt = pd.to_datetime(start_date)
-        end_dt = pd.to_datetime(end_date)
+        # 【走查 B82 2026-12-13】_normalize_dates 把结束日统一成 'YYYY-MM-DD'，直接转成 datetime 是当天 00:00，
+        # 下面按 `index <= end_dt` 过滤时，最后一天 09:30 的 bar 被截掉——指标 / 估值 pkl 系统性地缺 12-31
+        # （只要 12-31 是交易日：2014 / 2015 / 2019 / 2020 / 2021 / 2024 / 2025 年都是）。日期区间的结束日按整天包含。
+        end_dt = pd.to_datetime(end_date).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
         
         # 获取年份范围
         start_year = start_dt.year
@@ -1904,7 +1907,10 @@ class DataInterface:
         import glob
         start_date, end_date = self._normalize_dates(start_date, end_date)
         start_dt = pd.to_datetime(start_date)
-        end_dt = pd.to_datetime(end_date)
+        # 【走查 B82 2026-12-13】_normalize_dates 把结束日统一成 'YYYY-MM-DD'，直接转成 datetime 是当天 00:00，
+        # 下面按 `index <= end_dt` 过滤时，最后一天 09:30 的 bar 被截掉——指标 / 估值 pkl 系统性地缺 12-31
+        # （只要 12-31 是交易日：2014 / 2015 / 2019 / 2020 / 2021 / 2024 / 2025 年都是）。日期区间的结束日按整天包含。
+        end_dt = pd.to_datetime(end_date).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
         start_year = start_dt.year
         end_year = end_dt.year
 
@@ -1981,8 +1987,9 @@ class DataInterface:
                     if start_date and end_date and 'time' in vector_df.columns:
                         start_date_str = start_date.replace('-', '')
                         end_date_str = end_date.replace('-', '')
-                        vector_df = vector_df[(vector_df['time'] >= start_date_str) & 
-                                            (vector_df['time'] <= end_date_str)]
+                        # 【走查 B82】time 带时刻（'20241231 09:30:00'）时整串比较会把最后一天滤掉，按日期前 8 位比
+                        _t8 = vector_df['time'].astype(str).str[:8]
+                        vector_df = vector_df[(_t8 >= start_date_str) & (_t8 <= end_date_str)]
                     
                     # 如果codes不为空，则筛选
                     if codes and 'code' in vector_df.columns:

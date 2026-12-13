@@ -74,13 +74,34 @@ dashboard 的 `server/default/metrics.py`（`r[:n], b[:n]`）与 `server/default
 **测试**：`tests/test_collector_delete_then_write.py`（16 例，临时 SQLite + 假锁重放事故）。
 修复前 16 例全红。
 
+## 3. 按日期区间加载因子时，结束日要整天包含
+
+**问题**：`library/data.py` 的两个因子加载函数（`_load_matrix_factors`、`_iter_matrix_factors_by_code_chunk`）
+先用 `_normalize_dates` 把结束日统一成 `YYYY-MM-DD`，再 `pd.to_datetime` 得到当天 00:00，
+按 `index <= end_dt` 过滤——最后一天 09:30 的 bar 被截掉。指标引擎按年取区间（`YYYY0101`～`YYYY1231`），
+年末那天没有输入，指标 / 估值 pkl 就缺这一天。向量因子那条路是字符串比较，time 带时刻时同样把最后一天滤掉。
+
+**实测**（生产因子库，只读）：基础字段 `close.pkl` 2024 年 242 天、末日 2024-12-31；
+`MA_0.pkl` / `pe_0.pkl` 241 天、末日 2024-12-30；2025 年同样；2023 年（末日 12-29）三者都是 242 天。
+
+**改法**：结束时间取到当天 23:59:59（`normalize() + 1 天 - 1 秒`）；向量因子按日期前 8 位比较。
+开始日不变。
+
+**行为变化（须知）**：只影响「结束日是交易日」的区间——现在能加载到那一天的因子。
+**已经缺 12-31 的历史 pkl 不会自动补上**，要对 2014 / 2015 / 2019 / 2020 / 2021 / 2024 / 2025 年重算指标 / 估值。
+
+**测试**：`tests/test_factor_range_last_day.py`（8 例）。修复前 7 例红。
+
 ## 回归
 
 | 树 | Python | 结果 |
 |---|---|---|
 | a07b03d（基线，不含本轮两个测试文件） | 3.13.5 | 771 passed / 1 failed |
-| a07b03d + 本快照 | 3.13.5 | 829 passed / 1 failed |
-| a07b03d + 本快照 | 3.11.16 | 764 passed / 2 skipped / 0 failed |
+| a07b03d + 前两项 | 3.13.5 | 829 passed / 1 failed |
+| a07b03d + 前两项 | 3.11.16 | 764 passed / 2 skipped / 0 failed |
+| a07b03d + 本快照（三项） | 3.13.5 | 837 passed / 1 failed（同上） |
+| a07b03d + 本快照（三项） | 3.11.16 | 见本会话工作区 `logs/r7/full_py311.out` |
+| a07b03d + 本快照（三项） | 3.12.9 | 见本会话工作区 `logs/r7/full_py312.out` |
 
 那 1 个失败（`test_oob_hardcoded_paths::TestDashboardApi::test_import_no_longer_puts_author_paths_on_sys_path`）
 在基线上同样失败：解释器本身装在 `/root/anaconda3/envs/finhack-dev` 下，撞上「作者路径」断言，
@@ -89,6 +110,7 @@ dashboard 的 `server/default/metrics.py`（`r[:n], b[:n]`）与 `server/default
 ## 未做（另案）
 
 - 生产库里已有的重复行（约 10.7 万行）没有清——写采集库要用户点头。
+- 生产因子库里已经缺 12-31 的指标 / 估值 pkl 没有重算（七个年份 × 全市场，重活，要用户点头）。
 - `get_klines` 的 timebased 回退路径没有去重（`library/data.py` 有兄弟会话的在途改动）。
 - `ggt_top10` 开头的删除、财务系列表、`baseCollector` 里同类的 `DB.delete` 写法未改。
 - 取数抛异常时仍保存当天的检查点（那一天会永久缺口）未改。
