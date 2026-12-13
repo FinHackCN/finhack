@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 pytest.importorskip('akshare', reason='采集器顶层 import akshare；未装则整文件跳过')
-pytest.importorskip('duckdb', reason='新项目默认行情库是 DuckDB')
+pytest.importorskip('duckdb', reason='这个端到端用例用 DuckDB 当行情库；未装则整文件跳过')
 
 from finhack.library import datasource_schema as ds
 from finhack.library.db_adpter.adapter_factory import DbAdapterFactory

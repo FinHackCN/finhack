@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """走查 B87（2026-12-13，净室端到端）：DuckDB 适配器补 get_table_columns，采集器在默认采集库上能建索引。
 
-新项目 data/config/db.conf 的 [tushare] 默认是 DuckDB。采集器每建完一张表都调 tsSHelper.setIndex，
-它先问适配器「这张表有哪些字段」——MySQL / SQLite 适配器有 get_table_columns，DuckDB 适配器没有，
-于是退回去执行 MySQL 方言的 `SHOW COLUMNS FROM 表`：DuckDB 报语法错误，字段列表为空，
-「无法获取表 … 的字段信息，跳过创建索引」，一张表的索引都没建，还每次都记一条 ERROR。
+采集库可以用 DuckDB（12-13 之前新项目的默认；现在是 SQLite）。采集器每建完一张表都调 tsSHelper.setIndex，
+它先问适配器「这张表有哪些字段」——MySQL / SQLite 适配器有 get_table_columns，DuckDB 适配器原来没有，
+于是退回去执行 MySQL 方言的 `SHOW COLUMNS FROM 表`：DuckDB 报语法错误、字段列表为空，
+「无法获取表 … 的字段信息，跳过创建索引」，一张表的索引都没建，还每次都记一条 ERROR（当时默认库就是它）。
 这里用临时 DuckDB 文件走真实的适配器与真实的 setIndex；不联网、不碰任何生产库。"""
 import os
 
 import pandas as pd
 import pytest
 
-pytest.importorskip('duckdb', reason='新项目默认的采集库是 DuckDB')
+pytest.importorskip('duckdb', reason='DuckDB 是可选的采集库后端；未装则整文件跳过')
 
 from finhack.library.db import DB  # noqa: E402
 from finhack.library.db_adpter.adapter_factory import DbAdapterFactory  # noqa: E402

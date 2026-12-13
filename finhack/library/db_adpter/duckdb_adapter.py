@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import pandas as pd
 import duckdb
 from typing import List, Dict, Any, Optional, Tuple
@@ -9,8 +10,27 @@ from finhack.library.db_adpter.base import DbAdapter
 from finhack.library.monitor import dbMonitor
 
 
+class DuckDBLockConflictError(Exception):
+    """库文件正被另一个进程打开。
+
+    DuckDB 同一时间只允许一个进程打开库文件——别的进程连只读都打不开，撞上就立即失败。
+    这里单独成一个异常类、信息里不带 connect / timeout / locked 这些字样：dbMonitor 是按这些词判断
+    「可重试」的，原来把这条错误（信息末尾带网址 …/connect/concurrency）当成可重试错误，
+    等 1、2、4、8、16 秒共 31 秒后才返回空结果——调用方拿到空数据，还以为是查询本身没结果。
+    适配器自己已经先快速重试过了（见 LOCK_RETRIES），重试完仍撞锁就把它当成明确的失败报出来。
+    """
+
+
 class DuckDBAdapter(DbAdapter):
     """DuckDB数据库适配器实现"""
+    
+    # 库文件被别的进程占用时的快速重试：采集写一批只要几十毫秒，等一小会儿多半就过去了；
+    # 20 次 × 50 毫秒 = 最多 1 秒。仍不行就抛 DuckDBLockConflictError（不再交给 dbMonitor 等 31 秒）。
+    LOCK_RETRIES = 20
+    LOCK_RETRY_DELAY = 0.05
+    # 写入时把 DataFrame 注册成的临时视图名
+    _INPUT_VIEW = 'fh_df_in'
+    _NOT_BEFORE = re.compile(r'(?i)not\s+$')
     
     def __init__(self, config):
         """
@@ -34,18 +54,118 @@ class DuckDBAdapter(DbAdapter):
     @dbMonitor
     def get_engine(self, read_only=False):
         """获取DuckDB连接"""
-        return duckdb.connect(self.db_path, read_only=read_only)
+        return self._connect(read_only=read_only)
     
     @dbMonitor
     def get_connection(self):
         """获取数据库连接"""
-        db = duckdb.connect(self.db_path)
+        db = self._connect()
         return db, db
+
+    @staticmethod
+    def _is_lock_conflict(error) -> bool:
+        text = str(error).lower()
+        return 'could not set lock on file' in text or 'conflicting lock is held' in text
+
+    def _connect(self, read_only=False):
+        """新建连接；库文件被别的进程占用时先快速重试一小会儿，仍不行就抛 DuckDBLockConflictError。
+
+        各个读写方法都走这里而不是 get_engine()：get_engine 外面套着 dbMonitor，它会把异常咽掉返回 None，
+        「正被别的进程占用」这条原因就变成一条 NoneType 的报错，看不出发生了什么。
+        """
+        last = None
+        for attempt in range(self.LOCK_RETRIES + 1):
+            try:
+                return duckdb.connect(self.db_path, read_only=read_only)
+            except Exception as e:
+                if not self._is_lock_conflict(e):
+                    raise
+                last = e
+                if attempt < self.LOCK_RETRIES:
+                    time.sleep(self.LOCK_RETRY_DELAY)
+        waited = self.LOCK_RETRIES * self.LOCK_RETRY_DELAY
+        pid = re.search(r'PID\s+(\d+)', str(last))
+        who = f'（PID {pid.group(1)}）' if pid else ''
+        raise DuckDBLockConflictError(
+            f"DuckDB 库文件 {self.db_path} 正被另一个进程{who}打开，等了 {waited:g} 秒仍未释放。"
+            f"DuckDB 同一时间只允许一个进程打开库文件（只读也不行）：等那个进程结束再试，"
+            f"或把 data/config/db.conf 里这个连接的 type 改成 sqlite（采集写库的同时别的进程照样能读）"
+        ) from last
+
+    def close(self):
+        """每次操作都是新建连接、用完即关，没有需要关的长连接；留这个方法是为了和别的适配器对齐。"""
+
+    @staticmethod
+    def _closing_paren(sql: str, open_idx: int) -> int:
+        """open_idx 指向一个左括号，返回与它配对的右括号下标（跳过字符串字面量）；找不到返回 -1。"""
+        depth, quote, i, n = 0, None, open_idx, len(sql)
+        while i < n:
+            ch = sql[i]
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return i
+            i += 1
+        return -1
+
+    @staticmethod
+    def _adapt_sql_for_duckdb(sql: str) -> str:
+        """把 MySQL 写法的 ISNULL(x) / NOT ISNULL(x) 改成 DuckDB 认的 (x) IS NULL / (x) IS NOT NULL。
+
+        DuckDB 没有 ISNULL 函数。原来是整句字符串替换：ISNULL(x) 被换成「x IS NOT NULL」（语法合法、答案相反）；
+        语句里另有右括号（如 IN (…)）时括号不配对，语法错误被吞成空结果。这里按括号配对取参数
+        （ISNULL(f(a, b)) 也对），字符串字面量里的 ISNULL 不动，参数整体加括号（ISNULL(a + b) → (a + b) IS NULL）。
+        与 SQLite 适配器的 _adapt_sql_for_sqlite 同一语义。不含 ISNULL( 的语句原样返回。
+        """
+        if not sql or 'ISNULL' not in sql.upper():
+            return sql
+        out = []
+        low = sql.lower()
+        i, n, quote = 0, len(sql), None
+        while i < n:
+            ch = sql[i]
+            if quote:
+                if ch == quote:
+                    quote = None
+                out.append(ch)
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if low.startswith('isnull', i) and (i == 0 or not (low[i - 1].isalnum() or low[i - 1] == '_')):
+                j = i + 6
+                while j < n and low[j].isspace():
+                    j += 1
+                if j < n and low[j] == '(':
+                    k = DuckDBAdapter._closing_paren(sql, j)
+                    if k > 0:
+                        head = ''.join(out)
+                        not_m = DuckDBAdapter._NOT_BEFORE.search(head)
+                        inner = sql[j + 1:k]
+                        if not_m:
+                            out = [head[:not_m.start()], f'({inner}) IS NOT NULL']
+                        else:
+                            out = [head, f'({inner}) IS NULL']
+                        i = k + 1
+                        continue
+            out.append(ch)
+            i += 1
+        return ''.join(out)
     
     @dbMonitor
-    def exec_sql(self, sql: str) -> None:
-        """执行SQL语句"""
-        db = self.get_engine()
+    def exec_sql(self, sql: str) -> bool:
+        """执行SQL语句。True 表示执行了；出错时不抛（dbMonitor 记 ERROR 后返回 None / False）——delete 靠它判断删没删。"""
+        db = self._connect()
         try:
             # 处理表重命名操作，DuckDB使用ALTER TABLE而不是RENAME TABLE
             if sql.lower().startswith('rename table'):
@@ -58,15 +178,9 @@ class DuckDBAdapter(DbAdapter):
                     sql = f"ALTER TABLE {old_table} RENAME TO {new_table}"
             
             # 替换SQL中的ISNULL函数为DuckDB支持的IS NULL语法
-            if 'ISNULL' in sql:
-                # 替换 not ISNULL(column) 为 column IS NOT NULL
-                sql = sql.replace('not ISNULL(', '').replace('NOT ISNULL(', '')
-                sql = sql.replace(')', ' IS NOT NULL')
-                # 替换 ISNULL(column) 为 column IS NULL
-                sql = sql.replace('ISNULL(', '').replace('ISNULL(', '')
-                sql = sql.replace(')', ' IS NULL')
-                
-            db.execute(sql)
+            sql = self._adapt_sql_for_duckdb(sql)
+            db.execute(sql).fetchall()
+            return True
         except Exception as e:
             Log.logger.error(f"DuckDB执行SQL错误: {str(e)}\nSQL: {sql}")
             raise
@@ -76,46 +190,31 @@ class DuckDBAdapter(DbAdapter):
     @dbMonitor
     def select_to_list(self, sql: str) -> List[Dict[str, Any]]:
         """执行SQL查询，返回结果列表"""
-        result_list = []
-        db = self.get_engine()
+        return self._run_query(sql)
+
+    def _run_query(self, sql: str) -> List[Dict[str, Any]]:
+        """一次 execute，列名从 description 取，再把每一行拼成字典（与 MySQL / SQLite 适配器同一形状）。
+
+        原来 select / select_to_list 是在「每一行」的循环里又执行一遍整句 SQL 来取列名——
+        行数越多越慢（5,370 行的截面查询 4.95 秒，SQLite 适配器 12 毫秒）。
+        """
+        db = self._connect()
         try:
-            # 替换SQL中的ISNULL函数为DuckDB支持的IS NULL语法
-            if 'ISNULL' in sql:
-                # 替换 not ISNULL(column) 为 column IS NOT NULL
-                sql = sql.replace('not ISNULL(', '').replace('NOT ISNULL(', '')
-                sql = sql.replace(')', ' IS NOT NULL')
-                # 替换 ISNULL(column) 为 column IS NULL
-                sql = sql.replace('ISNULL(', '').replace('ISNULL(', '')
-                sql = sql.replace(')', ' IS NULL')
-            
-            results = db.execute(sql).fetchall()
-            for row in results:
-                # 转换为字典格式，与MySQL保持一致
-                result_dict = {}
-                for i, col_name in enumerate(db.execute(sql).description):
-                    result_dict[col_name[0]] = row[i]
-                result_list.append(result_dict)
+            cursor = db.execute(self._adapt_sql_for_duckdb(sql))
+            columns = [col[0] for col in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
         except Exception as e:
             Log.logger.error(f"DuckDB查询错误: {str(e)}\nSQL: {sql}")
+            return []
         finally:
             db.close()
-        return result_list
     
     @dbMonitor
     def select_to_df(self, sql: str) -> pd.DataFrame:
         """执行SQL查询，返回DataFrame"""
-        db = self.get_engine()
+        db = self._connect()
         try:
-            # 替换SQL中的ISNULL函数为DuckDB支持的IS NULL语法
-            if 'ISNULL' in sql:
-                # 替换 not ISNULL(column) 为 column IS NOT NULL
-                sql = sql.replace('not ISNULL(', '').replace('NOT ISNULL(', '')
-                sql = sql.replace(')', ' IS NOT NULL')
-                # 替换 ISNULL(column) 为 column IS NULL
-                sql = sql.replace('ISNULL(', '').replace('ISNULL(', '')
-                sql = sql.replace(')', ' IS NULL')
-                
-            results = db.execute(sql).df()
+            results = db.execute(self._adapt_sql_for_duckdb(sql)).df()
         except Exception as e:
             Log.logger.error(f"DuckDB查询错误: {str(e)}\nSQL: {sql}")
             results = pd.DataFrame()
@@ -126,74 +225,33 @@ class DuckDBAdapter(DbAdapter):
     @dbMonitor
     def select(self, sql: str) -> List[Dict[str, Any]]:
         """执行SQL查询，返回结果集"""
-        db = self.get_engine()
-        try:
-            results = db.execute(sql).fetchall()
-            # 转换为与MySQL一致的格式
-            dict_results = []
-            for row in results:
-                result_dict = {}
-                for i, col_name in enumerate(db.execute(sql).description):
-                    result_dict[col_name[0]] = row[i]
-                dict_results.append(result_dict)
-            results = dict_results
-        except Exception as e:
-            Log.logger.error(f"DuckDB查询错误: {str(e)}\nSQL: {sql}")
-            results = []
-        finally:
-            db.close()
-        return results
+        return self._run_query(sql)
     
     @dbMonitor
     def select_one(self, sql: str) -> Optional[Dict[str, Any]]:
-        """执行SQL查询，返回单条结果"""
-        results = self.select_to_df(sql)
-        if len(results) > 0:
-            return results.iloc[0:1]
-        return pd.DataFrame()
+        """执行SQL查询，返回第一行（字典）；没有行返回 None——与 SQLite 适配器一致。
+
+        原来返回的是一行的 DataFrame。调用方（finhack check 的 default_check）都是 result.get('cnt') 这样按字典用，
+        在 DuckDB 库上拿到的是 Series：记录数 / 日期范围要么取错，要么在 try 里抛异常被咽掉。
+        """
+        db = self._connect()
+        try:
+            cursor = db.execute(self._adapt_sql_for_duckdb(sql))
+            columns = [col[0] for col in cursor.description]
+            rows = cursor.fetchall()
+            if not rows:
+                return None
+            return dict(zip(columns, rows[0]))
+        except Exception as e:
+            Log.logger.error(f"DuckDB查询错误: {str(e)}\nSQL: {sql}")
+            return None
+        finally:
+            db.close()
     
     def to_sql(self, df: pd.DataFrame, table_name: str, if_exists='append', **kwargs) -> int:
-        """将DataFrame写入数据库"""
-        # 空DataFrame检查
-        if df.empty or len(df.columns) == 0:
-            Log.logger.warning(f"尝试写入空DataFrame到表 {table_name}, 操作已跳过")
-            return 0
-            
-        conn = self.get_engine()
-        
-        try:
-            # 预处理DataFrame，确保所有字段都转为字符串类型
-            for col in df.columns:
-                # 强制将所有列转为字符串，避免DuckDB尝试自动转换
-                df[col] = df[col].fillna('').astype(str)
-                # 将字符串'None'替换为空字符串
-                df[col] = df[col].replace('None', '')
-            
-            # 创建表结构，所有字段都使用VARCHAR类型
-            create_stmt = f"CREATE TABLE IF NOT EXISTS {table_name} ("
-            columns = []
-            for col in df.columns:
-                # 所有字段都使用VARCHAR类型
-                sql_type = "VARCHAR"
-                columns.append(f"\"{col}\" {sql_type}")
-            
-            create_stmt += ", ".join(columns) + ")"
-            conn.execute(create_stmt)
-            
-            # 将DataFrame注册为临时视图，然后插入数据
-            conn.register("temp_df", df)
-            conn.execute(f"INSERT INTO {table_name} SELECT * FROM temp_df")
-            
-            # 增强日志记录：包含日期范围信息
-            date_info = self._extract_date_range_info(df)
-            if date_info:
-                Log.logger.info(f"成功写入 {len(df)} 条记录到表 {table_name} ({date_info})")
-            else:
-                Log.logger.info(f"成功写入 {len(df)} 条记录到表 {table_name}")
-                
-            return len(df)
-        finally:
-            conn.close()
+        """将DataFrame写入数据库（整批写入，列类型按 DataFrame 的来；返回写入的行数）"""
+        kwargs['if_exists'] = if_exists
+        return self._write_in_bulk(df, table_name, **kwargs)
     
     def _extract_date_range_info(self, df: pd.DataFrame) -> str:
         """
@@ -253,136 +311,127 @@ class DuckDBAdapter(DbAdapter):
             return ""
     
     def safe_to_sql(self, df: pd.DataFrame, table_name: str, **kwargs) -> int:
-        """安全地将DataFrame写入数据库，处理可能的列缺失问题"""
-        # 空DataFrame检查
-        if df.empty or len(df.columns) == 0:
+        """安全地将DataFrame写入数据库：表里缺的列自动补上。返回写入的行数。"""
+        return self._write_in_bulk(df, table_name, **kwargs)
+
+    @staticmethod
+    def _quote(name) -> str:
+        return '"' + str(name).replace('"', '""') + '"'
+
+    @staticmethod
+    def _run(db, sql: str, parameters=None):
+        """execute 之后把结果取完。
+
+        DuckDB 2.0 起，一条语句的结果没取完（哪怕只是 fetchone 过）就去 register 别的视图，会报
+        「connection has an unfinished result from execute()」；1.x 没有这个限制。三个版本上
+        execute().fetchall() 都可用：DDL / BEGIN / COMMIT 返回空列表，INSERT / DELETE 返回 [(影响行数,)]。
+        """
+        return db.execute(sql, parameters).fetchall() if parameters is not None else db.execute(sql).fetchall()
+
+    def _write_in_bulk(self, df: pd.DataFrame, table_name: str, if_exists: str = 'append', index=False,
+                       dtype=None, **kwargs) -> int:
+        """整批写入：DataFrame 注册成视图，INSERT … SELECT，整个过程一个事务。
+
+        原来是把 DataFrame 交给 pandas 的 to_sql。pandas 对非 SQLAlchemy 连接走的是 SQLite 兜底路径——
+        用 executemany 逐行写，而 DuckDB 的 executemany 每行自动提交一次刷盘：全市场一个交易日的日线
+        5,370 行要 30 秒以上（SQLite 适配器 0.8 秒），tushare 全量采集在默认库上走不通（B88）。
+        pandas 还按 SQLite 方言建表：float64 / int64 都成了 4 字节（价格 40.8 读回 40.79999923706055），
+        int64 里出现超过 21.47 亿的值整批报错、前面的行已经落库；NaN 写成 0、None 写成空串，调用方的
+        DataFrame 还被原地改了类型；表已存在时返回的是 pandas 的 -1 / -2 而不是行数。
+
+        现在：列类型由数据决定（float64 → DOUBLE、int64 → BIGINT、datetime → TIMESTAMP_NS、date 对象 → DATE），
+        缺失写 NULL（与 SQLite 适配器一致），不碰调用方的 DataFrame，失败整批回滚，返回写入的行数。
+        只在 to_sql 前面包一层 BEGIN 不管用（pandas 用 conn.cursor() 执行，DuckDB 的 cursor() 事务上下文独立，
+        实测仍 30 秒/批），所以必须走「注册视图 + INSERT … SELECT」。
+
+        pandas to_sql 的其它参数里：index=True 时把索引写成第一列（默认不写，与 SQLite 适配器一致）；
+        dtype={列: 类型} 只在建表时生效；chunksize / method 等按批写入用不上，接受并忽略。
+        """
+        if df is None or df.empty or len(df.columns) == 0:
             Log.logger.warning(f"尝试写入空DataFrame到表 {table_name}, 操作已跳过")
             return 0
-            
-        conn = self.get_engine()
-        
+        if if_exists not in ('append', 'replace', 'fail'):
+            raise ValueError(f"if_exists 只能是 append / replace / fail，收到的是 {if_exists!r}")
+        if kwargs:
+            Log.logger.debug(f"DuckDB 适配器整批写入，用不上 pandas to_sql 的这些参数，已忽略：{sorted(kwargs)}")
+
+        data = df.reset_index() if index else df
+        data = data.copy(deep=False)                      # 只换列名 / 分类列的表示，不复制数据，也不动调用方
+        dup = [c for c in data.columns[data.columns.duplicated()]]
+        if dup:
+            raise ValueError(f"DataFrame 里有重复的列名 {dup}，没法对应到表 {table_name} 的列")
+        data.columns = [str(c) for c in data.columns]
+        for col in data.columns:                          # 分类类型会被 DuckDB 当成 ENUM，以后追加新类别会失败
+            if str(data[col].dtype) == 'category':
+                data[col] = data[col].astype(object)
+
+        db = self._connect()
+        view = self._INPUT_VIEW
+        in_transaction = False
         try:
-            # 检查表是否存在
-            table_exists = conn.execute(f"SELECT table_name FROM information_schema.tables WHERE table_name='{table_name}'").fetchone() is not None
-            
-            # 预处理DataFrame，确保所有字段类型正确
-            for col in df.columns:
-                # 对于可能包含股票代码/日期的列，强制转为字符串类型
-                if col in ['ts_code', 'symbol', 'code', 'ann_date', 'end_date', 'trade_date', 'pre_date', 'actual_date'] or \
-                   'code' in col.lower() or 'symbol' in col.lower() or 'date' in col.lower():
-                    # 将None值替换为空字符串，避免'None'字符串转换错误
-                    df[col] = df[col].fillna('').astype(str)
-                    # 将字符串'None'替换为空字符串
-                    df[col] = df[col].replace('None', '')
-                # 对于数值类型的列，将None、'None'和空字符串替换为0
-                elif 'float' in str(df[col].dtype) or 'int' in str(df[col].dtype) or col in ['min_amount', 'exp_return']:
-                    # 先将列转换为字符串类型，以便正确处理所有值
-                    df[col] = df[col].astype(str)
-                    # 将'None'、空字符串和各种NaN表示替换为None
-                    df[col] = df[col].replace(['None', 'nan', 'NaN', 'NAN', '', 'null', 'NULL'], None)
-                    # 将None替换为0，使用coerce模式处理无法转换的值
-                    df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-                # 对于object类型的列，确保转为字符串类型
-                elif df[col].dtype == 'object':
-                    df[col] = df[col].fillna('').astype(str)
-            
-            # 如果表不存在，直接创建表
-            if not table_exists:
-                # 准备参数
-                write_params = kwargs.copy()
-                if 'if_exists' not in write_params:
-                    write_params['if_exists'] = 'append'
-                
-                # 将DataFrame写入DuckDB
-                df.to_sql(table_name, conn, **write_params)
-                return len(df)
-            
-            # 表存在，检查列结构
-            try:
-                # 获取表中现有的列
-                columns_info = conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
-                existing_columns = {row[1] for row in columns_info}  # 列名在索引1的位置
-                
-                # 检查是否需要添加列
-                missing_columns = [col for col in df.columns if col not in existing_columns]
-                if missing_columns:
-                    Log.logger.info(f"表 {table_name} 缺少 {len(missing_columns)} 列：{', '.join(missing_columns)}")
-                    
-                    # 添加缺失的列
-                    for col in missing_columns:
-                        # 确定列类型
-                        col_type = "VARCHAR"  # 默认类型
-                        dtype = str(df[col].dtype)
-                        
-                        if "int" in dtype:
-                            col_type = "BIGINT"
-                        elif "float" in dtype:
-                            col_type = "DOUBLE"
-                        elif "bool" in dtype:
-                            col_type = "BOOLEAN"
-                        elif "datetime" in dtype:
-                            col_type = "TIMESTAMP"
-                        
-                        try:
-                            # 添加列
-                            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN \"{col}\" {col_type}")
-                            Log.logger.info(f"成功添加列 {col} 到表 {table_name}")
-                        except Exception as add_col_error:
-                            # 如果是列已存在错误，忽略它
-                            if "Duplicate column name" not in str(add_col_error):
-                                Log.logger.error(f"添加列 {col} 失败: {str(add_col_error)}")
-                                # 继续处理其他列，不抛出异常
-            
-            except Exception as e:
-                Log.logger.warning(f"检查表 {table_name} 结构时出错: {str(e)}")
-                # 继续执行，尝试写入数据
-            
-            # 准备写入参数
-            write_params = kwargs.copy()
-            if 'if_exists' not in write_params:
-                write_params['if_exists'] = 'append'
-            
-            # 尝试写入数据
-            return df.to_sql(table_name, conn, **write_params)
-            
+            self._run(db, "BEGIN TRANSACTION")
+            in_transaction = True
+            exists = self._run(
+                db, "SELECT count(*) FROM information_schema.tables WHERE lower(table_name) = lower(?)",
+                [table_name])[0][0] > 0
+            if exists and if_exists == 'fail':
+                raise ValueError(f"表 {table_name} already exists（if_exists='fail'）")
+            if exists and if_exists == 'replace':
+                self._run(db, f"DROP TABLE {self._quote(table_name)}")
+                exists = False
+
+            db.register(view, data)
+            # 列类型直接用 DuckDB 从视图上推断出来的（与数据一一对应），dtype 参数可以覆盖；整列都是空的会被推成 NULL 类型，按 VARCHAR 建
+            types = dict(self._run(
+                db, "SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = ? ORDER BY column_index",
+                [view]))
+            types = {c: (dtype or {}).get(c) or ('VARCHAR' if t.upper().strip('"') == 'NULL' else t)
+                     for c, t in types.items()}
+
+            if not exists:
+                self._run(db, f"CREATE TABLE {self._quote(table_name)} ("
+                              + ", ".join(f"{self._quote(c)} {t}" for c, t in types.items()) + ")")
+            else:
+                existing = {row[1].lower() for row in self._run(db, f"PRAGMA table_info('{table_name}')")}
+                for c, t in types.items():
+                    if c.lower() not in existing:         # DuckDB 的列名不分大小写
+                        self._run(db, f"ALTER TABLE {self._quote(table_name)} ADD COLUMN {self._quote(c)} {t}")
+                        Log.logger.info(f"表 {table_name} 补了一列 {c}（{t}）")
+
+            columns = ", ".join(self._quote(c) for c in types)
+            inserted = self._run(
+                db, f"INSERT INTO {self._quote(table_name)} ({columns}) SELECT {columns} FROM {self._quote(view)}")
+            inserted_rows = inserted[0][0] if inserted and len(inserted[0]) else None
+            if inserted_rows != len(data):
+                # 按理到不了这里（同一条语句里的视图）；真出现了就整批回滚，不能带着少了的行当成功
+                raise RuntimeError(f"INSERT 影响 {inserted_rows} 行，DataFrame 有 {len(data)} 行")
+            self._run(db, "COMMIT")
+            in_transaction = False
         except Exception as e:
-            error_str = str(e)
-            
-            # 检查是否是列不存在错误
-            column_not_found = re.search(r"Column ([^'\"]+)['\"] .* does not exist", error_str) or \
-                              re.search(r"column ['\"]?([^'\"]+)['\"]? does not exist", error_str)
-            
-            if column_not_found:
-                missing_column = column_not_found.group(1)
-                Log.logger.warning(f"写入时发现缺少列 {missing_column}，尝试添加并重试")
-                
+            if in_transaction:
                 try:
-                    # 确定列类型
-                    col_type = "VARCHAR"  # 默认类型
-                    if missing_column in df.columns:
-                        dtype = str(df[missing_column].dtype)
-                        if "int" in dtype:
-                            col_type = "BIGINT"
-                        elif "float" in dtype:
-                            col_type = "DOUBLE"
-                        elif "bool" in dtype:
-                            col_type = "BOOLEAN"
-                        elif "datetime" in dtype:
-                            col_type = "TIMESTAMP"
-                    
-                    # 添加列
-                    conn.execute(f"ALTER TABLE {table_name} ADD COLUMN \"{missing_column}\" {col_type}")
-                    Log.logger.info(f"成功添加列 {missing_column} 到表 {table_name}")
-                    
-                    # 重试写入
-                    return self.safe_to_sql(df, table_name, **kwargs)
-                    
-                except Exception as add_error:
-                    Log.logger.error(f"添加列 {missing_column} 失败: {str(add_error)}")
-                    raise
-            
-            Log.logger.error(f"DuckDB写入错误: {error_str}")
+                    self._run(db, "ROLLBACK")
+                except Exception:
+                    pass
+            if isinstance(e, ValueError):
+                Log.logger.error(f"DuckDB写入取消: {str(e)}")
+            else:
+                Log.logger.error(f"DuckDB写入错误: {str(e)}\n表: {table_name}")
             raise
+        finally:
+            try:
+                db.unregister(view)
+            except Exception:
+                pass
+            db.close()
+
+        rows = len(data)
+        date_info = self._extract_date_range_info(data)
+        if date_info:
+            Log.logger.info(f"成功写入 {rows} 条记录到表 {table_name} ({date_info})")
+        else:
+            Log.logger.info(f"成功写入 {rows} 条记录到表 {table_name}")
+        return rows
     
     @dbMonitor
     def truncate_table(self, table: str) -> bool:
@@ -402,9 +451,14 @@ class DuckDBAdapter(DbAdapter):
             return False
     
     @dbMonitor
-    def delete(self, sql: str) -> None:
-        """执行删除操作"""
-        self.exec_sql(sql)
+    def delete(self, sql: str) -> bool:
+        """执行删除操作。真的执行了才返回 True。
+
+        失败时 exec_sql 外面的 dbMonitor 已经记过 ERROR（不抛）并返回 None / False，这里不能跟着返回——
+        DB.delete 靠返回值判断「删没删」：原来这里把 dbMonitor 的返回值原样透传（None），DB.delete 看到没抛异常
+        就当删成功了，「先删当天再追加」的采集器照常追加，表里就是同一天两份。
+        """
+        return self.exec_sql(sql) is True
     
     def table_exists(self, table_name: str) -> bool:
         """检查表是否存在"""
