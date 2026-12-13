@@ -417,6 +417,27 @@ class DuckDBAdapter(DbAdapter):
         except Exception as e:
             Log.logger.error(f"检查表 {table_name} 是否存在时发生错误: {str(e)}")
             return False
+
+    def get_table_columns(self, table_name: str) -> list:
+        """获取表的列名列表（与 MySQL / SQLite 适配器同名同义）。
+
+        采集器建索引 tsSHelper.setIndex 靠它判断表里有哪些字段。原来只有另外两个适配器有这个方法，
+        DuckDB 上 setIndex 退回去执行 MySQL 方言的 `SHOW COLUMNS FROM 表`——而新项目默认的采集库就是
+        DuckDB，于是每张表建完都报一条 ERROR（syntax error at or near "FROM"）并跳过建索引
+        （2026-12-13 净室实测 stock_basic / trade_cal 两张表都是这样）。
+        表不存在或查询出错时返回空列表，与另外两个适配器一致，由调用方决定怎么处理。
+        """
+        try:
+            db = self.get_engine()
+            try:
+                # 与 safe_to_sql 里取现有列用同一种写法；列名在第 2 列
+                rows = db.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+            finally:
+                db.close()
+            return [row[1] for row in rows]
+        except Exception as e:
+            Log.logger.error(f"获取表 {table_name} 的列失败: {str(e)}")
+            return []
     
     def set_index(self, table: str) -> None:
         """设置表索引"""
