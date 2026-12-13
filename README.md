@@ -35,9 +35,11 @@
 |---|---|---|
 | 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 尚未在真机实测；已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。CI 里这两个平台只跑「安装 + 导入 + 命令行冒烟」 |
 | Python | **3.11 ～ 3.13**，其中 3.11 需 3.11.5 及以上 | 三个版本均实测：安装 + 自带测试 + 全流程。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版，`pip install` 会直接提示 Python 版本不符 |
-| | **暂不支持 3.14** | 锁文件里 17 个带 C 扩展的依赖还没有 3.14 的预编译包，会转源码编译并失败；`setup.py` 写了 `<3.14`，会直接提示不符 |
+| | 暂不支持 3.14 | 见表下说明 |
 | MySQL | 8.x（`script/docker.sh` 用的是官方 `mysql:latest`） | 框架自己的表（因子分析、模型、训练任务……）。`bash script/docker.sh` 一键起容器；用自建的，建完项目后把 `db.conf` 的端口、口令改成你自己的 |
 | Redis | 可选 | 缓存。不装也能跑回测，缓存自动降级为文件 |
+
+**暂不支持 Python 3.14**：锁文件里 17 个带 C 扩展的依赖（numpy / pandas / scipy / matplotlib / lightgbm 依赖等）还没有 3.14 的预编译包，`pip install` 会转源码编译并失败（装了两分半钟才报错）。`setup.py` 的 `python_requires` 写了 `<3.14`，会直接提示 Python 版本不符；等依赖补齐 3.14 的包后再放开。
 
 > PyPI 上的 `finhack` 是 2024-04 的旧版本，**请不要 `pip install finhack`**，从本仓库源码安装。
 
