@@ -456,7 +456,7 @@ class BaseCollector:
 
     def write_db(self, df: pd.DataFrame, table: str = 'astock_price_daily', db: str = 'tushare',
                  unit: Optional[UnitSpec] = None) -> int:
-        """「直接写库」路径：把日线写进项目 db.conf 里 `[db]` 配置的库（新项目默认是 DuckDB 单文件）。
+        """「直接写库」路径：把日线写进项目 db.conf 里 `[db]` 配置的库（新项目默认是 SQLite 单文件 data/db/tushare.sqlite）。
 
         之后用框架自带的导出器把它变成文件、走后续流程：`finhack collector save --vendor=tushare`。
         两种输入都接受：

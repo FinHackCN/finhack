@@ -145,13 +145,20 @@ def build_namespace(parser, argv, cfg_items):
 # 新用户不知道还要配数据库、采行情）。纯文本，便于单测与维护。
 PROJECT_NEXT_STEPS = """接下来：
   1. cd {p}          # 框架命令都要在项目目录下执行（或用 -p 指定路径）
-  2. 数据库与缓存：data/config/db.conf 默认对应仓库 script/docker.sh 创建的容器
+  2. 数据库与缓存：采集库默认是 SQLite 单文件 data/db/tushare.sqlite，不用装、不用配；
+     MySQL 与 Redis 给入库 / 训练 / 缓存用：data/config/db.conf 默认对应仓库 script/docker.sh 创建的容器
      （MySQL 127.0.0.1:3307、Redis 6380，口令 finhack）；没有的话先在仓库根目录运行: bash script/docker.sh
      用自建 MySQL/Redis，就把 db.conf 里的端口和口令改成你自己的
-  3. 采集行情（需要 tushare token，填在 data/config/ts.conf）: finhack collector run --vendor=tushare
+  3. 采集行情，二选一:
+     a) 没有 token（免费，先装可选依赖: pip install -e ".[akshare]"）
+        finhack collector run --vendor=akshare limit=50      # 先抓 50 只试跑；确认无误后去掉 limit 抓全市场（约 1 小时）
+     b) 有 tushare token（填在 data/config/ts.conf）
+        finhack collector run --vendor=tushare               # 全量：空库从 2000-01-04 起逐日补齐，要跑很久；
+                                                            # 积分低的 token 会有部分接口无权限（日志里写明是哪些）
   4. 行情 -> 基础字段入库: finhack factor init
   5. 计算因子: finhack factor run
   6. 回测: finhack trader run --vendor=backtest
+     之后: finhack trainer run（训练模型）→ finhack server run（Web 界面）
 更多命令: finhack -h"""
 
 
@@ -435,7 +442,9 @@ finhack project renew                               # 未实现
 ================================
 数据采集模块 (collector)
 ================================
-finhack collector run --vendor=tushare                  # 采集tushare数据
+finhack collector run --vendor=akshare limit=50         # 免费数据源（无需 token；先装 pip install -e ".[akshare]"），先抓 50 只试跑
+finhack collector run --vendor=akshare                   # 去掉 limit 抓全市场（约 1 小时）
+finhack collector run --vendor=tushare                  # 采集tushare数据（全量：空库从 2000-01-04 起逐日补齐，要跑很久）
 finhack collector fix --vendor=tushare                  # 修复数据缺失和异常
 finhack collector fix --vendor=tushare --start_date=20250601 --end_date=20250630
 finhack collector fix --vendor=tushare --auto=true      # 自动修复质量异常数据
@@ -512,7 +521,7 @@ finhack server run port=5055                           # 启动 Flask server + d
 ================================
 常用流程
 ================================
-finhack collector run --vendor=tushare                 # 数据采集
+finhack collector run --vendor=akshare limit=50       # 数据采集（免费源；有 tushare token 换成 --vendor=tushare）
 finhack check --target=data                            # 数据检查
 finhack factor init                                    # 行情 → 基础字段入库
 finhack factor run task_list=alpha101                  # 因子计算

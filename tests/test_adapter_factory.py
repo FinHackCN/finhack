@@ -118,4 +118,4 @@ def test_template_db_conf_declares_type_for_mysql_sections():
     mysql_sections = [s for s in c.sections() if c[s].get('type') == 'mysql']
     assert mysql_sections == ['finhack', 'finhackcn']
     assert 'woldycvm' not in c.sections()
-    assert c['tushare'].get('type') == 'duckdb'
+    assert (c['tushare'].get('type'), c['tushare'].get('path')) == ('sqlite', 'data/db/tushare.sqlite')

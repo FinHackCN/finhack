@@ -79,6 +79,26 @@ class TestSetup:
         pin = re.search(r'^lightgbm==4\.6\.0\s*$', txt, re.M)
         assert pin, 'lightgbm 必须钉版本（与生产一致）'
 
+    def test_hand_added_dependencies_are_pinned_to_production(self, monkeypatch):
+        """锁文件里手工追加过的条目必须钉版本、与生产一致（B102，2026-12-13）。
+
+        duckdb 这一行是 2025-04-01 手工加在文件末尾的，没走 pip-compile、也没钉版本：新用户装到 2.0.1，
+        生产是 1.3.2，而 2.x 写的库 1.x 打不开。同一批手工追加的 quantstats / yfinance 是裸区间——
+        新用户装到 0.0.86 + yfinance 1.x（大版本跳跃），生产是 0.0.76 + 0.2.65。setup.py 的
+        install_requires 读的就是这个文件，所以三个环境装出来的东西和生产不一样。
+        """
+        setuptools = pytest.importorskip('setuptools', reason='当前解释器未安装 setuptools')
+        captured = {}
+        monkeypatch.setattr(setuptools, 'setup', lambda **kw: captured.update(kw))
+        runpy.run_path(os.path.join(ROOT, 'setup.py'), run_name='__main__')
+        reqs = {r.lower() for r in captured['install_requires']}
+        assert {'duckdb==1.3.2', 'quantstats==0.0.76', 'yfinance==0.2.65'} <= reqs
+        left = sorted(r for r in reqs if '==' not in r)
+        assert left == ['ta-lib>=0.6.6'], left      # 唯一还留着区间的：钉哪个版本待定，别的都必须是精确版本
+        req_in = _read(os.path.join(ROOT, 'requirements.in'))
+        for pin in ('QuantStats==0.0.76', 'yfinance==0.2.65', 'duckdb==1.3.2'):
+            assert re.search(rf'^{re.escape(pin)}\s*$', req_in, re.M), pin     # 源头也钉住，下次 pip-compile 不会丢
+
 
 # ---------------------------------------------------------------------------
 # 命令行：-p / project create
@@ -156,10 +176,21 @@ class TestCliProject:
             assert kw in out, kw
 
     def test_next_steps_text_mentions_key_steps(self):
+        """指引里两条采集路径都要有（B90：原来只写了要 tushare token 的那条，没 token 的新用户照着走会卡在第 3 步），
+        全量采集要说明量级（B91），采集库的默认值要和模板一致。"""
         from finhack.core.core import project_next_steps
         text = project_next_steps('/p')
         assert text.lstrip().startswith('接下来')
         assert '/p' in text and '3307' in text and '6380' in text
+        assert '--vendor=akshare limit=50' in text and 'pip install -e ".[akshare]"' in text
+        assert '--vendor=tushare' in text and 'ts.conf' in text and '2000-01-04' in text
+        assert 'data/db/tushare.sqlite' in text and 'trainer run' in text and 'server run' in text
+
+    def test_full_help_lists_the_free_data_source(self):
+        from finhack.core.core import Core
+        source = __import__('inspect').getsource(Core._show_full_help)
+        assert 'collector run --vendor=akshare limit=50' in source
+        assert 'collector run --vendor=tushare' in source
 
     def test_version_flag(self, capsys):
         """原来 finhack --version 报的是「缺少 module 参数」。"""
@@ -746,7 +777,7 @@ class TestTemplateMatchesDockerSh:
             assert (c[sec]['host'], c[sec]['port'], c[sec]['user'], c[sec]['password']) == \
                 ('127.0.0.1', mysql_port, 'root', mysql_pw), sec
         assert (c['redis']['port'], c['redis']['password']) == (redis_port, redis_pw)
-        assert c['tushare']['type'] == 'duckdb'
+        assert (c['tushare']['type'], c['tushare']['path']) == ('sqlite', 'data/db/tushare.sqlite')   # 默认采集库与生产一致
         assert 'woldycvm' not in c.sections()                    # 作者私网连接不进模板
         # 不带引号/行内注释（configparser 会把它们当成取值的一部分）
         for sec in c.sections():
