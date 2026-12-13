@@ -91,6 +91,16 @@ class tsAStockPrice:
             Log.logger.error(f"数据完整性验证异常: {str(e)}")
             return False, [f"验证过程异常: {str(e)}"]
     
+    @staticmethod
+    def _count_rows(table, trade_date, db='default'):
+        """表里某个交易日现有的行数；查不了（没有这一列等）返回 None。"""
+        try:
+            rows = DB.select_to_list(f"SELECT COUNT(*) AS count FROM {table} WHERE trade_date = '{trade_date}'", db)
+            return int(rows[0]['count']) if rows else None
+        except Exception as e:
+            Log.logger.warning(f"统计 {table} {trade_date} 的行数失败: {str(e)}")
+            return None
+
     @classmethod
     def get_checkpoint_path(cls, api, table):
         """获取检查点文件路径"""
@@ -335,11 +345,12 @@ class tsAStockPrice:
             Log.logger.info(f"{api}: 从检查点恢复，使用日期 {lastdate}")
             
             # 删除检查点日期的所有数据，确保重新获取完整数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{lastdate}'", db)
-                Log.logger.info(f"{api}: 已删除日期 {lastdate} 的所有数据，准备重新获取")
-            except Exception as e:
-                Log.logger.error(f"{api}: 删除日期 {lastdate} 的数据时出错: {str(e)}")
+            # 删除检查点日期的所有数据，确保重新获取完整数据
+            # 【走查 B79】删除要确认真做了（下面循环到这一天时还会按日先删再写，这里删不掉只是先提醒）
+            if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{lastdate}'", db,
+                                            what=f"{api} 检查点日期 {lastdate}"):
+                Log.logger.warning(f"{api}: 检查点日期 {lastdate} 的旧数据没删掉；循环到这一天时会再试，"
+                                   f"仍不行则不写入、检查点不前移")
         else:
             # 从数据库获取最后日期并删除可能的重复数据
             lastdate = tsSHelper.getLastDateAndDelete(table=table, filed='trade_date', ts_code="", db=db)
@@ -350,6 +361,10 @@ class tsAStockPrice:
         
         # 按批次获取数据
         batch_days = 1  # 每批次获取1天的数据，Tushare有限制
+        # 【走查 B79】有一天没写对（旧数据没删掉 / 写入后行数不对），这次运行就不再前移检查点——
+        # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
+        checkpoint_blocked = False
+        retried_days = set()
         current_start_date = start_date
         
         while current_start_date <= end_date:
@@ -418,6 +433,15 @@ class tsAStockPrice:
                     if current_api != api:
                         Log.logger.info(f"{current_api}: 返回的列: {', '.join(df.columns)}")
                     
+                    # 【走查 B79 2026-12-13】每一天先删再写。原来整个循环只在函数开头删检查点那一天（删没删
+                    # 不检查），之后只追加：开头的删除没执行，或检查点丢失后从库里的最后一天重抓，这一天就再追加
+                    # 一份（2026-10-28：每日指标 / 复权因子 / 涨跌停价 / 资金流 4 张表同一天翻倍）。
+                    if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'", db,
+                                                    what=f"{api} {current_start_str}"):
+                        Log.logger.error(f"{api}: 日期 {current_start_str} 的旧数据没删掉，这一天的数据不写入")
+                        checkpoint_blocked = True
+                        current_start_date = current_start_date + datetime.timedelta(days=1)
+                        continue
                     # 如果数据量很大，分批写入数据库
                     chunk_size = 5000
                     total_chunks = (len(df) + chunk_size - 1) // chunk_size
@@ -449,8 +473,13 @@ class tsAStockPrice:
                             if (i + 1) % 5 == 0:
                                 gc.collect()
 
-                    # 批次写入完成后，保存检查点
-                    if 'trade_date' in df.columns and not df.empty:
+                    # 批次写入完成后核对行数；对得上才保存检查点
+                    actual = tsAStockPrice._count_rows(table, current_start_str, db)
+                    if actual is not None and actual != len(df):
+                        Log.logger.error(f"{api}: 日期 {current_start_str} 写入后行数不对：数据源 {len(df)} 条，"
+                                         f"表里 {actual} 条")
+                        checkpoint_blocked = True
+                    if 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
                         max_date = df['trade_date'].max()
                         # 确保使用正确的API名称保存检查点
                         tsAStockPrice.save_checkpoint(api, table, max_date)
@@ -477,6 +506,9 @@ class tsAStockPrice:
             
             # 移动到下一个批次（修复日期递增bug）
             current_start_date = current_start_date + datetime.timedelta(days=1)
+
+        if checkpoint_blocked:
+            Log.logger.error(f"{api}: 本次运行有日期没写对，检查点没有前移，下次运行会从检查点日期重做")
             
             # 防止过快请求导致API限制，每批次间隔一些时间
             time.sleep(1)
@@ -490,11 +522,11 @@ class tsAStockPrice:
             Log.logger.info(f"daily: 进入单日期修复模式，获取日期 {target_date} 的数据")
             
             # 删除指定日期的现有数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{target_date}'", db)
-                Log.logger.info(f"daily: 已删除日期 {target_date} 的现有数据")
-            except Exception as e:
-                Log.logger.warning(f"daily: 删除日期 {target_date} 的数据时出错: {str(e)}")
+            # 删除指定日期的现有数据（删不掉就不修：否则旧数据还在、又追加一份）
+            if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{target_date}'", db,
+                                            what=f"daily 单日期修复 {target_date}"):
+                Log.logger.error(f"daily: 日期 {target_date} 的旧数据没删掉，单日期修复中止")
+                return False
             
             # 直接设置开始和结束日期为指定日期
             start_date = datetime.datetime.strptime(target_date, '%Y%m%d').date()
@@ -530,6 +562,10 @@ class tsAStockPrice:
         
         # 按批次获取数据
         batch_days = 1  # 每批次获取1天的数据，Tushare有限制
+        # 【走查 B79】有一天没写对（旧数据没删掉 / 写入后行数不对），这次运行就不再前移检查点——
+        # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
+        checkpoint_blocked = False
+        retried_days = set()
         current_start_date = start_date
         
         while current_start_date <= end_date:
@@ -603,12 +639,19 @@ class tsAStockPrice:
                     
                     # ⭐ 改进：原子性写入数据（删除现有数据后一次性写入）
                     # 先删除该日期的所有现有数据
-                    try:
-                        delete_sql = f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'"
-                        DB.delete(delete_sql, db)
-                        Log.logger.info(f"已删除日期 {current_start_str} 的现有数据，准备重新写入")
-                    except Exception as e:
-                        Log.logger.warning(f"删除现有数据时出错: {str(e)}")
+                    delete_sql = f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'"
+                    # 【走查 B79 2026-12-13】删除必须真的执行。DB.delete 拿不到写入锁（别的线程连着占了 5 分钟）时
+                    # 只记一条 ERROR 就返回，原来这里照常打印「已删除」并追加——2026-10-28 的日线就是这样
+                    # 变成 11,140 行（5,570 × 2）。现在删不掉就不写这一天（deleteStrictly 会先重试），
+                    # 检查点不前移，下次运行从这天重做。
+                    if not tsSHelper.deleteStrictly(delete_sql, db, what=f"daily {current_start_str}"):
+                        Log.logger.error(f"❌ 日期 {current_start_str} 的旧数据没删掉，这一天的数据不写入")
+                        checkpoint_blocked = True
+                        if target_date is not None:
+                            return False
+                        current_start_date = current_start_date + datetime.timedelta(days=1)
+                        continue
+                    Log.logger.info(f"已删除日期 {current_start_str} 的现有数据，准备重新写入")
                     
                     # 一次性批量写入（避免分批导致的部分写入问题）
                     # ⭐ 改进：增加重试机制
@@ -655,22 +698,33 @@ class tsAStockPrice:
                                 Log.logger.warning(f"🔄 准备进行第 {write_attempt + 2}/{max_write_retries} 次重试（表 {table}，日期 {current_start_str}）")
                                 
                                 # 清理可能的部分写入数据
+                                # 【走查 B79】清理要确认真做了：旧数据 / 部分写入的行没清掉就不能再追加
+                                # （否则同一天出现重复行）。清不掉就不再重试，交给下次运行按日先删再写。
+                                cleanup_ok = False
                                 try:
                                     partial_count_sql = f"SELECT COUNT(*) as count FROM {table} WHERE trade_date = '{current_start_str}'"
                                     partial_check = DB.select_to_list(partial_count_sql, db)
                                     partial_count = partial_check[0]['count'] if partial_check else 0
-                                    
+
                                     if partial_count > 0:
                                         Log.logger.warning(f"🧹 发现 {partial_count} 条部分写入的数据，清理后重试")
-                                        DB.delete(f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'", db)
-                                        Log.logger.info(f"✅ 已清理第{write_attempt + 1}次尝试的 {partial_count} 条部分数据")
+                                        cleanup_ok = tsSHelper.deleteStrictly(
+                                            f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'", db,
+                                            what=f"daily {current_start_str} 清理部分写入")
+                                        if cleanup_ok:
+                                            Log.logger.info(f"✅ 已清理第{write_attempt + 1}次尝试的 {partial_count} 条部分数据")
                                     else:
+                                        cleanup_ok = True
                                         Log.logger.info(f"ℹ️ 第{write_attempt + 1}次尝试未产生部分数据，直接重试")
-                                        
-                                    Log.logger.info(f"⏱️ 等待 2 秒后开始重试...")
-                                    time.sleep(2)  # 等待2秒再重试
                                 except Exception as cleanup_retry_e:
                                     Log.logger.error(f"❌ 清理重试数据失败：{str(cleanup_retry_e)}")
+                                if not cleanup_ok:
+                                    Log.logger.error(f"❌ 日期 {current_start_str} 的部分写入数据没清理掉，不再重试写入")
+                                    checkpoint_blocked = True
+                                    break
+
+                                Log.logger.info(f"⏱️ 等待 2 秒后开始重试...")
+                                time.sleep(2)  # 等待2秒再重试
                             else:
                                 # 最后一次尝试也失败了，抛出异常
                                 Log.logger.error(f"💥 所有重试尝试已用尽！第 {write_attempt + 1}/{max_write_retries} 次（最后一次）尝试也失败了")
@@ -696,6 +750,16 @@ class tsAStockPrice:
                     elif actual_count > 0 and missing_ratio <= tolerance_ratio:
                         Log.logger.warning(f"⚠️ 数据写入部分成功：日期 {current_start_str}，预期 {expected_count} 条，实际 {actual_count} 条，差异 {missing_ratio:.1%}（在容忍范围内）")
                     elif actual_count > 0:
+                        # 【走查 B79】行数比数据源还多 = 这一天有重复（旧数据没删干净又追加了一遍）。
+                        # 原来只记日志就跳到下一天，下一天成功后把检查点推过去，这一天从此不再被重做。
+                        # 现在：删掉这一天、从头重做一次；还不对就不前移检查点（下次运行从这天重做）。
+                        if actual_count > expected_count and target_date is None and current_start_str not in retried_days:
+                            retried_days.add(current_start_str)
+                            Log.logger.warning(f"🔧 日期 {current_start_str} 表里 {actual_count} 条、数据源只有 "
+                                               f"{expected_count} 条（有重复），删除后从头重做一次")
+                            if tsSHelper.deleteStrictly(delete_sql, db, what=f"daily {current_start_str} 清理重复"):
+                                continue
+                        checkpoint_blocked = True
                         Log.logger.error(f"❌ 数据写入验证失败：日期 {current_start_str}，预期 {expected_count} 条，实际 {actual_count} 条，差异 {missing_ratio:.1%}")
                         Log.logger.error(f"❌ 数据写入详情：表 {table}，chunksize {chunk_size}，列数 {len(df.columns)}，数据范围 {df['trade_date'].min()} 到 {df['trade_date'].max()}")
                         # 查询部分写入的数据分布
@@ -716,6 +780,7 @@ class tsAStockPrice:
                         current_start_date = current_start_date + datetime.timedelta(days=1)
                         continue
                     else:
+                        checkpoint_blocked = True
                         Log.logger.error(f"❌ 数据写入完全失败：日期 {current_start_str}，预期 {expected_count} 条，实际 {actual_count} 条")
                         if target_date is not None:
                             return False
@@ -724,7 +789,7 @@ class tsAStockPrice:
                         continue
                     
                     # ⭐ 改进：只有在数据完整且写入成功后才保存检查点
-                    if target_date is None and 'trade_date' in df.columns and not df.empty:
+                    if target_date is None and 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
                         max_date = df['trade_date'].max()
                         tsAStockPrice.save_checkpoint("daily", table, max_date)
                     
@@ -743,7 +808,8 @@ class tsAStockPrice:
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 仅在正常模式下保存检查点
                     if target_date is None:
-                        tsAStockPrice.save_checkpoint("daily", table, current_start_str)
+                        if not checkpoint_blocked:
+                            tsAStockPrice.save_checkpoint("daily", table, current_start_str)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -753,7 +819,8 @@ class tsAStockPrice:
                     Log.logger.error(f"获取日线数据失败: {str(e)}")
                     # 仅在正常模式下保存检查点
                     if target_date is None:
-                        tsAStockPrice.save_checkpoint("daily", table, current_start_str)
+                        if not checkpoint_blocked:
+                            tsAStockPrice.save_checkpoint("daily", table, current_start_str)
                     # 在单日期修复模式下，直接返回失败
                     if target_date is not None:
                         return False
@@ -765,6 +832,9 @@ class tsAStockPrice:
             # 防止过快请求导致API限制，每批次间隔一些时间
             time.sleep(1)
         
+        if checkpoint_blocked:
+            Log.logger.error("daily: 本次运行有日期没写对，检查点没有前移，下次运行会从检查点日期重做")
+
         # 在单日期修复模式下，返回成功状态
         if target_date is not None:
             Log.logger.info(f"单日期修复模式完成，日期: {target_date}")
@@ -787,15 +857,12 @@ class tsAStockPrice:
             Log.logger.info(f"weekly: 从检查点恢复，使用日期 {last_date}")
             
             # 删除检查点日期的所有数据，确保重新获取完整数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{last_date}'", db)
-                Log.logger.info(f"weekly: 已删除日期 {last_date} 的所有数据，准备重新获取")
-            except Exception as e:
-                # 如果是表不存在错误，则继续执行
-                if "no such table" in str(e).lower():
-                    Log.logger.warning(f"weekly: 表 {table} 不存在，将使用初始日期")
-                else:
-                    Log.logger.error(f"weekly: 删除日期 {last_date} 的数据时出错: {str(e)}")
+            # 删除检查点日期的所有数据，确保重新获取完整数据
+            # 【走查 B79】删除要确认真做了（下面循环到这一天时还会按日先删再写，这里删不掉只是先提醒）
+            if DB.table_exists(table, db) and not tsSHelper.deleteStrictly(
+                    f"DELETE FROM {table} WHERE trade_date = '{last_date}'", db, what=f"weekly {last_date}"):
+                Log.logger.warning(f"weekly: 检查点日期 {last_date} 的旧数据没删掉；循环到这一天时会再试，"
+                                   f"仍不行则不写入、检查点不前移")
         else:
             last_date = tsSHelper.getLastDateAndDelete(table=table, filed='trade_date', ts_code='000001.SZ', db=db)
             Log.logger.info(f"weekly: 从数据库获取最后日期 {last_date}")
@@ -805,6 +872,10 @@ class tsAStockPrice:
         
         # 按批次获取数据
         batch_days = 1  # 每批次获取1天的数据，Tushare有限制
+        # 【走查 B79】有一天没写对（旧数据没删掉 / 写入后行数不对），这次运行就不再前移检查点——
+        # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
+        checkpoint_blocked = False
+        retried_days = set()
         current_start_date = start_date
             
         while current_start_date <= end_date:
@@ -847,6 +918,17 @@ class tsAStockPrice:
                         df = df[df['trade_date'] <= today_str]
                         Log.logger.info(f"已移除未来日期数据，剩余 {len(df)} 条记录")
                     
+                    # 【走查 B79 2026-12-13】这一天先删再写。原来整个循环只追加不删，唯一的删除在函数开头
+                    # （检查点那一天，删没删不检查）；检查点丢失 / 被重置后从库里的最后一天重抓，这一天就再追加
+                    # 一份（月末那几周被写成 ×2～×4）。另外 getLastDateAndDelete 只删 000001.SZ 一只，
+                    # 而这里重抓的是全部代码——按日删全部代码正好把它补上。
+                    if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'", db,
+                                                    what=f"weekly {current_start_str}"):
+                        Log.logger.error(f"weekly: 日期 {current_start_str} 的旧数据没删掉，这一天的数据不写入")
+                        checkpoint_blocked = True
+                        current_start_date += datetime.timedelta(days=1)
+                        time.sleep(1)
+                        continue
                     # 如果数据量很大，分批写入数据库
                     chunk_size = 5000
                     total_chunks = (len(df) + chunk_size - 1) // chunk_size
@@ -860,17 +942,24 @@ class tsAStockPrice:
                         DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
                     
                     Log.logger.info(f"日期 {current_start_str} 数据写入完成，共 {len(df)} 条")
+                    actual = tsAStockPrice._count_rows(table, current_start_str, db)
+                    if actual is not None and actual != len(df):
+                        Log.logger.error(f"weekly: 日期 {current_start_str} 写入后行数不对：数据源 {len(df)} 条，"
+                                         f"表里 {actual} 条")
+                        checkpoint_blocked = True
                 else:
                     Log.logger.warning(f"未获取到任何周线数据，日期: {current_start_str}")
                 
-                # 每天的数据处理完后，保存检查点
-                tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
+                # 每天的数据处理完后，保存检查点（这一天没写对就不保存）
+                if not checkpoint_blocked:
+                    tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
                 
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
+                    if not checkpoint_blocked:
+                        tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -879,7 +968,8 @@ class tsAStockPrice:
                 else:
                     Log.logger.error(f"获取周线数据失败: {str(e)}")
                     # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
+                    if not checkpoint_blocked:
+                        tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
                     # 继续处理下一批次，不中断整个流程
             
             # 移动到下一个日期 - 修复off-by-one错误
@@ -887,6 +977,9 @@ class tsAStockPrice:
             
             # 防止过快请求导致API限制，每批次间隔一些时间
             time.sleep(1)
+
+        if checkpoint_blocked:
+            Log.logger.error("weekly: 本次运行有日期没写对，检查点没有前移，下次运行会从检查点日期重做")
 
     @tsMonitor
     def monthly(pro,db):
@@ -905,15 +998,12 @@ class tsAStockPrice:
             Log.logger.info(f"monthly: 从检查点恢复，使用日期 {last_date}")
             
             # 删除检查点日期的所有数据，确保重新获取完整数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{last_date}'", db)
-                Log.logger.info(f"monthly: 已删除日期 {last_date} 的所有数据，准备重新获取")
-            except Exception as e:
-                # 如果是表不存在错误，则继续执行
-                if "no such table" in str(e).lower():
-                    Log.logger.warning(f"monthly: 表 {table} 不存在，将使用初始日期")
-                else:
-                    Log.logger.error(f"monthly: 删除日期 {last_date} 的数据时出错: {str(e)}")
+            # 删除检查点日期的所有数据，确保重新获取完整数据
+            # 【走查 B79】删除要确认真做了（下面循环到这一天时还会按日先删再写，这里删不掉只是先提醒）
+            if DB.table_exists(table, db) and not tsSHelper.deleteStrictly(
+                    f"DELETE FROM {table} WHERE trade_date = '{last_date}'", db, what=f"monthly {last_date}"):
+                Log.logger.warning(f"monthly: 检查点日期 {last_date} 的旧数据没删掉；循环到这一天时会再试，"
+                                   f"仍不行则不写入、检查点不前移")
         else:
             last_date = tsSHelper.getLastDateAndDelete(table=table, filed='trade_date', ts_code='000001.SZ', db=db)
             Log.logger.info(f"monthly: 从数据库获取最后日期 {last_date}")
@@ -923,6 +1013,10 @@ class tsAStockPrice:
         
         # 按批次获取数据
         batch_days = 1  # 每批次获取1天的数据，Tushare有限制
+        # 【走查 B79】有一天没写对（旧数据没删掉 / 写入后行数不对），这次运行就不再前移检查点——
+        # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
+        checkpoint_blocked = False
+        retried_days = set()
         current_start_date = start_date
             
         while current_start_date <= end_date:
@@ -965,6 +1059,17 @@ class tsAStockPrice:
                         df = df[df['trade_date'] <= today_str]
                         Log.logger.info(f"已移除未来日期数据，剩余 {len(df)} 条记录")
                     
+                    # 【走查 B79 2026-12-13】这一天先删再写。原来整个循环只追加不删，唯一的删除在函数开头
+                    # （检查点那一天，删没删不检查）；检查点丢失 / 被重置后从库里的最后一天重抓，这一天就再追加
+                    # 一份（月末那几周被写成 ×2～×4）。另外 getLastDateAndDelete 只删 000001.SZ 一只，
+                    # 而这里重抓的是全部代码——按日删全部代码正好把它补上。
+                    if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{current_start_str}'", db,
+                                                    what=f"monthly {current_start_str}"):
+                        Log.logger.error(f"monthly: 日期 {current_start_str} 的旧数据没删掉，这一天的数据不写入")
+                        checkpoint_blocked = True
+                        current_start_date += datetime.timedelta(days=1)
+                        time.sleep(1)
+                        continue
                     # 如果数据量很大，分批写入数据库
                     chunk_size = 5000
                     total_chunks = (len(df) + chunk_size - 1) // chunk_size
@@ -978,17 +1083,24 @@ class tsAStockPrice:
                         DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
                     
                     Log.logger.info(f"日期 {current_start_str} 数据写入完成，共 {len(df)} 条")
+                    actual = tsAStockPrice._count_rows(table, current_start_str, db)
+                    if actual is not None and actual != len(df):
+                        Log.logger.error(f"monthly: 日期 {current_start_str} 写入后行数不对：数据源 {len(df)} 条，"
+                                         f"表里 {actual} 条")
+                        checkpoint_blocked = True
                 else:
                     Log.logger.warning(f"未获取到任何月线数据，日期: {current_start_str}")
                 
-                # 每天的数据处理完后，保存检查点
-                tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
+                # 每天的数据处理完后，保存检查点（这一天没写对就不保存）
+                if not checkpoint_blocked:
+                    tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
                 
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
+                    if not checkpoint_blocked:
+                        tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -997,7 +1109,8 @@ class tsAStockPrice:
                 else:
                     Log.logger.error(f"获取月线数据失败: {str(e)}")
                     # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
+                    if not checkpoint_blocked:
+                        tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
                     # 继续处理下一批次，不中断整个流程
             
             # 移动到下一个日期 - 修复off-by-one错误
@@ -1005,6 +1118,9 @@ class tsAStockPrice:
             
             # 防止过快请求导致API限制，每批次间隔一些时间
             time.sleep(1)
+
+        if checkpoint_blocked:
+            Log.logger.error("monthly: 本次运行有日期没写对，检查点没有前移，下次运行会从检查点日期重做")
 
     @tsMonitor
     def adj_factor(pro,db):
@@ -1023,11 +1139,11 @@ class tsAStockPrice:
             Log.logger.info(f"daily_basic: 进入单日期修复模式，获取日期 {target_date} 的数据")
             
             # 删除指定日期的现有数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{target_date}'", db)
-                Log.logger.info(f"daily_basic: 已删除日期 {target_date} 的现有数据")
-            except Exception as e:
-                Log.logger.warning(f"daily_basic: 删除日期 {target_date} 的数据时出错: {str(e)}")
+            # 删除指定日期的现有数据（删不掉就不修：否则旧数据还在、又追加一份）
+            if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date = '{target_date}'", db,
+                                            what=f"daily_basic 单日期修复 {target_date}"):
+                Log.logger.error(f"daily_basic: 日期 {target_date} 的旧数据没删掉，单日期修复中止")
+                return False
             
             # 直接获取指定日期的数据
             try:

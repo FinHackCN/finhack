@@ -364,13 +364,19 @@ class DB:
             DB._write_lock.release()
     
     @staticmethod
-    def delete(sql: str, connection='default') -> None:
+    def delete(sql: str, connection='default', raise_on_fail: bool = False) -> bool:
         """
         执行删除操作（线程安全）
 
         Args:
             sql: SQL语句
             connection: 数据库连接名
+            raise_on_fail: 拿不到写入锁（等 5 分钟）或执行异常时是否抛出
+
+        Returns:
+            删除是否真的执行了。拿不到锁或执行异常时，默认（历史行为）只记 ERROR 日志并返回
+            False；raise_on_fail=True 时直接抛出。「先删当天、再追加」的调用方必须检查结果——
+            删除没执行而后面照样追加，表里就是同一天两份（2026-10-28 的 A 股日线 11,140 行 = 5,570×2）。
         """
         import time
         start_time = time.time()
@@ -378,8 +384,11 @@ class DB:
         # 获取写入锁，确保线程安全
         lock_acquired = DB._write_lock.acquire(timeout=300)
         if not lock_acquired:
-            Log.logger.error(f"获取数据库写入锁超时(5分钟)，无法执行删除: {sql[:100]}...")
-            return
+            msg = f"获取数据库写入锁超时(5分钟)，无法执行删除: {sql[:100]}..."
+            if raise_on_fail:
+                raise TimeoutError(msg)
+            Log.logger.error(msg)
+            return False
 
         try:
             # 更新统计信息
@@ -394,7 +403,11 @@ class DB:
             try:
                 adapter.delete(sql)
             except Exception as e:
+                if raise_on_fail:
+                    raise
                 Log.logger.error(f"执行删除异常: {str(e)}")
+                return False
+            return True
         finally:
             DB._write_lock.release()
     

@@ -133,9 +133,12 @@ class tsAStockIndex:
             if df is not None and not df.empty:
                 df = df.drop_duplicates(subset=['ts_code', 'trade_date'], keep='first')
                 with tsAStockIndex._lock:
-                    DB.delete(f"DELETE FROM {table} WHERE trade_date='{day}'", db)  # 删当天再写, 幂等
-                    DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
-                ok_days += 1
+                    # 删当天再写, 幂等——删除没执行就不写（否则同一天两份；见 tsSHelper.deleteStrictly）
+                    if tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date='{day}'", db, what=f"index_daily {day}"):
+                        DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+                        ok_days += 1
+                    else:
+                        Log.logger.error(f"index_daily {day}: 旧数据没删掉，这一天的数据不写入")
                 if ok_days % 50 == 0:
                     Log.logger.info(f"index_daily 进度: 已写 {ok_days} 个交易日, 当前 {day}, 本日 {len(df)} 条")
             else:

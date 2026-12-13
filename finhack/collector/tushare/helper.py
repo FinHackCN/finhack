@@ -634,6 +634,37 @@ class tsSHelper:
 
 
     @staticmethod
+    def deleteStrictly(sql, db='default', what='', retries=3, wait_seconds=30, sleep=None):
+        """「先删、再写」用的删除：必须真的删掉了才算成功（【走查 B79 2026-12-13】）。
+
+        DB.delete 拿不到写入锁（等 5 分钟）或执行异常时，默认只记一条 ERROR 就返回——采集循环
+        原来不检查结果，照常打印「已删除」并把这一天追加进去，表里就是同一天两份
+        （2026-10-28 的 A 股日线：11,140 行 = 5,570 × 2）。锁被别的线程占住是常有的事
+        （留存日志里 119 次，多在开跑后 5～10 分钟），所以这里等一会再试；
+        几次都没删掉就返回 False——调用方必须停止这一天的写入，不能带着旧数据追加。
+
+        Returns:
+            True：删除已执行；False：连续 retries 次都没执行
+        """
+        sleep = sleep or time.sleep
+        err = None
+        for attempt in range(1, retries + 1):
+            try:
+                if DB.delete(sql, db, raise_on_fail=True):
+                    return True
+                err = RuntimeError('数据库适配器没有执行删除')
+            except Exception as e:
+                err = e
+            if attempt < retries:
+                Log.logger.warning(f"{what or sql[:60]}：旧数据没删掉（{err}），{wait_seconds} 秒后重试 "
+                                   f"{attempt + 1}/{retries}")
+                sleep(wait_seconds)
+        Log.logger.error(f"{what or sql[:60]}：旧数据连续 {retries} 次都没删掉（{err}），"
+                         f"这一天的数据不写入")
+        return False
+
+
+    @staticmethod
     def reconcileByCode(pro, api, table, db, codes, since=None, apply=False, sleep=0.5, batch=500):
         """按代码对账（【走查 B72 2026-12-13】）：逐个代码取数据源「现在」的整段数据，与表里同 (ts_code, trade_date) 的行比。
 
@@ -742,13 +773,20 @@ class tsSHelper:
 
         res['rows_delete'] = res['rows_insert'] = 0
         for code in res['changed']:
-            DB.delete(f"DELETE FROM {table} WHERE ts_code={code!r} AND trade_date >= {since!r}", db)
+            # 【走查 B79】删除 / 写入都要确认真做了：DB.delete 拿不到锁、DB.safe_to_sql 出异常时都只记日志，
+            # 原来照常往下走——删除没执行就把新行追加进去，同一个 (ts_code, trade_date) 就有两份
+            if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE ts_code={code!r} AND trade_date >= {since!r}",
+                                            db, what=f'reconcile {table} {code}'):
+                res['failed'][code] = '旧数据没删掉，这个代码没有改'
+                continue
             rows = src[code]
             rows = rows[rows['trade_date'] >= since][[c for c in cols if c in rows.columns]]
             res['rows_delete'] += int((ours['ts_code'] == code).sum())
             res['rows_insert'] += len(rows)
             if len(rows):
-                DB.safe_to_sql(rows, table, db, index=False, if_exists='append', chunksize=5000)
+                if DB.safe_to_sql(rows, table, db, index=False, if_exists='append', chunksize=5000) == 0:
+                    res['failed'][code] = '新数据没有写入（拿不到写入锁或写入异常），这个代码现在只有 since 之前的行'
+                    res['rows_insert'] -= len(rows)
         again = tsSHelper.reconcileByCode(pro, api, table, db, res['changed'], since=since, apply=False, sleep=sleep)
         res['calls'] += again['calls']
         res['after_apply_still_changed'] = sorted(set(again['changed']) | set(again['failed']) | set(again['empty']))
