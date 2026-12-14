@@ -98,8 +98,14 @@ jobs:
       # 【12-14 晚】每步输出同时落到 $RUNNER_TEMP/ci_*.log：job 日志只有管理员能下，冒烟任务在三个平台上都红而注释只有
       # 「exit code 1」看不出是哪一步——最后的「失败现场」步骤把这些日志的尾部写成注释（公开可读）。
       - name: 安装（README「安装（从源码）」的路径）
+        # 【12-15】run #7：pip 自升级在 windows / macos runner 上以非 0 结束（CI #7 的现场注释），它不影响后面 -e . 的安装
+        # （setup-python 自带的 pip 已够新）——升级失败只记 warning，不让它把 job 判死；真正的安装失败仍然算失败。
         run: |
+          set +e
           python -m pip install --upgrade pip 2>&1 | tee "$RUNNER_TEMP/ci_1_pip_upgrade.log"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then echo "::warning title=pip 自升级失败（不影响后续安装）::rc=$rc，详见本步日志"; fi
           python -m pip install -e ".[dev]" 2>&1 | tee "$RUNNER_TEMP/ci_2_install.log"
       - name: 全部源码可编译
         run: python -m compileall -q -f finhack tests examples setup.py 2>&1 | tee "$RUNNER_TEMP/ci_3_compileall.log"
@@ -130,10 +136,12 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
       - name: 失败现场写成注释（各步日志的尾部；注释公开可读，不登录也能看到是哪一步、报了什么）
         if: failure()
+        # 每个步骤最多保留 10 条注释：所以每个日志合成一条（%0A 换行），而不是一行一条（CI #7 只留下了前 10 行）
         run: |
           for f in "$RUNNER_TEMP"/ci_*.log; do
             [ -f "$f" ] || continue
-            { echo "== $(basename "$f")"; tail -n 20 "$f"; } | cut -c1-400 | sed 's/^/::error title=冒烟失败现场::/'
+            body=$(tail -n 40 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            printf '::error title=冒烟失败现场 %s::%s\n' "$(basename "$f")" "$body"
           done
           true
       - name: 上传测试日志
