@@ -181,8 +181,10 @@ def _selftest():
 
 
 if __name__ == '__main__':
-    import sys
-    sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')
-    sys.path.insert(0, '/mnt/ssd2/finhack-dev/demo_project/data/cache')
+    import os, sys
+    # 【H5 2026-12-14】自测块：在项目目录下运行（python -m finhack.trainer.evaluate …）。原来写死作者机器上的两处路径；
+    # 现在 框架源码树 = 本文件上三级目录（finhack/trainer/x.py → 仓库根），项目 = FINHACK_PROJECT_PATH 或当前目录（runtime 模块在 <项目>/data/cache）。
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    sys.path.insert(0, os.path.join(os.environ.get('FINHACK_PROJECT_PATH') or os.getcwd(), 'data', 'cache'))
     _selftest()
     print('evaluate selftest OK')

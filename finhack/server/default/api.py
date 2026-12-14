@@ -593,9 +593,67 @@ def _pkl_lock_path():
     return p
 
 
+def _lock_backend():
+    """pkl 树写锁的后端：posix = fcntl.flock；windows = msvcrt.locking（【W2 2026-12-14】原来函数内 import fcntl，
+    Windows 上 dashboard 一进这两步就 ModuleNotFoundError）。"""
+    return 'windows' if os.name == 'nt' else 'posix'
+
+
+def _flock_ex_nb(fd):
+    """非阻塞独占锁；拿不到抛 OSError。"""
+    if _lock_backend() == 'windows':
+        import msvcrt
+        if os.fstat(fd).st_size == 0:                 # msvcrt 锁的是文件区域，先保证有 1 个字节
+            os.write(fd, b'\0')
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _funlock(fd):
+    """释放锁（两种后端各释放各的；失败不抛）。"""
+    try:
+        if _lock_backend() == 'windows':
+            import msvcrt
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _iter_cmdlines():
+    """枚举 (pid, cmdline 列表)：优先 psutil（Linux / macOS / Windows 都有），没有 psutil 时退回 /proc（仅 Linux）。
+    【W2】原来直接 os.listdir('/proc')，macOS / Windows 上目录不存在。"""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        for proc in psutil.process_iter(['pid', 'cmdline']):
+            try:
+                yield int(proc.info['pid']), list(proc.info.get('cmdline') or [])
+            except Exception:
+                continue
+        return
+    if os.path.isdir('/proc'):
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                    cmd = f.read().decode('utf8', 'replace').split('\0')
+            except OSError:
+                continue
+            yield int(pid), cmd
+
+
 def _try_pkl_lock(wait_s=3.0):
     """尝试获取 pkl 树写锁（非阻塞 + 短重试）。成功返回 (fd, '')；失败返回 (None, 当前持有者描述)。"""
-    import fcntl
     import time as _t
     lock_path = _pkl_lock_path()
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
@@ -603,7 +661,7 @@ def _try_pkl_lock(wait_s=3.0):
     deadline = _t.time() + wait_s
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _flock_ex_nb(fd)
             try:  # 持有者信息（排障用；update_all.sh 只读打开不写，内容互不干扰）
                 os.ftruncate(fd, 0)
                 os.write(fd, f'dashboard pid={os.getpid()} ts={_t.strftime("%F %T")}'.encode())
@@ -627,11 +685,8 @@ def _release_pkl_lock(fd):
     """释放 pkl 树写锁（任务结束 finally 调用）。"""
     if fd is None:
         return
-    import fcntl
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
+        _funlock(fd)
     finally:
         try:
             os.close(fd)
@@ -3602,14 +3657,7 @@ def run_collector():
         def _stop():
             from loguru import logger as _l
             pids = []
-            for pid in os.listdir('/proc'):
-                if not pid.isdigit():
-                    continue
-                try:
-                    with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                        cmd = f.read().decode('utf8', 'replace').split('\0')
-                except OSError:
-                    continue
+            for pid, cmd in _iter_cmdlines():
                 joined = ' '.join(cmd)
                 if ('finhack.core.command.finhack' in joined and 'collector' in cmd
                         and ('run' in cmd or 'fix' in cmd) and BASE_DIR in joined):
