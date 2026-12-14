@@ -562,6 +562,66 @@ class indicatorEngine():
         
         print(f"指标组计算完成")
 
+    # ---------------------------------------------------------------- B106：时序指标输入里的缺失值
+    @staticmethod
+    def nanRateMax():
+        """时序指标输入里允许的最大缺失率：输出区间内「本指标用到的输入列」任一为 NaN / ±inf 的 bar 占比，超过就告警并拒绝入库。
+
+        默认 0.30（2026-12-14 用户裁决：低于 30% 正常入库，高于 30% 告警后拒绝）；环境变量 FINHACK_INDICATOR_NAN_RATE_MAX
+        可改（0 = 有一根缺失就拒绝；1 = 从不拒绝），不在 0～1 之间按边界取，写得不合法用默认值。"""
+        raw = (os.environ.get('FINHACK_INDICATOR_NAN_RATE_MAX') or '').strip()
+        try:
+            v = float(raw) if raw else 0.30
+        except ValueError:
+            v = 0.30
+        return min(1.0, max(0.0, v))
+
+    @staticmethod
+    def _numericFrame(code_df, need):
+        """need 各列转成浮点帧（转不了的算缺失）；need 为空时取除 code 以外的全部列。"""
+        cols = [c for c in (need or []) if c in code_df.columns]
+        if not cols and not need:
+            cols = [c for c in code_df.columns if c != 'code']
+        return code_df[cols].apply(pd.to_numeric, errors='coerce').astype(float), cols
+
+    @staticmethod
+    def _missingMask(code_df, need):
+        """每个 bar 是否「缺失」：need 各列里任一为 NaN / ±inf（TA-Lib 把 inf 与 NaN 同样处理）。"""
+        if code_df.empty:
+            return pd.Series(False, index=code_df.index)
+        frame, cols = indicatorEngine._numericFrame(code_df, need)
+        if not cols:
+            return pd.Series(False, index=code_df.index)
+        return ~np.isfinite(frame.to_numpy(dtype=float)).all(axis=1)
+
+    @staticmethod
+    def _nanRate(code_df, need, range_start, range_end):
+        """输出区间内的缺失率 → (缺失率, 缺失 bar 数, 区间内 bar 数)。
+
+        区间 = bar 的时间落在 range_start ～ range_end（含两端；'YYYYMMDD' 或能被 to_datetime 解析的写法）。
+        时间对不上（索引不是时间、时区不一致……）就按整个加载窗口算，不让判断本身出错。"""
+        mask = indicatorEngine._missingMask(code_df, need)
+        window = mask
+        if not code_df.empty:
+            try:
+                times = pd.to_datetime(code_df.index)
+                if getattr(times, 'tz', None) is not None:
+                    times = times.tz_localize(None)
+                start = pd.to_datetime(str(range_start)[:8])
+                end = pd.to_datetime(str(range_end)[:8]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+                in_win = (times >= start) & (times <= end)
+                window = mask[np.asarray(in_win)]
+            except Exception:  # noqa: BLE001 —— 对不上时间就按整个窗口
+                window = mask
+        n = int(len(window))
+        k = int(np.asarray(window, dtype=bool).sum())
+        return (k / n if n else 0.0), k, n
+
+    @staticmethod
+    def _dropMissing(code_df, need):
+        """去掉 need 各列里任一为 NaN / ±inf 的 bar（等价于那几根没行情）。"""
+        return code_df[~indicatorEngine._missingMask(code_df, need)]
+
     @staticmethod
     def _declaredLookback(func, representative):
         """指标函数用 @factor_node(lookback=…) 声明的预热长度（根数）；没声明、读不出、或不是正整数 → None。
@@ -862,6 +922,7 @@ class indicatorEngine():
                             Log.logger.debug(f"股票代码样本: {stocks[:5]}{'...' if len(stocks) > 5 else ''}")
                             
                         code_results = []
+                        rejected = []          # 【2026-12-14 走查 B106】输入缺失比例超过门槛、被拒绝入库的股票
                         params = indicatorEngine._nameParts(representative, return_fields)[1]   # 【走查 B63】p[0] 是完整的输出列名
                         Log.logger.debug(f"指标参数: {params}")
     
@@ -882,6 +943,31 @@ class indicatorEngine():
                                         Log.logger.warning(f"股票 {code} 缺少必需的列: {missing_columns}")
                                         Log.logger.warning(f"可用的列: {list(code_df_copy.columns)}")
                                         continue
+                                    
+                                    # 【2026-12-14 走查 B106】输入里的缺失值（NaN / ±inf）：TA-Lib 0.8 起不再「之后全 NaN」，而是给常数
+                                    # （RSI 从缺失那一根起恒为 50、ADX 冻结、STOCHRSI 100 → 0），直接喂进去落库的是看不出来的坏值。
+                                    # 按缺失率处理：输出区间内「本指标用到的输入列」缺失的 bar 超过 nanRateMax()（默认 30%）→ 告警并拒绝
+                                    # （不算、不落库）；不超过 → 把缺失的 bar 剔除后再算（等价于那几根没行情），结果照常落库。
+                                    need_cols = [c for c in referenced_fields if c in code_df_copy.columns]
+                                    _max_rate = indicatorEngine.nanRateMax()
+                                    _rate, _n_bad, _n_win = indicatorEngine._nanRate(code_df_copy, need_cols, range_start, range_end)
+                                    if _rate > _max_rate:
+                                        Log.logger.warning(f"股票 {code} 指标 {indicator_list} 输入缺失比例 {_rate:.1%}"
+                                                           f"（输出区间 {_n_win} 根里 {_n_bad} 根的 {need_cols} 是 NaN / inf）"
+                                                           f"超过 {_max_rate:.0%}，拒绝入库")
+                                        rejected.append(code)
+                                        continue
+                                    _mask_all = indicatorEngine._missingMask(code_df_copy, need_cols)   # 整个加载窗口（含预热段）
+                                    if _n_bad or bool(_mask_all.any()):
+                                        _kept = indicatorEngine._dropMissing(code_df_copy, need_cols)
+                                        _n_drop = len(code_df_copy) - len(_kept)
+                                        if _n_drop:
+                                            Log.logger.info(f"股票 {code} 指标 {indicator_list} 输入有 {_n_drop} 根缺失 bar（NaN / inf；"
+                                                            f"输出区间 {_n_win} 根里 {_n_bad} 根，缺失率 {_rate:.1%}，不超过 {_max_rate:.0%}），已剔除后计算")
+                                            code_df_copy = _kept
+                                            if code_df_copy.empty:
+                                                Log.logger.warning(f"股票 {code} 剔除缺失 bar 后没有数据，跳过计算")
+                                                continue
                                     
                                     Log.logger.debug(f"调用指标函数 {func_name} 计算股票 {code}")
                                     code_result = func(code_df_copy, params)
@@ -909,6 +995,12 @@ class indicatorEngine():
                                 Log.logger.error(f"参数: {params}")
                                 traceback.print_exc()
                             
+                        if rejected:
+                            # 【走查 B106】一组算完给一行汇总（告警）：拒绝了几只——只靠逐只的 WARNING，全市场跑起来看不出规模
+                            Log.logger.warning(f"指标 {indicator_list} 区间 {range_start} - {range_end}：{len(rejected)} 只股票输入缺失比例"
+                                               f"超过 {indicatorEngine.nanRateMax():.0%}，已拒绝入库（不算、不落库）"
+                                               f"——{', '.join(str(c) for c in rejected[:10])}{'…' if len(rejected) > 10 else ''}")
+
                         if code_results:
                             result_df = pd.concat(code_results)
                             Log.logger.info(f"时间序列指标计算完成，成功计算 {len(code_results)} 只股票，总数据量: {len(result_df)}")
