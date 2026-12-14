@@ -608,34 +608,68 @@ class DefaultCheck:
                 self.report['data'] = db_report
                 return
 
+            db_type = (db_config.get('type') or 'sqlite').strip().lower()
             db_path = db_config.get('path', '')
-            if not os.path.isabs(db_path):
-                db_path = os.path.join(BASE_DIR, db_path)
+            size_bytes = 0
 
-            db_report['path'] = db_path
+            if db_type == 'sqlite':
+                if not os.path.isabs(db_path):
+                    db_path = os.path.join(BASE_DIR, db_path)
 
-            if not os.path.exists(db_path):
-                print(f"  [错误] 数据库不存在: {db_path}")
-                db_report['status'] = 'not_found'
-                self.report['data'] = db_report
-                return
+                db_report['path'] = db_path
 
-            size_bytes = os.path.getsize(db_path)
-            db_report['size_mb'] = round(size_bytes / (1024 * 1024), 2)
-            db_report['size_gb'] = round(size_bytes / (1024 * 1024 * 1024), 2)
+                if not os.path.exists(db_path):
+                    print(f"  [错误] 数据库不存在: {db_path}")
+                    db_report['status'] = 'not_found'
+                    self.report['data'] = db_report
+                    return
 
-            # 测试连接
-            try:
-                conn = sqlite3.connect(db_path)
-                conn.execute("SELECT 1")
-                conn.close()
-                db_report['status'] = 'ok'
-                print(f"  [OK] 数据库: {db_path} ({db_report['size_gb']:.2f} GB)")
-            except Exception as e:
-                db_report['status'] = 'error'
-                print(f"  [错误] 数据库连接失败: {e}")
-                self.report['data'] = db_report
-                return
+                size_bytes = os.path.getsize(db_path)
+                db_report['size_mb'] = round(size_bytes / (1024 * 1024), 2)
+                db_report['size_gb'] = round(size_bytes / (1024 * 1024 * 1024), 2)
+
+                # 测试连接
+                try:
+                    conn = sqlite3.connect(db_path)
+                    conn.execute("SELECT 1")
+                    conn.close()
+                    db_report['status'] = 'ok'
+                    print(f"  [OK] 数据库: {db_path} ({db_report['size_gb']:.2f} GB)")
+                except Exception as e:
+                    db_report['status'] = 'error'
+                    print(f"  [错误] 数据库连接失败: {e}")
+                    self.report['data'] = db_report
+                    return
+            else:
+                # 【2026-12-14，走查 B105】采集库配成 MySQL / DuckDB 时原来直接报「数据库连接失败」：这一节只认
+                # SQLite 文件（读 path、os.path.exists、sqlite3.connect）。现在按 db.conf 的 type 分流：
+                # MySQL 是服务，没有库文件可查，用框架的 DB 接口 SELECT 1 探活；DuckDB 的库文件不存在就按「不存在」报，
+                # 存在才连（连不存在的文件会把它建出来）。
+                if db_type == 'mysql':
+                    db_report['path'] = f"{db_config.get('host', '')}:{db_config.get('port', '')}/{db_config.get('db', '')}"
+                else:
+                    if db_path and not os.path.isabs(db_path):
+                        db_path = os.path.join(BASE_DIR, db_path)
+                    db_report['path'] = db_path
+                    if not db_path or not os.path.exists(db_path):
+                        print(f"  [错误] 数据库不存在: {db_path}")
+                        db_report['status'] = 'not_found'
+                        self.report['data'] = db_report
+                        return
+                    size_bytes = os.path.getsize(db_path)
+                    db_report['size_mb'] = round(size_bytes / (1024 * 1024), 2)
+                    db_report['size_gb'] = round(size_bytes / (1024 * 1024 * 1024), 2)
+                try:
+                    probe = DB.select_one('SELECT 1 AS ok', 'tushare')
+                    if not probe or probe.get('ok') != 1:
+                        raise RuntimeError('SELECT 1 没有返回结果（原因见上面的 ERROR 日志）')
+                    db_report['status'] = 'ok'
+                    print(f"  [OK] 数据库({db_type}): {db_report['path']}")
+                except Exception as e:
+                    db_report['status'] = 'error'
+                    print(f"  [错误] 数据库连接失败: {e}")
+                    self.report['data'] = db_report
+                    return
 
             # 获取所有表
             tables = self._get_all_tables('tushare')
@@ -720,10 +754,18 @@ class DefaultCheck:
         self.report['data'] = db_report
 
     def _get_all_tables(self, db_name: str) -> List[str]:
-        """获取所有表名"""
+        """获取所有表名（按采集库的类型选 SQL：SQLite / MySQL / DuckDB 各一句，列名统一成 name）"""
         tables = []
         try:
-            sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            cfg = Config.get_config('db', db_name) or {}
+            db_type = (cfg.get('type') or 'sqlite').strip().lower()
+            if db_type == 'mysql':
+                sql = ("SELECT table_name AS name FROM information_schema.tables "
+                       f"WHERE table_schema = '{cfg.get('db', '')}' AND table_type = 'BASE TABLE'")
+            elif db_type == 'duckdb':
+                sql = "SELECT table_name AS name FROM duckdb_tables() WHERE NOT internal"
+            else:
+                sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             result = DB.select_to_list(sql, db_name)
             tables = [row['name'] for row in result if row.get('name')]
         except Exception as e:
@@ -778,15 +820,15 @@ class DefaultCheck:
             except Exception:
                 info['record_count'] = 0
 
-            # 获取日期范围（2026-11-01 优化：先 PRAGMA 探列再查询——
-            # 原实现对不存在的候选列盲发 SQL，每天 5000+ 条 no such column 噪音，
-            # 无日期列的大表(如 astock_other_report_rc)全程无效探测；MIN/MAX 合并单条 SQL）
+            # 获取列名（2026-11-01 优化：先探列再查日期范围——原实现对不存在的候选列盲发 SQL，每天 5000+ 条
+            # no such column 噪音，无日期列的大表(如 astock_other_report_rc)全程无效探测；MIN/MAX 合并单条 SQL）
+            # 2026-12-14：PRAGMA table_info 是 SQLite 方言，MySQL / DuckDB 上探不到列；改走适配器各自实现
             try:
-                cols = DB.select_to_list(f"PRAGMA table_info({table_name})", 'tushare')
+                cols = DB.get_table_columns(table_name, 'tushare')
             except Exception:
                 cols = []
             info['columns'] = len(cols) if cols else 0
-            actual_cols = {c.get('name') for c in (cols or []) if c.get('name')}
+            actual_cols = set(cols or [])
             if info['record_count'] > 0:
                 for field in ['trade_date', 'cal_date', 'ann_date', 'end_date', 'suspend_date']:
                     if field not in actual_cols:
@@ -1243,6 +1285,9 @@ class DefaultCheck:
         ]
 
         for table, date_field, code_table in key_tables:
+            # 没采这张表就不查：原来直接发 SQL，日志里每次留两条「no such table」的 ERROR（2026-12-14）
+            if not DB.table_exists(table, 'tushare'):
+                continue
             self._check_table_data_integrity(table, date_field, code_table)
 
         # 检查CSV文件数据完整性

@@ -544,6 +544,28 @@ class DB:
         except Exception as e:
             Log.logger.error(f"检查表是否存在异常: {str(e)}")
             return False
+
+    @staticmethod
+    def get_table_columns(table_name: str, connection='default') -> list:
+        """
+        取表的列名（三种适配器各自实现；表不存在或出错返回空列表）
+
+        原来需要列名的地方各写各的方言：finhack check 用 PRAGMA table_info（SQLite 才有）、采集器建索引用
+        SHOW COLUMNS（MySQL 才有）——采集库一换后端就探不到列。统一走这里。
+
+        Args:
+            table_name: 表名
+            connection: 数据库连接名
+
+        Returns:
+            列名列表
+        """
+        adapter = DbAdapterFactory.get_adapter(connection)
+        try:
+            return list(adapter.get_table_columns(table_name) or [])
+        except Exception as e:
+            Log.logger.error(f"获取表 {table_name} 列名异常: {str(e)}")
+            return []
     
     @staticmethod
     def set_index(table: str, connection='default') -> None:
