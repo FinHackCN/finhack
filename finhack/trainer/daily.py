@@ -191,7 +191,8 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
             x = snap[feats].select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan)
             base_algo = str(algo).replace('_rolling', '')
             if base_algo in ('lgb', 'lightgbm'):
-                import lightgbm as lgb
+                from finhack.trainer.lgb_import import import_lightgbm
+                lgb = import_lightgbm()                    # 【B136】macOS 缺 libomp 时给做法
                 gbm = lgb.Booster(model_file=mf)
                 it = getattr(gbm, 'best_iteration', None)
                 pred = gbm.predict(x, num_iteration=it) if it else gbm.predict(x)

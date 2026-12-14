@@ -1,7 +1,8 @@
 import pandas as pd
 import traceback
 import hashlib
-import lightgbm as lgb
+from finhack.trainer.lgb_import import import_lightgbm    # 【B136】macOS 缺 libomp 时给做法，而不是裸 OSError
+lgb = import_lightgbm()
 import json
 from math import e
 import numpy as np

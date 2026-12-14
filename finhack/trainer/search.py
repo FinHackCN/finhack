@@ -73,7 +73,8 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
     """超参搜索主入口（仅支持 lightgbm——sklearn 系参数面小收益低）。
     返回 {'best_param', 'best_value', 'n_trials', 'report'}。"""
     import optuna
-    import lightgbm as lgb
+    from finhack.trainer.lgb_import import import_lightgbm
+    lgb = import_lightgbm()                                # 【B136】macOS 缺 libomp 时给做法
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     from finhack.trainer.lightgbm.lightgbm_trainer import LightgbmTrainer
 

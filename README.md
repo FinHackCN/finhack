@@ -31,7 +31,7 @@
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 尚未在真机实测；已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。CI 里这两个平台只跑「安装 + 导入 + 命令行冒烟」 |
+| 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 只在 GitHub 的 runner 上实测过「安装 + 关键模块导入 + 命令行冒烟」，真机上的全流程尚未跑过；已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。**macOS 安装后另需 `brew install libomp`**（见下面「安装」第 1 步的说明） |
 | Python | **3.11 ～ 3.13**，其中 3.11 需 3.11.5 及以上 | 三个版本均实测：安装 + 自带测试 + 全流程。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版，`pip install` 会直接提示 Python 版本不符 |
 | | 暂不支持 3.14 | 见表下说明 |
 | MySQL | 8.x（`script/docker.sh` 用的是官方 `mysql:latest`） | 框架自己的表（因子分析、模型、训练任务……）。`bash script/docker.sh` 一键起容器；用自建的，建完项目后把 `db.conf` 的端口、口令改成你自己的 |
@@ -66,6 +66,13 @@ pip install -e ".[akshare]"            # 另有 yfinance / baostock，或 ".[dat
 # 3) （推荐）一键创建 MySQL(127.0.0.1:3307) / Redis(127.0.0.1:6380) 容器，口令均为 finhack，与新项目默认配置一致
 bash script/docker.sh                  # 需要本机有 docker；用自建的 MySQL / Redis 就跳过，建完项目后改 db.conf
 ```
+
+> **仅 macOS**：`pip install -e .` 之后还要装系统库 libomp——pip 装的 lightgbm 在 macOS 上要动态加载它，缺了它 `import lightgbm`（也就是用 lightgbm 训练、或导入训练模块）直接报
+> `OSError: dlopen(…/lightgbm/lib/lib_lightgbm.dylib): Library not loaded: @rpath/libomp.dylib`。Linux / Windows 不需要这一步。
+>
+> ```bash
+> brew install libomp        # 没有 Homebrew 先按 https://brew.sh 装
+> ```
 
 安装做了什么：按 `requirements.txt` 的**精确锁定版本**装 120 个左右的包（`duckdb`、`QuantStats`、`yfinance` 等与长期运行的生产环境一致）；技术指标库 `TA-Lib==0.8.4` 用的是 PyPI 的预编译 wheel（自带 C 库，Linux / macOS / Windows、Python 3.10 ～ 3.15 都有包），不需要另装；源码以可编辑方式装进环境，`finhack` 命令随之可用。
 

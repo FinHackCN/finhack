@@ -133,7 +133,8 @@ def train_rolling(market='cn_stock', freq='1d', start_date='20200101', end_date=
 
         # ---- 2. 模型构造器（lgb / sklearn 同契约）----
         if model_type == 'lightgbm':
-            import lightgbm as lgb
+            from finhack.trainer.lgb_import import import_lightgbm
+            lgb = import_lightgbm()                        # 【B136】macOS 缺 libomp 时给做法
             from finhack.trainer.lightgbm.lightgbm_trainer import LightgbmTrainer
             _lt = LightgbmTrainer()
 
