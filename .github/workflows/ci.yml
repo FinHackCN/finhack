@@ -115,9 +115,16 @@ jobs:
       - name: 命令行冒烟
         run: |
           set -euo pipefail
-          FH="python -m finhack.core.command.finhack"
+          # 【12-15 CI #8】逐条执行并记 rc（macOS 上一次「命令组」零输出退出 1，看不出是哪条）；-X faulthandler 让原生崩溃也留栈
+          FH="python -X faulthandler -m finhack.core.command.finhack"
           LOG="$RUNNER_TEMP/ci_5_cli.log"
-          { $FH --version && $FH -h > /dev/null && $FH project create -p "$RUNNER_TEMP/smoke_project"; } > "$LOG" 2>&1
+          {
+            echo "== --version"; $FH --version; echo "rc=$?"
+            echo "== -h";        $FH -h > /dev/null; echo "rc=$?"
+            echo "== project create"; $FH project create -p "$RUNNER_TEMP/smoke_project"; echo "rc=$?"
+          } > "$LOG" 2>&1 || true
+          # 上面三条任何一条 rc 非 0 → 这一步失败（set -e 不管命令组里的单条，所以单独判）
+          if grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
           # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
           # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
           cd "$RUNNER_TEMP/smoke_project"

@@ -294,18 +294,22 @@ class Core:
 
     def refresh_runtime(self):
         project_path=self.project_path
+        # 【W4 2026-12-15 CI #8】路径写进生成的 .py 必须用 repr()：原来直接 '"' + path + '"'——Windows 路径里的反斜杠
+        # 成了转义序列（D:\a\_temp → \a 是响铃、\_ 是非法转义 SyntaxWarning），BASE_DIR 变成另一个字符串，
+        # 后面日志目录打不开、整个命令一启动就 traceback。POSIX 路径不含反斜杠，repr 与原来等价。
+        framework_dir = Utils.get_framework_path()
         constant=''
         with open(project_path+"/data/config/constant.conf", 'r') as f:
             constant = f.read()
-            constant=constant.replace('{BASE_DIR}','"'+project_path+'"')
-            constant=constant.replace('{FRAMEWORK_DIR}','"'+Utils.get_framework_path()+'"')
+            constant=constant.replace('{BASE_DIR}', repr(project_path))
+            constant=constant.replace('{FRAMEWORK_DIR}', repr(framework_dir))
         self._atomic_write(project_path+"/data/cache/runtime/constant.py", constant)
 
         global_var=''
         with open(project_path+"/data/config/global_var.conf", 'r') as f:
             global_var = f.read()
-            global_var=global_var.replace('{BASE_DIR}','"'+project_path+'"')
-            global_var=global_var.replace('{FRAMEWORK_DIR}','"'+Utils.get_framework_path()+'"')
+            global_var=global_var.replace('{BASE_DIR}', repr(project_path))
+            global_var=global_var.replace('{FRAMEWORK_DIR}', repr(framework_dir))
         self._atomic_write(project_path+"/data/cache/runtime/global_var.py", global_var)
         
     
