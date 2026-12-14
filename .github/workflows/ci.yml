@@ -129,13 +129,16 @@ jobs:
           if [ "$(grep -c '^rc=' "$LOG")" -ne 3 ] || grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
           # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
           # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
+          # 【12-15 CI #11】macOS 自带的 bash 3.2 上，这条命令之后脚本就没了下文（日志里没有 rc 行、步骤退出码 1；ubuntu / Windows 正常）。
+          # 所以不靠 shell 的 $?：用 Python 包装进程起它，把子进程的真实退出码另写进 ci_5_rc.txt；包装进程自己的退出码也记一行。
           cd "$RUNNER_TEMP/smoke_project"
-          set +e
-          $FH factor run market=cn_stock freq=1d task_list=alpha101 >> "$LOG" 2>&1
-          rc=$?
-          set -e
-          echo "factor run rc=$rc（应为 2）" | tee -a "$LOG"
-          test "$rc" -eq 2
+          echo "== factor run（空项目，应为退出码 2）" >> "$LOG"
+          wrc=0
+          python -c "import subprocess,sys; out=open(sys.argv[1],'ab'); r=subprocess.run([sys.executable,'-m','finhack.core.command.finhack','factor','run','market=cn_stock','freq=1d','task_list=alpha101'],stdout=out,stderr=subprocess.STDOUT); open(sys.argv[2],'w').write(str(r.returncode)); sys.exit(r.returncode)" "$LOG" "$RUNNER_TEMP/ci_5_rc.txt" >> "$LOG" 2>&1 || wrc=$?
+          rcf=$(cat "$RUNNER_TEMP/ci_5_rc.txt" 2>/dev/null)
+          echo "wrapper rc=$wrc rc文件=${rcf:-无}" >> "$LOG"
+          echo "wrapper rc=$wrc rc文件=${rcf:-无}"
+          test "$wrc" -eq 2
       - name: 关键模块可导入（项目内：指标引擎、alpha 引擎、回测、训练——它们依赖项目级的 runtime 模块）
         run: |
           cd "$RUNNER_TEMP/smoke_project"
@@ -147,21 +150,29 @@ jobs:
         if: failure()
         # 【12-15 CI #10】一个 job 的失败级注释最多留 10 条（含 runner 自己那条「Process completed」）。原来按文件名顺序发、
         # ci_5_cli.log 排最后又按旧到新发，它最新的 3 行（factor run 的 rc 行）正好被挤掉——macOS 败在哪一行看不见。
-        # 现在：① ci_5 的关键行（rc= / Traceback / Error / 失败）合成一条最先发；② ci_5 最后 5 行一行一条、最新在前；
-        #      ③ 其余日志只有非空才发、各一条，pip 自升级那条不发。合计不超过 9 条。
-        # macOS 自带的 bash 3.2 / BSD 工具：不用 tail -r、tac、{1..3}（倒序用 sed '1!G;h;$!d'）。
+        # 现在：① factor run 子进程的真实退出码（ci_5_rc.txt，没有就写「不存在」）最先发；② ci_5 的关键行
+        #      （rc= / Traceback / Error / 失败）合成一条；③ ci_5 最后 5 行一行一条、最新在前；
+        #      ④ ci_5 存在说明安装 / 项目外导入已过，只补发 ci_6；不存在才发 ci_2 / ci_3 / ci_4 / ci_6 的尾部。合计不超过 9 条。
+        # macOS 自带的 bash 3.2 / BSD 工具：不用 tail -r、tac、{1..3}（倒序用 sed '1!G;h;$!d'）；
+        # 【CI #11】BSD sed 的正则不认 \n（s/\n/%0A/g 原样不替换 → 多行注释只剩第一行），多行合成改用 awk。
         run: |
           F5="$RUNNER_TEMP/ci_5_cli.log"
+          RCF="$RUNNER_TEMP/ci_5_rc.txt"
+          if [ -f "$RCF" ]; then rcv=$(head -c 40 "$RCF"); else rcv="不存在（包装进程没写出来：子进程退出时把包装进程 / 整个步骤带走了）"; fi
+          printf '::error title=ci_5_rc.txt（factor run 子进程的真实退出码）::%s\n' "$rcv"
           if [ -f "$F5" ]; then
-            key=$(grep -n -E '(^|[^a-zA-Z])rc=|Traceback|Error|Fatal|Segmentation|Exception|失败' "$F5" | tail -n 6 | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            key=$(grep -n -E '(^|[^a-zA-Z])rc=|Traceback|Error|Fatal|Segmentation|Exception|失败' "$F5" | tail -n 6 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             if [ -n "$key" ]; then printf '::error title=冒烟失败现场 ci_5_cli.log（关键行）::%s\n' "$key"; fi
             rev=$(tail -n 5 "$F5" | cut -c1-300 | sed 's/%/%25/g' | sed '1!G;h;$!d' | sed '/^[[:space:]]*$/d')
             if [ -n "$rev" ]; then printf '%s\n' "$rev" | sed 's/^/::error title=冒烟失败现场 ci_5_cli.log（最后 5 行，最新在前）::/'; fi
+            others="ci_6_import_inside.log"
+          else
+            others="ci_6_import_inside.log ci_4_import_outside.log ci_3_compileall.log ci_2_install.log"
           fi
-          for b in ci_6_import_inside.log ci_4_import_outside.log ci_2_install.log; do
+          for b in $others; do
             f="$RUNNER_TEMP/$b"
             [ -f "$f" ] || continue
-            body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             if [ -n "$body" ]; then printf '::error title=冒烟失败现场 %s::%s\n' "$b" "$body"; fi
           done
           true

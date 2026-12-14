@@ -72,6 +72,41 @@ class TestWorkflowFile:
         assert 'finhack.widgets.dashboard' not in run
 
 
+class TestSmokeDiagnosticsSurviveMacos:
+    """冒烟失败时「哪一步、什么退出码」必须能从公开注释里看出来（CI #7～#11 一路排障换来的约束）。
+
+    macOS runner 自带 bash 3.2 + BSD 工具：`sed 's/\\n/%0A/g'` 的正则不认 \\n（多行注释只剩第一行）、没有 tail -r / tac、
+    没有 {1..3}；一个 job 的失败级注释最多留 10 条，最新的那几行必须先发。
+    """
+
+    @pytest.fixture(scope='class')
+    def smoke(self, wf):
+        return wf['jobs']['smoke']['steps']
+
+    def test_factor_run_exit_code_is_recorded_by_a_wrapper_not_by_shell(self, smoke):
+        """空项目里 factor run 的退出码由 Python 包装进程写进 ci_5_rc.txt（macOS bash 3.2 上 `$?; echo` 那两行根本没执行到，CI #11）。"""
+        cli = [s for s in smoke if s.get('name') == '命令行冒烟'][0]['run']
+        assert 'ci_5_rc.txt' in cli and 'subprocess.run' in cli and 'sys.exit(r.returncode)' in cli
+        assert 'factor' in cli and 'task_list=alpha101' in cli
+        assert 'test "$wrc" -eq 2' in cli, '空项目里 factor run 应退出码 2（没入库就给指引），不是 0 也不是 1'
+
+    def test_failure_scene_emits_exit_code_first_and_is_bsd_safe(self, smoke):
+        scene = [s for s in smoke if s.get('if') == 'failure()'][0]['run']
+        assert 'ci_5_rc.txt' in scene and '不存在' in scene
+        assert scene.index('ci_5_rc.txt') < scene.index('（关键行）') < scene.index('（最后 5 行，最新在前）')
+        assert 's/\\n/' not in scene, 'BSD sed 的正则不认 \\n：多行合成要用 awk'
+        assert 'awk' in scene
+        for tool in ('tail -r', 'tac ', '{1..'):
+            assert tool not in scene, f'macOS 自带工具没有 {tool!r}'
+        assert '1!G;h;$!d' in scene, '倒序用 sed（GNU / BSD 都认）'
+
+    def test_failure_scene_annotation_budget(self, smoke):
+        """ci_5 存在时最多发 1 + 1 + 5 + 1 = 8 条（加 runner 自己那条不超过 9 ≤ 10），不再把安装 / 导入的尾部算进来。"""
+        scene = [s for s in smoke if s.get('if') == 'failure()'][0]['run']
+        assert 'others="ci_6_import_inside.log"' in scene
+        assert scene.count('::error') == 4
+
+
 def test_readme_documents_the_ci():
     text = open(os.path.join(ROOT, 'README.md'), encoding='utf-8').read()
     assert '.github/workflows/ci.yml' in text
