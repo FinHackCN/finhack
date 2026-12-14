@@ -74,15 +74,38 @@ class indicatorEngine():
                 kl['volume'] = kl['volume'].astype(float) * vs
             if ascale != 1.0 and 'amount' in kl.columns:
                 kl['amount'] = kl['amount'].astype(float) * ascale
-            if 'amount' in kl.columns and 'volume' in kl.columns:
+            # 【走查 B118 2026-12-14】vwap（零成交 bar → NaN）/ returns（每只首根 → NaN）自带缺失：调用方指定了
+            # load_fields 且不要它们时就别派生——这两根列原来总会进帧，再被下游的缺失率规则当成输入列（us_stock
+            # 12,784 只被误伤的直接来源）。load_fields 为空（函数自己决定要什么）时照旧派生。
+            def _wanted(col):
+                return (not load_fields) or (col in load_fields)
+            if _wanted('vwap') and 'amount' in kl.columns and 'volume' in kl.columns:
                 kl['vwap'] = kl['amount'] / kl['volume'].replace(0, _np.nan)
-            if 'close' in kl.columns:
+            if _wanted('returns') and 'close' in kl.columns:
                 kl['returns'] = kl.groupby(level='code')['close'].pct_change()
             if load_fields:
                 keep = [c for c in load_fields if c in kl.columns]
                 kl = kl[keep]
             if not kl.empty:
                 yield kl
+
+    # 项目可按需扩充的基础字段名（pe_ttm / dv_ratio 等）；_looks_like_base_field 会一并认
+    BASE_FIELD_NAMES = frozenset()
+
+    _BASE_FIELD_RE = re.compile(r'(open|high|low|close|volume|amount|vwap|returns|adj_factor|pe|pb|ps|total_mv|circ_mv|turnover)(_\d+)*\Z')
+
+    @staticmethod
+    def _looks_like_base_field(name) -> bool:
+        """close / close_0 / open_5_0 这类「基础字段（可带参数后缀）」——不是指标模块里的函数；
+        close_ratio_0 这种指标名不算（它只是恰好以 close 开头）。"""
+        n = str(name)
+        return bool(indicatorEngine._BASE_FIELD_RE.fullmatch(n)) or n in indicatorEngine.BASE_FIELD_NAMES
+
+    @staticmethod
+    def _auto_process_num():
+        """process_num=auto 的统一口径（指标 / alpha 共用）：baseFields.auto_process_num（2～8，按可用内存封顶）。"""
+        from finhack.factor.default.baseFields import auto_process_num
+        return auto_process_num()
 
     @staticmethod
     def _readListLines(f):
@@ -527,9 +550,9 @@ class indicatorEngine():
         
         # 确定进程数量
         if process_num == "auto":
-            # 获取CPU核心数并减1，至少为1
-            cpu_cores = cpu_count()
-            process_num = max(1, cpu_cores - 1)
+            # 【走查 B23 2026-12-14】原来取「核数 - 1」（32 核机器上 31 个进程、每个都装一份全市场帧），内存峰值无人约束；
+            # 统一用 baseFields.default_process_num（2～8）并按可用内存封顶
+            process_num = indicatorEngine._auto_process_num()
         else:
             # 如果指定了进程数，确保它是整数
             process_num = int(process_num)
@@ -770,8 +793,14 @@ class indicatorEngine():
             module_name, func_name, indicator_code, return_fields, referenced_fields = indicatorEngine.getIndicatorInfo(representative, market, freq)
 
             if not module_name or not func_name:
-                Log.logger.error(f"无法获取指标信息: {representative}")
-                Log.logger.error(f"module_name: {module_name}, func_name: {func_name}")
+                if indicatorEngine._looks_like_base_field(representative):
+                    # 【走查 B22 2026-12-14】close_0 / open_0 这类基础字段本来就不是指标模块里的函数——
+                    # 基础字段由 factor init 入库，这里是按级别分组时对它做的一次「找指标信息」探测，
+                    # 原来每个基础字段名都记一条 ERROR（刷屏），实际是预期内的「不是指标」
+                    Log.logger.debug(f"{representative} 是基础字段名，不在指标模块里（预期内，不按错误处理）")
+                else:
+                    Log.logger.error(f"无法获取指标信息: {representative}")
+                    Log.logger.error(f"module_name: {module_name}, func_name: {func_name}")
                 return
                 
             Log.logger.info(f"指标计算信息 - 模块: {module_name}, 函数: {func_name}")

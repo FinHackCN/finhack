@@ -46,6 +46,25 @@ def default_process_num(process_num='auto'):
     return max(1, int(process_num))
 
 
+def auto_process_num(per_proc_gb=2.0, cap=8):
+    """factor run / factor alpha 的 process_num=auto 统一口径（【走查 B23 2026-12-14】）：
+    default_process_num 给出 2～8，再按「可用内存 ÷ 每个进程预估占用」封顶，至少 1 个。
+    原来指标 / alpha 引擎各取「核数 - 1」（32 核 = 31 个进程、每个都装一份全市场帧），内存峰值无人约束。"""
+    n = default_process_num('auto')
+    avail_gb = None
+    try:
+        if os.name == 'posix' and hasattr(os, 'sysconf'):
+            avail_gb = os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 2 ** 30
+        else:
+            import psutil
+            avail_gb = psutil.virtual_memory().available / 2 ** 30
+    except Exception:
+        avail_gb = None
+    if avail_gb is not None:
+        n = min(n, max(1, int(avail_gb // float(per_proc_gb))))
+    return max(1, min(int(cap), n))
+
+
 def embellish(di, df, market, freq):
     """给一份原始行情（索引 time, code；列 open / high / low / close / volume / amount）加上 vwap、复权、*_hfq、returns。
 

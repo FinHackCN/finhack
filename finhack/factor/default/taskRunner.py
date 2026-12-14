@@ -300,6 +300,45 @@ def indicator_no_output_hint(market, freq, names, start_date, end_date):
         f"没有产出的指标（前 10 个）：{', '.join(names[:10])}")
 
 
+def classify_alpha_error(err):
+    """公式失败的原因类别（给汇总用）。"""
+    e = str(err or '')
+    if e.startswith('NameError'):
+        import re as _re
+        m = _re.search(r"name '(\w+)' is not defined", e)
+        return f"未实现算子/未知函数({m.group(1)})" if m else '未实现算子/未知函数'
+    if e.startswith('SyntaxError'):
+        return '公式语法错误'
+    if 'identically-labeled' in e:
+        return '带索引的 Series 直接比较（公式里要用 .values）'
+    if 'self' in e and 'not defined' in e:
+        return '公式里引用了 self'
+    if e.startswith('KeyError') or '必需的列' in e:
+        return '缺输入列'
+    return (e.split(':', 1)[0] or '未知').strip()[:40]
+
+
+def summarize_alpha(results, alpha_list, limit=12):
+    """把 computeAlphaBatch 的返回值汇总成一段话（stderr）；返回 (ok, 失败清单[(名字, 类别)])。"""
+    items = [r for r in (results or []) if isinstance(r, dict)]
+    if not items:
+        return 0, []
+    ok = [r for r in items if r.get('status') == 'ok']
+    bad = [(str(r.get('name', '?')), classify_alpha_error(r.get('error'))) for r in items if r.get('status') != 'ok']
+    if bad:
+        by = {}
+        for name, kind in bad:
+            by.setdefault(kind, []).append(name)
+        print(f"【finhack】alpha 公式 {len(items)} 条：成功 {len(ok)}、失败 {len(bad)}（失败清单按原因归类，各原因最多列 {limit} 条）：",
+              file=sys.stderr, flush=True)
+        for kind, names in sorted(by.items(), key=lambda kv: -len(kv[1])):
+            print(f"  - {kind}：{len(names)} 条  {', '.join(names[:limit])}{'…' if len(names) > limit else ''}",
+                  file=sys.stderr, flush=True)
+        if not ok:
+            print("  全部失败：检查基础字段是否已入库（finhack factor init）与公式；退出码 3", file=sys.stderr, flush=True)
+    return (0 if ok else 3), bad
+
+
 class taskRunner:
     @staticmethod
     def runTask(args):
@@ -390,4 +429,10 @@ class taskRunner:
                 print(f"【finhack】提示：{len(_miss)} 个指标在本次区间内没有落盘（缺数据源或计算失败，看上面的日志）："
                       f"{', '.join(_miss[:10])}{'…' if len(_miss) > 10 else ''}", file=sys.stderr, flush=True)
         # 保持原样：无条件调用（空清单由 computeAlphaBatch 自己处理）
-        alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        results = alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        # 【走查 B16 2026-12-14】公式失败要有汇总：原来每条失败的公式只在日志里各刷几行 ERROR、进程 exit 0——
+        # 生产 29 条未实现算子的公式每次重算都失败，没人看得见。现在按原因类别汇总到 stderr；
+        # 部分失败仍 exit 0（生产的 alpha 清单里长期有几条未实现公式，不 让 update_all 天天红），全部失败 exit 3。
+        _code, _bad = summarize_alpha(results, alpha_list)
+        if _code:
+            sys.exit(_code)

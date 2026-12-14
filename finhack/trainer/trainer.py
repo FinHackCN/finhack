@@ -7,6 +7,7 @@ import importlib
 import sys
 from runtime.constant import *
 from finhack.library.db import DB
+import finhack.library.log as Log
 import numpy as np
 from datetime import datetime
 
@@ -66,6 +67,22 @@ class Trainer:
             df[features] = (df[features] - g.transform('min')) / (g.transform('max') - g.transform('min'))
         return df
 
+    @staticmethod
+    def pred_segment_barren_ratio(df, features, end_date):
+        """预测段（end_date 之后）的原始特征里「整行都缺」的占比。返回 (占比, 预测段行数)；没有预测段 / 没有特征列返回 None。
+        【走查 B15 2026-12-14】预测段的因子没算（如 2026 年 alpha 不存在）时，原始特征整行 NaN，ffill 会把训练期末的值
+        一路填到底——预测值全年常数（BTCUSDT 2026 年 std=0），原来没有任何告警就入库、计入 IC。"""
+        cols = [c for c in (features or []) if c in df.columns]
+        if not cols or not isinstance(df.index, pd.MultiIndex) or 'time' not in df.index.names:
+            return None
+        days = pd.Index(df.index.get_level_values('time')).map(lambda x: pd.Timestamp(x).strftime('%Y%m%d'))
+        mask = np.asarray(days > str(end_date))
+        if not mask.any():
+            return None
+        sub = df.loc[mask, cols]
+        all_nan = sub.isna().all(axis=1)
+        return float(all_nan.mean()), int(mask.sum())
+
     def getTrainData(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                      end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
                      filter_name='', dropna=False, norm=False, pred_date="", fill_zero=False,
@@ -79,6 +96,15 @@ class Trainer:
                                         vector_list=vector_list, start_date=start_date, end_date=pred_date)
         if df is None or df.empty:
             return None, None, None, None, pd.DataFrame(), data_path
+        # 【走查 B15】预测段原始特征大面缺失 → ffill 会产生「冻结预测」，先告警（不改变数据，只让人知道）
+        try:
+            barren = self.pred_segment_barren_ratio(df, matrix_list + vector_list, end_date)
+        except Exception as _e:                                   # 统计失败不影响训练
+            barren = None
+        if barren and barren[0] > 0.5:
+            Log.logger.warning(f"预测段（{end_date} 之后，{barren[1]} 行）有 {barren[0]:.0%} 的行原始特征整行缺失——"
+                               f"ffill 将产生冻结预测（用训练期末的值一路填到底，预测值近似常数）；多半是这段的因子还没算"
+                               f"（finhack factor run task_list=… end_date=… 先把预测段的因子算出来）")
         # ffill 按 code 分组：某股票的 NaN 不能被另一只股票的值填充（原 reset_index+sort_values('time').ffill() 跨股票污染）
         # 【P1-B6】缺失默认保留 NaN：原 fillna(0) 会把"上市前/停牌/因子缺失"洗成中性值 0，
         # LightGBM 原生支持 NaN 缺失方向学习；SklearnTrainer.train()/pred() 内部已有

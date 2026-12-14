@@ -931,11 +931,10 @@ class alphaEngine():
     def computeAlphaBatch(market="cn_stock",freq="1d",alpha_list=[],start_date='',end_date='',code_list=[], process_num="auto"):
             # 确定进程数量
         if process_num == "auto":
-            # 获取CPU核心数并减1，至少为1
-            cpu_cores = cpu_count()
-            process_num = cpu_cores - 1
-            if process_num <= 0:
-                process_num = 1
+            # 【走查 B23 2026-12-14】与指标引擎同口径：baseFields.auto_process_num（2～8，按可用内存封顶），
+            # 原来取「核数 - 1」且无内存约束
+            from finhack.factor.default.baseFields import auto_process_num
+            process_num = auto_process_num()
         else:
             # 如果指定了进程数，确保它是整数
             process_num = int(process_num)
@@ -977,6 +976,7 @@ class alphaEngine():
             """
             alpha_name = alpha_item["name"]
             formula = alpha_item["formula"]
+            last_error = None                                   # 【B16】最后一次异常，"empty" 时带回给调用方
 
             Log.logger.info(f"开始计算Alpha因子: {alpha_name}")
             Log.logger.info(f"计算参数 - market: {market}, freq: {freq}, start_date: {start_date}, end_date: {end_date}")
@@ -1119,6 +1119,7 @@ class alphaEngine():
                 except Exception as e:
                     Log.logger.error(f"Alpha公式执行失败 - {alpha_name}: {str(e)}")
                     Log.logger.error(f"公式: {processed_formula}")
+                    last_error = f"{type(e).__name__}: {str(e)[:160]}"     # 【B16】带给调用方汇总（NameError = 未实现算子等）
                     Log.logger.error(f"数据信息: {len(df)} rows, columns: {list(df.columns)}")
                     traceback.print_exc()
                     continue
@@ -1287,7 +1288,7 @@ class alphaEngine():
                 return {"name": alpha_name, "status": "ok", "result": final_result}
             else:
                 Log.logger.warning(f"Alpha因子 {alpha_name} 所有区间均无有效结果, 总耗时: {computation_time:.2f} 秒")
-                return {"name": alpha_name, "status": "empty", "result": pd.DataFrame()}
+                return {"name": alpha_name, "status": "empty", "result": pd.DataFrame(), "error": last_error}
 
         except Exception as e:
             Log.logger.error(f"计算Alpha因子 {alpha_item['name']} 失败: {str(e)}")

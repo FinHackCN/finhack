@@ -62,7 +62,13 @@ class DefaultFactor:
         market = getattr(self.args, 'market', 'cn_stock')
         freq = getattr(self.args, 'freq', '1d')
         factor_name = self.args.factor
-        factor = factorManager.loadFactors(matrix_list=[factor_name], market=market, freq=freq)
+        # 【走查 B17 2026-12-14】原来不传日期 → loadFactors 的默认区间是 2020 年（对新项目恒为空表）。
+        # 现在读 start_date / end_date，缺省近一年（end_date='now'）；命令行 factor show factor=x start_date=20240101 可覆盖。
+        import datetime as _dt
+        start_date = getattr(self.args, 'start_date', '') or (_dt.date.today() - _dt.timedelta(days=365)).strftime('%Y%m%d')
+        end_date = getattr(self.args, 'end_date', '') or 'now'
+        factor = factorManager.loadFactors(matrix_list=[factor_name], market=market, freq=freq,
+                                           start_date=str(start_date), end_date=str(end_date))
         print(factor)
         if not factor.empty:
             print(factor.describe())

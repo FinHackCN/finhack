@@ -16,19 +16,32 @@ import numpy as np
 import pandas as pd
 
 from finhack.library.db import DB
+import finhack.library.log as Log
 from finhack.factor.default.factorManager import factorManager
 
 
-def _daily_cs(df, pred_col, ret_col, method):
+def _daily_cs(df, pred_col, ret_col, method, min_codes=10, warn=True):
+    """按交易日算截面相关（IC）。【走查 B92 2026-12-14】截面不足 min_codes 只的日子不算 IC——原来静默返回 NaN，
+    两三只标的试跑的用户只看到 score(IC)=0.0000 (0 个交易日)，以为模型没训练出来。现在打一次 WARNING 说明：
+    模型与 pred 都已生成，只是标的太少算不出 IC。"""
     from scipy.stats import spearmanr
     from scipy.stats import pearsonr
     f = spearmanr if method == 'rank' else pearsonr
+    skipped = []
     def _one(g):
         g = g.dropna(subset=[pred_col, ret_col])
-        if len(g) < 10:
+        if len(g) < min_codes:
+            skipped.append((str(g['time'].iloc[0]) if 'time' in g.columns and len(g) else '?', int(len(g))))
             return np.nan
         return f(g[pred_col], g[ret_col])[0]
-    return df.groupby(df['time'])[[pred_col, ret_col]].apply(_one).dropna()
+    out = df.groupby(df['time'])[[pred_col, ret_col]].apply(_one).dropna()
+    if warn and skipped and not len(out):
+        Log.logger.warning(f"IC 未计：评估区间内每个交易日的截面都不足 {min_codes} 只标的（{len(skipped)} 个交易日，"
+                           f"最少 {min(n for _, n in skipped)} 只、最多 {max(n for _, n in skipped)} 只）——"
+                           f"模型与预测值已生成，只是标的太少算不出截面相关；换 30 只以上标的再评估即可")
+    elif warn and skipped:
+        Log.logger.info(f"IC：{len(skipped)} 个交易日截面不足 {min_codes} 只、未计入（计入 {len(out)} 个交易日）")
+    return out
 
 
 def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 20),
