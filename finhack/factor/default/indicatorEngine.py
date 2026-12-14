@@ -99,7 +99,10 @@ class indicatorEngine():
         indicator_list = []
         # 【市场适配】三个任务清单来源联合：市场专属(无 x 前缀兜底) + _common 通用库 + 市场专属(x 前缀)
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/indicatorlist/{market}/{freq}/"):
-            for file in files:
+            # 【CI 排障 12-14】目录遍历顺序 = 文件系统 readdir 顺序（GitHub runner 与本地不同），
+            # 同一份清单在不同机器上会得到不同顺序的指标列表 → 排序后遍历，结果与文件系统无关
+            dirs.sort()
+            for file in sorted(files):
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
                         # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过
@@ -113,7 +116,8 @@ class indicatorEngine():
                                 processed_lines.append(line)
                         indicator_list.extend(processed_lines)
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/indicatorlist/_common/x{freq}/"):
-            for file in files:
+            dirs.sort()
+            for file in sorted(files):
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
                         # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过
@@ -127,7 +131,8 @@ class indicatorEngine():
                                 processed_lines.append(line)
                         indicator_list.extend(processed_lines)
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/indicatorlist/{market}/x{freq}/"):
-            for file in files:
+            dirs.sort()
+            for file in sorted(files):
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
                         # 【2026-12-12 走查 B53】空行跳过（原来会被补成指标名「_0」）；【B64】# 开头的注释行跳过

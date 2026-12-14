@@ -869,7 +869,8 @@ class alphaEngine():
         alpha_list = []
         
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/alphalist/{market}/{freq}/"):
-            for file in files:
+            dirs.sort()                      # 遍历顺序与文件系统无关（同 getIndicatorList，CI 排障 12-14）
+            for file in sorted(files):
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
                         lines = [line.strip() for line in f.readlines()]
@@ -883,7 +884,8 @@ class alphaEngine():
                             alpha_list.append({"name": alpha_name, "formula": formula})
                             
         for root, dirs, files in os.walk(CONFIG_DIR + f"/factorlist/alphalist/{market}/x{freq}/"):
-            for file in files:
+            dirs.sort()
+            for file in sorted(files):
                 if file in task_list.split(','):
                     with open(os.path.join(root, file), 'r', encoding='utf-8') as f:
                         lines = [line.strip() for line in f.readlines()]

@@ -165,7 +165,8 @@ class TestMinuteE2E:
         c = BaseCollector(project_path=str(tmp_path), source='demo')
         assert c.write_kline('cn_stock', '1m', _minute(_codes(60), _mins('2024-01-02', 240))).ok
         tb = os.path.join(str(tmp_path), 'data', 'market', 'kline', 'timebased', 'cn_stock', '1m', '2024', '01', '02')
-        assert os.listdir(tb) == ['cn_stock_kline_demo.csv', 'cn_stock_kline_merged.csv', 'cn_stock_kline_merged.meta']
+        # 目录内容按名字比：listdir 的顺序是文件系统的 readdir 顺序，GitHub runner 上与本地不同
+        assert sorted(os.listdir(tb)) == ['cn_stock_kline_demo.csv', 'cn_stock_kline_merged.csv', 'cn_stock_kline_merged.meta']
         assert open(os.path.join(tb, 'cn_stock_kline_merged.meta')).read() == 'sources=demo\ntag=single(demo)\n'
         _cache(monkeypatch, str(tmp_path), freq='1m')
         return str(tmp_path)

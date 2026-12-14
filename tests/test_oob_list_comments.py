@@ -81,6 +81,22 @@ class TestIndicatorList:
         assert E.getIndicatorList('cn_stock', '1d', 'mylist,legacy,common,other') == \
             ['RSI_14_0', 'VAR_5_0', 'ATR_0'] * 3 + ['MACD_0']
 
+    def test_order_does_not_depend_on_filesystem_readdir_order(self, cfg, monkeypatch):
+        """同一目录下两个清单文件（mylist / other）：结果顺序按文件名，不按文件系统的 readdir 顺序
+        （GitHub runner 上 readdir 顺序与本地不同 → CI 上这条清单顺序断言红）。"""
+        import os
+        import finhack.factor.default.indicatorEngine as M
+        real_walk = os.walk
+
+        def reversed_walk(top, *a, **k):
+            for root, dirs, files in real_walk(top, *a, **k):
+                yield root, dirs, files[::-1]
+        monkeypatch.setattr(os, 'walk', reversed_walk)
+        M.indicatorEngine.getIndicatorList.cache_clear()
+        got = M.indicatorEngine.getIndicatorList('cn_stock', '1d', 'mylist,legacy,common,other')
+        M.indicatorEngine.getIndicatorList.cache_clear()
+        assert got == ['RSI_14_0', 'VAR_5_0', 'ATR_0'] * 3 + ['MACD_0']
+
     def test_read_helper(self, cfg):
         from finhack.factor.default.indicatorEngine import indicatorEngine as E
         assert E._readListLines(iter(['  # a', '', 'b', ' c ', '\t# t', 'd\n'])) == ['b', 'c', 'd']

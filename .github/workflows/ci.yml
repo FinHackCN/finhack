@@ -95,37 +95,47 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+      # 【12-14 晚】每步输出同时落到 $RUNNER_TEMP/ci_*.log：job 日志只有管理员能下，冒烟任务在三个平台上都红而注释只有
+      # 「exit code 1」看不出是哪一步——最后的「失败现场」步骤把这些日志的尾部写成注释（公开可读）。
       - name: 安装（README「安装（从源码）」的路径）
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install --upgrade pip 2>&1 | tee "$RUNNER_TEMP/ci_1_pip_upgrade.log"
+          python -m pip install -e ".[dev]" 2>&1 | tee "$RUNNER_TEMP/ci_2_install.log"
       - name: 全部源码可编译
-        run: python -m compileall -q -f finhack tests examples setup.py
+        run: python -m compileall -q -f finhack tests examples setup.py 2>&1 | tee "$RUNNER_TEMP/ci_3_compileall.log"
       - name: 关键模块可导入（项目外：命令行入口、dashboard API、函数式 API、路径解析）
         run: |
-          python -c "import finhack, finhack.core.command.finhack, finhack.server.default.api, finhack.api.functional, finhack.library.runtime_paths; print('import ok')"
+          python -c "import finhack, finhack.core.command.finhack, finhack.server.default.api, finhack.api.functional, finhack.library.runtime_paths; print('import ok')" 2>&1 | tee "$RUNNER_TEMP/ci_4_import_outside.log"
       - name: 命令行冒烟
         run: |
           set -euo pipefail
           FH="python -m finhack.core.command.finhack"
-          $FH --version
-          $FH -h
-          $FH project create -p "$RUNNER_TEMP/smoke_project"
+          LOG="$RUNNER_TEMP/ci_5_cli.log"
+          { $FH --version && $FH -h > /dev/null && $FH project create -p "$RUNNER_TEMP/smoke_project"; } > "$LOG" 2>&1
           # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
           # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
           cd "$RUNNER_TEMP/smoke_project"
           set +e
-          $FH factor run market=cn_stock freq=1d task_list=alpha101
+          $FH factor run market=cn_stock freq=1d task_list=alpha101 >> "$LOG" 2>&1
           rc=$?
           set -e
+          echo "factor run rc=$rc（应为 2）" | tee -a "$LOG"
           test "$rc" -eq 2
       - name: 关键模块可导入（项目内：指标引擎、alpha 引擎、回测、训练——它们依赖项目级的 runtime 模块）
         run: |
           cd "$RUNNER_TEMP/smoke_project"
-          python -c "import sys; sys.path[:0] = ['.', 'data/cache']; import runtime.constant; import finhack.factor.default.indicatorEngine, finhack.factor.default.alphaEngine, finhack.trader.backtest.backtest_trader, finhack.trainer.lightgbm.lightgbm_trainer; print('import in project ok')"
+          python -c "import sys; sys.path[:0] = ['.', 'data/cache']; import runtime.constant; import finhack.factor.default.indicatorEngine, finhack.factor.default.alphaEngine, finhack.trader.backtest.backtest_trader, finhack.trainer.lightgbm.lightgbm_trainer; print('import in project ok')" 2>&1 | tee "$RUNNER_TEMP/ci_6_import_inside.log"
       - name: 全量测试（跨平台观察项：已知有测试依赖 POSIX 专有接口，失败不影响本 job 的结论）
         continue-on-error: true
         run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
+      - name: 失败现场写成注释（各步日志的尾部；注释公开可读，不登录也能看到是哪一步、报了什么）
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/ci_*.log; do
+            [ -f "$f" ] || continue
+            { echo "== $(basename "$f")"; tail -n 20 "$f"; } | cut -c1-400 | sed 's/^/::error title=冒烟失败现场::/'
+          done
+          true
       - name: 上传测试日志
         if: always()
         uses: actions/upload-artifact@v4
