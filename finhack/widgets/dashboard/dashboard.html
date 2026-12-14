@@ -2396,7 +2396,7 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
           <span v-else class="text-[11px] text-muted">编辑中（保存为新任务请先关闭重开）</span></div>
       </div>
       <div class="mb-3"><label class="text-[11px] text-muted block mb-1.5 font-medium">执行命令(任意 shell：脚本 / python -m / 管道)</label>
-        <textarea v-model="schedF.cmd" class="fh-input font-mono text-xs" rows="3" style="width:100%" placeholder="cd /data/ssd2/finhack-dc && /root/anaconda3/bin/python -u -m source.ds_xxx 7"></textarea></div>
+        <textarea v-model="schedF.cmd" class="fh-input font-mono text-xs" rows="3" style="width:100%" placeholder="cd /path/to/your/scripts &amp;&amp; python -u -m your_module 参数"></textarea></div>
       <div class="flex gap-3 flex-wrap mb-4">
         <div style="width:110px"><label class="text-[11px] text-muted block mb-1.5 font-medium">超时(秒)</label><input v-model.number="schedF.timeout" type="number" class="fh-input tabular"></div>
         <div style="width:130px"><label class="text-[11px] text-muted block mb-1.5 font-medium">互斥组(可空)</label><input v-model="schedF.group" class="fh-input font-mono text-xs" placeholder="yf_net"></div>
@@ -2820,9 +2820,9 @@ function cronNext(expr,from){
 }
 const cronPreview=computed(()=>{if(!schedF.cron)return '';const r=cronNext(schedF.cron);return r?('下次触发：'+r.map(x=>`${String(x.getMonth()+1).padStart(2,'0')}-${String(x.getDate()).padStart(2,'0')} ${String(x.getHours()).padStart(2,'0')}:${String(x.getMinutes()).padStart(2,'0')}`).join(' ｜ ')):'（表达式暂无法预览——支持 * / */n / 数字 / a-b / a,b）';});
 const SCHED_TPL=[
-  {name:'每日数据体检',cron:'30 8 * * *',cmd:'cd /data/ssd2/finhack-dc && ./daily_health_check.sh',timeout:600,hint:'健康检查脚本（现有任务 health_check 同款）'},
-  {name:'每日 K线 parquet',cron:'30 21 * * *',cmd:'cd /data/ssd2/finhack-dc && ./run_1m_parquet_daily.sh',timeout:7200,hint:'收盘后 1m 数据转 parquet（现有任务 parquet_1m 同款）'},
-  {name:'自定义 shell（空模板）',cron:'30 8 * * *',cmd:'cd /mnt/ssd2/finhack-dev && echo hello',timeout:3600,hint:'按需改路径与命令'},
+  {name:'每日数据体检',cron:'30 8 * * *',cmd:'cd /path/to/finhack/project && finhack check',timeout:600,hint:'在项目目录下跑 finhack check（数据与缓存体检）；按需改路径'},
+  {name:'每日行情入库',cron:'30 21 * * *',cmd:'cd /path/to/finhack/project && finhack collector run --vendor=tushare',timeout:7200,hint:'收盘后采集当天行情；按需改路径与数据源'},
+  {name:'自定义 shell（空模板）',cron:'30 8 * * *',cmd:'echo hello',timeout:3600,hint:'按需改路径与命令'},
 ];
 function schedApplyTpl(t){if(!t)return;const f=schedF;f.name=t.name;f.cron=t.cron;f.cmd=t.cmd;f.timeout=t.timeout||3600;
   const c=t.cron.split(' ');if(/^\d+ \* \* \* \*$/.test(t.cron)){f.mode='hourly';f.min=c[0]}else if(/^\d+ \d+ \* \* \d+$/.test(t.cron)){f.mode='weekly';f.hm=c[1]+':'+c[0];f.wd=c[4]}else if(/^\d+ \d+ \* \* \*$/.test(t.cron)){f.mode='daily';f.hm=c[1]+':'+c[0]}else{f.mode='raw'}toast('已填充模板「'+t.name+'」，按需修改后保存','info');}

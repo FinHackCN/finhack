@@ -16,14 +16,15 @@ from finhack.trader.default.performance import Performance
 from finhack.trader.default.context import context,g
 from finhack.trader.default.calendar import Calendar
 class DefaultTestmodule():
-    #finhack testmodule run
+    #finhack testmodule run（演示模块：读 args.conf [testmodule] 里的两个键，然后一直打点，直到 finhack testmodule stop）
     def __init__(self,args):
-        pass
+        self.args=args
     def run(self):
         Log.logger.debug("----%s----" % (__file__))
         Log.logger.debug("this is Testmodule")
         Log.logger.debug("vendor is default")
-        print(self.args)
+        print("testarg1 =", getattr(self.args,'testarg1',None))
+        print("testarg2 =", getattr(self.args,'testarg2',None))
         while True:
             time.sleep(1)
             Log.logger.debug(".")
@@ -47,11 +48,11 @@ class DefaultTestmodule():
         
     def run5(self):
         # import dask.dataframe as dd
-        # path = '/data/code/finhack/examples/demo-project/data/factors/single_factors_parquet/*.parquet'
+        # path = DATA_DIR + 'factors/single_factors_parquet/*.parquet'
         # ddf = dd.read_parquet(path)
         # print(ddf)
 
-        # ddf_single = dd.read_parquet('/data/code/finhack/examples/demo-project/data/factors/single_factors_parquet/turnoverRatef_0.parquet')
+        # ddf_single = dd.read_parquet(DATA_DIR + 'factors/single_factors_parquet/turnoverRatef_0.parquet')
         # print(ddf_single)
 
         df_price=AStock.getStockDailyPriceByCode("000023.SZ",fq='hfq',db="tushare")
@@ -150,7 +151,7 @@ class DefaultTestmodule():
         import pickle
 
         # 假设你有一个.pkl文件的路径
-        pkl_file_path = '/data/code/demo_project/data/preds/model_15bd82b2d1f19aa38d00c0f15404bf51_pred.pkl'
+        pkl_file_path = PREDS_DIR + 'model_15bd82b2d1f19aa38d00c0f15404bf51_pred.pkl'   # 路径取自当前项目的 runtime（PREDS_DIR = data/preds/）
 
         # 打开文件以进行读取（注意：以二进制模式读取）
         with open(pkl_file_path, 'rb') as file:

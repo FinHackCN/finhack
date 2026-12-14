@@ -18,10 +18,19 @@ import shutil
 import subprocess
 from pathlib import Path
 
-LEAN_SRC = Path(os.environ.get(
-    'FINHACK_LEAN_SRC',
-    '/home/woldy/.loadn-data/workspace/20261022_0204-9ad2/tasks/'
-    '01-10月26日-02-53/work/vendors/Lean'))
+# Lean 是外部引擎（QuantConnect LEAN，Apache-2.0，需自行用 dotnet 编译）：源码位置优先取环境变量 FINHACK_LEAN_SRC，
+# 否则按惯例找 ~/Lean。（2026-12-14 走查：原来默认值写死的是作者机器上的目录，别的机器上直接指向不存在的路径。）
+LEAN_SRC = Path(os.environ.get('FINHACK_LEAN_SRC') or (Path.home() / 'Lean'))
+
+
+def lean_bin_dir():
+    """LEAN 引擎目录（源码目录下的 Launcher/bin/Debug）；找不到就明确报错，并说明该怎么指定。"""
+    bin_dir = LEAN_SRC / 'Launcher' / 'bin' / 'Debug'
+    if not bin_dir.is_dir():
+        raise FileNotFoundError(
+            f"未找到 LEAN 引擎目录 {bin_dir}：Lean 是外部引擎（Apache-2.0，需自行编译），"
+            f"请把环境变量 FINHACK_LEAN_SRC 指向它的源码目录（目录下要有 Launcher/bin/Debug）")
+    return bin_dir
 
 
 CS_BRIDGE = '''using QuantConnect;
@@ -71,7 +80,7 @@ class LeanTrader:
         if run.exists():
             shutil.rmtree(run)
         run.mkdir(parents=True)
-        bin_dir = LEAN_SRC / 'Launcher' / 'bin' / 'Debug'
+        bin_dir = lean_bin_dir()
 
         self._export_data(ctx, run)
         self._write_project(ctx, run, bin_dir)

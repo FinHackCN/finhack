@@ -11,15 +11,28 @@ from pathlib import Path
 
 import pandas as pd
 
-LEAN = Path('/home/woldy/.loadn-data/workspace/20261022_0204-9ad2/tasks/'
-            '01-10月26日-02-53/work/vendors/Lean')
+# 与 lean_trader 同一约定：LEAN 源码位置取环境变量 FINHACK_LEAN_SRC，否则按惯例找 ~/Lean
+# （2026-12-14 走查：原来写死的是作者机器上的目录）
+LEAN = Path(os.environ.get('FINHACK_LEAN_SRC') or (Path.home() / 'Lean'))
 RUN = Path('/tmp/lean_run')
 BIN = LEAN / 'Launcher' / 'bin' / 'Debug'
 
 
+def _project_data_dir():
+    """行情所在项目的 data/ 目录：当前项目（runtime）→ 环境变量 FINHACK_PROJECT_PATH → 当前目录。"""
+    try:
+        from finhack.library.runtime_paths import data_dir
+        d = data_dir()
+        if d:
+            return Path(d)
+    except Exception:
+        pass
+    return Path(os.environ.get('FINHACK_PROJECT_PATH') or '.') / 'data'
+
+
 def export_data():
-    df = pd.read_parquet('/mnt/ssd2/finhack-dev/demo_project/data/market/'
-                         'kline/codebased/global_cryptospot/1d/2024.parquet')
+    df = pd.read_parquet(_project_data_dir() / 'market' / 'kline' / 'codebased'
+                         / 'global_cryptospot' / '1d' / '2024.parquet')
     df = df[df['code'] == 'BTCUSDT'].copy()
     df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
     df = df[(df['time'] >= '2024-05-01') & (df['time'] <= '2024-05-31')]
@@ -112,8 +125,10 @@ def write_project():
 
 
 def build_and_run():
-    env = dict(os.environ, PATH='/home/woldy/.dotnet:' + os.environ['PATH'],
-               DOTNET_ROOT='/home/woldy/.dotnet')
+    # dotnet 默认装在用户目录（~/.dotnet）：DOTNET_ROOT 已设就用它，否则找 ~/.dotnet
+    dotnet_home = os.environ.get('DOTNET_ROOT') or str(Path.home() / '.dotnet')
+    env = dict(os.environ, PATH=dotnet_home + os.pathsep + os.environ['PATH'],
+               DOTNET_ROOT=dotnet_home)
     r = subprocess.run(['dotnet', 'build', str(RUN / 'project' / 'bridge.csproj'),
                         '-o', str(RUN / 'project' / 'bin')],
                        capture_output=True, text=True, env=env, timeout=600)

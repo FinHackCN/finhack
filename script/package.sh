@@ -76,5 +76,3 @@ for FILE in "$DIST_PATH"/*.tar.gz; do
   fi
 done
 
-
-ls /root/anaconda3/envs/finhack/lib/python3.13/site-packages
