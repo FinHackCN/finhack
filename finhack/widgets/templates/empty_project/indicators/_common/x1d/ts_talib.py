@@ -240,11 +240,85 @@ def MACDFIX(df,p):
         df = df.replace([np.inf, -np.inf], np.nan) 
         return df
 
+# 【B115 2026-12-15】MFI「平盘日不计资金流」的容差。
+# TA-Lib 用 ΔTP 严格比较判平盘（0.8.4 只带 1.8e-14 的相对阈值，吸收浮点乘法噪声）：A 股原始价 2 位小数时精确平盘
+# 占 0.83% 的 bar；但前复权价是 4 位小数舍入，舍入噪声（|ΔTP| ≤ 1e-4）会把近一半的平盘日变成方向随机的整根资金流——
+# 20 只真实股票 ×k=0.80891 舍入后 MFI(14) 与原始价最大差 33.6。规则（work/mfi/diag_tick.py 的数值实验）：
+#   1) 精度保护：三个价格相邻差的最小非零值 tick_est ≈ 1 个价位×复权比例，TP 的真实最小变动 ≈ tick_est/3；
+#      它不比容差大（≤ 1.5×容差，即前复权价不到原始价的 ~5%）时真实变动与舍入噪声重叠——4 位精度不够，
+#      不做容差、仍调 TA-Lib，并告警一次（这是数据精度的局限，容差救不了）；
+#   2) 容差不会改判任何一天（{|ΔTP| ≤ 1.2e-4} 与 TA-Lib 的平盘集合相同）→ 仍调 TA-Lib，结果逐位相同；
+#   3) 会改判（舍入打破了平盘）→ 手写 MFI，平盘 = |ΔTP| ≤ 1.2e-4（4 位舍入下 ΔTP 的误差上界 1e-4 × 1.2）。
+# 真实的 1 个价位变动 ΔTP = 0.0033×k，k ≥ 0.04 时 ≥ 1.3e-4 > 容差，不会被当成平盘。
+MFI_FLAT_TOL = 1.2e-4
+_MFI_LOWPREC_WARNED = False
+
+
+def _mfi_flat_mask(h, l, c, tol=MFI_FLAT_TOL):
+    tp = (h + l + c) / 3.0
+    d = np.diff(tp, prepend=np.inf)
+    return np.isfinite(d) & (np.abs(d) <= tol)
+
+
+def _mfi_ta_mask(h, l, c):
+    """TA-Lib 0.8.4 的平盘集合：|ΔTP|/TP ≤ 1.78e-14（实测，取中间值 2e-14）。"""
+    tp = (h + l + c) / 3.0
+    d = np.diff(tp, prepend=np.inf)
+    return np.isfinite(d) & (np.abs(d) <= 2e-14 * np.abs(tp))
+
+
+def _mfi_low_precision(h, l, c, tol=MFI_FLAT_TOL):
+    mv = []
+    for x in (h, l, c):
+        d = np.abs(np.diff(x))
+        d = d[np.isfinite(d) & (d > 1e-9)]
+        if d.size:
+            mv.append(float(d.min()))
+    return (min(mv) / 3.0 <= 1.5 * tol) if mv else False
+
+
+def _mfi_hand(h, l, c, v, n, flat):
+    """教科书 MFI，平盘日按 flat 掩码不计流（窗口求和口径同 TA-Lib：Σ负=0 且 Σ正>0 → 100，两者都 0 → 0）。"""
+    tp = (h + l + c) / 3.0
+    rf = tp * v
+    d = np.diff(tp, prepend=np.inf)
+    d = np.where(flat, 0.0, d)
+    pos = np.where(d > 0, rf, 0.0)
+    neg = np.where(d < 0, rf, 0.0)
+    out = np.full(len(tp), np.nan)
+    if len(tp) <= n:
+        return out
+    cs_p = np.concatenate([[0.0], np.cumsum(pos)])
+    cs_n = np.concatenate([[0.0], np.cumsum(neg)])
+    sp = cs_p[n + 1:] - cs_p[1:-n]        # 第 i 个输出 = 下标 i-n+1..i 的和 → 对应 TA-Lib 的输出下标 n..
+    sn = cs_n[n + 1:] - cs_n[1:-n]
+    val = np.where(sn > 0, 100.0 - 100.0 / (1.0 + sp / np.where(sn > 0, sn, 1.0)),
+                   np.where(sp > 0, 100.0, 0.0))
+    out[n:] = val
+    return out
+
+
+def _mfi_tolerant(h, l, c, v, n):
+    """见 MFI_FLAT_TOL 处的说明。返回与 ta.MFI 同形状的 ndarray。"""
+    global _MFI_LOWPREC_WARNED
+    h, l, c, v = (np.asarray(x, dtype=float) for x in (h, l, c, v))
+    if _mfi_low_precision(h, l, c):
+        if not _MFI_LOWPREC_WARNED:
+            _MFI_LOWPREC_WARNED = True
+            print('[MFI] 价格的最小变动不到容差的 1.5 倍（前复权价不到原始价的 ~5%）：4 位小数已分不清 1 个价位的变动与舍入噪声，'
+                  'MFI 平盘日按 TA-Lib 严格比较计算、不加容差——这类标的的 MFI 对舍入敏感，入库时建议保留更多小数位')
+        return np.asarray(ta.MFI(h, l, c, v, n), dtype=float)
+    flat = _mfi_flat_mask(h, l, c)
+    if np.array_equal(flat, _mfi_ta_mask(h, l, c)):
+        return np.asarray(ta.MFI(h, l, c, v, n), dtype=float)      # 容差不会改判任何一天：仍用 TA-Lib，逐位相同
+    return _mfi_hand(h, l, c, v, n, flat)
+
+
 @factor_node(family='MFI', kind='ts',
              inputs=lambda p: ['close', 'high', 'low', 'volume'], outputs=lambda p: ['MFI'],
              lookback=lambda p: 270)
 def MFI(df,p):
-        df['MFI']=ta.MFI(df['high'], df['low'], df['close'], df['volume'], _n(p, 1, 90))
+        df['MFI']=_mfi_tolerant(df['high'], df['low'], df['close'], df['volume'], _n(p, 1, 90))
         df = df.replace([np.inf, -np.inf], np.nan) 
         return df
 
