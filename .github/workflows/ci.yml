@@ -107,6 +107,12 @@ jobs:
           set -e
           if [ "$rc" -ne 0 ]; then echo "::warning title=pip 自升级失败（不影响后续安装）::rc=$rc，详见本步日志"; fi
           python -m pip install -e ".[dev]" 2>&1 | tee "$RUNNER_TEMP/ci_2_install.log"
+      - name: macOS 上 lightgbm 依赖系统库 libomp（README「安装」的 macOS 说明）
+        if: runner.os == 'macOS'
+        # 【12-15 CI #12】pip 装的 lightgbm 在 macOS 上要 dlopen @rpath/libomp.dylib：runner 镜像与新用户的 Mac 默认都没有，
+        # import lightgbm 直接 OSError: Library not loaded。这一步与 README 的 macOS 说明一致（brew install libomp），
+        # 让后面的「项目内导入」验证的是 finhack 自己，而不是缺系统库。
+        run: brew install libomp 2>&1 | tail -n 5
       - name: 全部源码可编译
         run: python -m compileall -q -f finhack tests examples setup.py 2>&1 | tee "$RUNNER_TEMP/ci_3_compileall.log"
       - name: 关键模块可导入（项目外：命令行入口、dashboard API、函数式 API、路径解析）

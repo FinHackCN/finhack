@@ -72,6 +72,12 @@ class TestWorkflowFile:
         assert 'finhack.widgets.dashboard' not in run
 
 
+@pytest.fixture(scope='module')
+def smoke_steps(wf):
+    """smoke job 的步骤列表（wf 是模块级夹具）。"""
+    return wf['jobs']['smoke']['steps']
+
+
 class TestSmokeDiagnosticsSurviveMacos:
     """冒烟失败时「哪一步、什么退出码」必须能从公开注释里看出来（CI #7～#11 一路排障换来的约束）。
 
@@ -79,19 +85,15 @@ class TestSmokeDiagnosticsSurviveMacos:
     没有 {1..3}；一个 job 的失败级注释最多留 10 条，最新的那几行必须先发。
     """
 
-    @pytest.fixture(scope='class')
-    def smoke(self, wf):
-        return wf['jobs']['smoke']['steps']
-
-    def test_factor_run_exit_code_is_recorded_by_a_wrapper_not_by_shell(self, smoke):
+    def test_factor_run_exit_code_is_recorded_by_a_wrapper_not_by_shell(self, smoke_steps):
         """空项目里 factor run 的退出码由 Python 包装进程写进 ci_5_rc.txt（macOS bash 3.2 上 `$?; echo` 那两行根本没执行到，CI #11）。"""
-        cli = [s for s in smoke if s.get('name') == '命令行冒烟'][0]['run']
+        cli = [s for s in smoke_steps if s.get('name') == '命令行冒烟'][0]['run']
         assert 'ci_5_rc.txt' in cli and 'subprocess.run' in cli and 'sys.exit(r.returncode)' in cli
         assert 'factor' in cli and 'task_list=alpha101' in cli
         assert 'test "$wrc" -eq 2' in cli, '空项目里 factor run 应退出码 2（没入库就给指引），不是 0 也不是 1'
 
-    def test_failure_scene_emits_exit_code_first_and_is_bsd_safe(self, smoke):
-        scene = [s for s in smoke if s.get('if') == 'failure()'][0]['run']
+    def test_failure_scene_emits_exit_code_first_and_is_bsd_safe(self, smoke_steps):
+        scene = [s for s in smoke_steps if s.get('if') == 'failure()'][0]['run']
         assert 'ci_5_rc.txt' in scene and '不存在' in scene
         assert scene.index('ci_5_rc.txt') < scene.index('（关键行）') < scene.index('（最后 5 行，最新在前）')
         assert 's/\\n/' not in scene, 'BSD sed 的正则不认 \\n：多行合成要用 awk'
@@ -100,11 +102,19 @@ class TestSmokeDiagnosticsSurviveMacos:
             assert tool not in scene, f'macOS 自带工具没有 {tool!r}'
         assert '1!G;h;$!d' in scene, '倒序用 sed（GNU / BSD 都认）'
 
-    def test_failure_scene_annotation_budget(self, smoke):
+    def test_failure_scene_annotation_budget(self, smoke_steps):
         """ci_5 存在时最多发 1 + 1 + 5 + 1 = 8 条（加 runner 自己那条不超过 9 ≤ 10），不再把安装 / 导入的尾部算进来。"""
-        scene = [s for s in smoke if s.get('if') == 'failure()'][0]['run']
+        scene = [s for s in smoke_steps if s.get('if') == 'failure()'][0]['run']
         assert 'others="ci_6_import_inside.log"' in scene
         assert scene.count('::error') == 4
+
+    def test_macos_installs_libomp_for_lightgbm(self, smoke_steps):
+        """pip 装的 lightgbm 在 macOS 上要系统库 libomp（CI #12：import lightgbm → OSError: Library not loaded: @rpath/libomp.dylib）。"""
+        mac = [s for s in smoke_steps if s.get('if') == "runner.os == 'macOS'"]
+        assert len(mac) == 1 and 'brew install libomp' in mac[0]['run']
+        names = [s.get('name') for s in smoke_steps]
+        outside = [n for n in names if n and n.startswith('关键模块可导入（项目外')][0]
+        assert names.index(mac[0]['name']) < names.index(outside), 'libomp 要在第一次导入 finhack 之前装好'
 
 
 def test_readme_documents_the_ci():
