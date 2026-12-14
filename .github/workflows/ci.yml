@@ -51,7 +51,17 @@ jobs:
       - name: 全部源码可编译
         run: python -m compileall -q -f finhack tests examples setup.py
       - name: 全量测试（零网络，不需要 MySQL / Redis / 行情）
-        run: python -m pytest -q -p no:cacheprovider tests
+        # 失败摘要用 ::error:: 写成步骤注释：check-run 的注释是公开可读的，仓库外的人不登录也能看到是哪几条红
+        # （job 日志只有管理员能下）。-ra 让短摘要里带 FAILED / ERROR 行。
+        run: |
+          set +e
+          python -m pytest -q -p no:cacheprovider tests -ra > pytest.log 2>&1
+          rc=$?
+          tail -n 60 pytest.log
+          if [ "$rc" -ne 0 ]; then
+            { grep -E '^(FAILED|ERROR) ' pytest.log | head -n 8; tail -n 1 pytest.log; } | cut -c1-400 | sed 's/^/::error title=pytest 失败摘要（最多 8 条）::/'
+          fi
+          exit $rc
       - name: 命令行冒烟（版本、帮助、新建项目、没入库时给指引）
         run: |
           set -euo pipefail
@@ -101,6 +111,14 @@ jobs:
           $FH --version
           $FH -h
           $FH project create -p "$RUNNER_TEMP/smoke_project"
+          # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
+          # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
+          cd "$RUNNER_TEMP/smoke_project"
+          set +e
+          $FH factor run market=cn_stock freq=1d task_list=alpha101
+          rc=$?
+          set -e
+          test "$rc" -eq 2
       - name: 关键模块可导入（项目内：指标引擎、alpha 引擎、回测、训练——它们依赖项目级的 runtime 模块）
         run: |
           cd "$RUNNER_TEMP/smoke_project"
