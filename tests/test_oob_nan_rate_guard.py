@@ -74,14 +74,8 @@ class _InlinePool:
         return f
 
 
-@pytest.fixture
-def env(monkeypatch):
-    import finhack.factor.default.indicatorEngine as E
-    monkeypatch.setattr(E, 'INDICATORS_DIR', IND + '/')
-    monkeypatch.setattr(E, 'CONFIG_DIR', os.path.join(TEMPLATE, 'data', 'config') + '/')
-    E.indicatorEngine.getIndicatorInfo.cache_clear()
-    state = {'saved': {}, 'calls': [], 'current': None, 'panel': _panel()}
-    records = []
+def _wire(monkeypatch, E, state, records):
+    """加载 / 落盘 / 已存在判断换成记录桩，进程池换成同步执行；日志进 records。"""
     hid = logger.add(lambda m: records.append(m.record), level='INFO')
 
     def load(**kw):
@@ -111,10 +105,72 @@ def env(monkeypatch):
     monkeypatch.setattr(E.factorManager, 'factorFilesUpToDate', staticmethod(lambda *a, **k: False), raising=False)
     monkeypatch.setattr(E, 'ProcessPoolExecutor', _InlinePool)
     monkeypatch.setattr(E.indicatorEngine, 'getIndicatorInfo', staticmethod(info))
+    state['records'] = records
+
+    def done():
+        logger.remove(hid)
+        E.indicatorEngine.getIndicatorInfo = orig_info
+        orig_info.cache_clear()
+    return done
+
+
+@pytest.fixture
+def env(monkeypatch):
+    """指标目录指到模板。"""
+    import finhack.factor.default.indicatorEngine as E
+    monkeypatch.setattr(E, 'INDICATORS_DIR', IND + '/')
+    monkeypatch.setattr(E, 'CONFIG_DIR', os.path.join(TEMPLATE, 'data', 'config') + '/')
+    E.indicatorEngine.getIndicatorInfo.cache_clear()
+    state = {'saved': {}, 'calls': [], 'current': None, 'panel': _panel()}
+    records = []
+    done = _wire(monkeypatch, E, state, records)
     yield E, state, records
-    logger.remove(hid)
-    E.indicatorEngine.getIndicatorInfo = orig_info
-    orig_info.cache_clear()
+    done()
+
+
+# 两个「解析不出输入列」的时序指标：函数体用属性访问读列（df.close），引擎按 df['列'] 的正则解析不出输入列；
+# ZZ 用 @factor_node 声明了输入列，ZY 没声明。
+MOD_SRC = '''import pandas as pd
+from finhack.factor.default.nodeRegistry import factor_node
+
+
+@factor_node(family='ZZ', kind='ts', inputs=lambda p: ['close'], outputs=lambda p: ['ZZ'], lookback=lambda p: 30)
+def ZZ(df, p):
+    sub = pd.DataFrame({'c': df.close.to_numpy(dtype=float)}, index=df.index)
+    sub['ZZ'] = sub['c'].rolling(5, min_periods=1).mean()
+    df['ZZ'] = sub['ZZ'].to_numpy()
+    return df
+
+
+@factor_node(family='ZY', kind='ts', outputs=lambda p: ['ZY'], lookback=lambda p: 30)
+def ZY(df, p):
+    sub = pd.DataFrame({'c': df.close.to_numpy(dtype=float)}, index=df.index)
+    sub['ZY'] = sub['c'].rolling(5, min_periods=1).mean()
+    df['ZY'] = sub['ZY'].to_numpy()
+    return df
+'''
+
+
+@pytest.fixture
+def custom(tmp_path, monkeypatch):
+    """指标目录指到临时目录（里面只有 MOD_SRC 这一个模块）。"""
+    import finhack.factor.default.indicatorEngine as E
+    ind = tmp_path / 'indicators' / 'cn_stock' / 'x1d'
+    ind.mkdir(parents=True)
+    (ind / 'ts_zz.py').write_text(MOD_SRC, encoding='utf-8')          # 模块名前缀 ts_ → 引擎按 ts 类型逐只计算
+    cfg = tmp_path / 'data' / 'config'
+    lst = cfg / 'factorlist' / 'indicatorlist' / 'cn_stock' / 'x1d'
+    lst.mkdir(parents=True)
+    (lst / 'zz').write_text('ZZ_0\nZY_0\n', encoding='utf-8')
+    monkeypatch.setattr(E, 'INDICATORS_DIR', str(tmp_path / 'indicators') + '/')
+    monkeypatch.setattr(E, 'CONFIG_DIR', str(cfg) + '/')
+    E.indicatorEngine.getIndicatorInfo.cache_clear()
+    E.indicatorEngine.getIndicatorList.cache_clear()
+    state = {'saved': {}, 'calls': [], 'current': None, 'panel': _panel()}
+    records = []
+    done = _wire(monkeypatch, E, state, records)
+    yield E, state, records
+    done()
 
 
 def _run(E, names):
@@ -328,3 +384,69 @@ class TestHelper:
         assert E.indicatorEngine.nanRateMax() == pytest.approx(0.30)
         monkeypatch.setenv('FINHACK_INDICATOR_NAN_RATE_MAX', '1.5')
         assert E.indicatorEngine.nanRateMax() == pytest.approx(1.0)
+
+class TestUnparsedInputs:
+    """解析不出输入列的函数（属性访问读列）：缺失率看哪些列——声明的输入列 → 帧里的开高低收量 → 都没有就不判断。
+    12-14 生产预检发现：第一版退到「全部列」，PPSR 组 5,639 只因为不相干的一列有一根 NaN 被整组「剔除 1 根」、新股 920113.BJ 被整只拒绝。"""
+
+    def test_declared_inputs_are_used(self, custom):
+        E, state, records = custom
+        info = E.indicatorEngine.getIndicatorInfo('ZZ_0', 'cn_stock', '1d')
+        assert info[0] == 'ts_zz' and info[1] == 'ZZ' and info[4] == [], info       # 引擎确实解析不出输入列
+        irrelevant = _days_2024(state['panel'], CODE_A)[50:53]
+        state['panel'] = _set_nan(_set_nan(state['panel'], CODE_A, irrelevant, col='volume'), CODE_A, irrelevant, col='amount')
+        _run(E, ['ZZ_0'])
+        got = state['saved']['ZZ_0'].xs(CODE_A, level='code')
+        assert irrelevant.isin(got.index).all() and got.notna().all()          # volume / amount 的缺失与它无关
+        assert not _msgs(records, key=KEY_DROP) and not _msgs(records, key=KEY_WARN)
+        records.clear()
+        state['saved'].clear()
+        bad_c = _days_2024(state['panel'], CODE_A)[60:63]
+        state['panel'] = _set_nan(state['panel'], CODE_A, bad_c)                 # 声明的 close 缺失 → 剔除
+        _run(E, ['ZZ_0'])
+        got = state['saved']['ZZ_0'].xs(CODE_A, level='code')
+        assert not got.index.isin(bad_c).any() and got.notna().all()
+        assert _msgs(records, level='INFO', key=KEY_DROP) and not _msgs(records, level='WARNING', key=KEY_WARN)
+        d = state['panel'].xs(CODE_A, level='code')
+        c = d['close'][d['close'].notna()]                                   # 只剔 close 缺失的那几天（volume / amount 的缺失不动）
+        exp = c.rolling(5, min_periods=1).mean().loc['2024']
+        assert len(exp) == 262 - 3 and np.allclose(got.to_numpy(), exp.to_numpy(), rtol=1e-12, atol=0)
+
+    def test_no_declaration_falls_back_to_ohlcv(self, custom):
+        E, state, records = custom
+        assert E.indicatorEngine.getIndicatorInfo('ZY_0', 'cn_stock', '1d')[4] == []
+        bad_a = _days_2024(state['panel'], CODE_A)[40:43]
+        state['panel'] = _set_nan(state['panel'], CODE_A, bad_a, col='amount')   # amount 不在开高低收量里
+        _run(E, ['ZY_0'])
+        got = state['saved']['ZY_0'].xs(CODE_A, level='code')
+        assert bad_a.isin(got.index).all() and not _msgs(records, key=KEY_DROP)
+        records.clear()
+        state['saved'].clear()
+        bad_v = _days_2024(state['panel'], CODE_A)[70:73]
+        state['panel'] = _set_nan(state['panel'], CODE_A, bad_v, col='volume')   # volume 在 → 剔除
+        _run(E, ['ZY_0'])
+        got = state['saved']['ZY_0'].xs(CODE_A, level='code')
+        assert not bad_v.isin(got.index).any() and _msgs(records, level='INFO', key=KEY_DROP)
+        # 回退列是帧里有的开高低收量（amount 不在内）——上面 amount 缺失不剔除、volume 缺失剔除就是这条；列的选取另见 test_helpers
+
+    def test_helpers(self):
+        import types
+        import finhack.factor.default.indicatorEngine as E
+        df = pd.DataFrame({'close': [1.0], 'volume': [1.0], 'amount': [1.0]})
+        plain = lambda df, p: df                                        # noqa: E731 —— 没装饰
+        decl = lambda df, p: df                                         # noqa: E731
+        decl.__factor_node__ = types.SimpleNamespace(inputs=lambda p: ['close', 'nope'])
+        assert E.indicatorEngine._declaredInputs(decl, 'ZZ_0') == ['close', 'nope']
+        assert E.indicatorEngine._declaredInputs(plain, 'ZY_0') == []
+        broken = lambda df, p: df                                       # noqa: E731
+        broken.__factor_node__ = types.SimpleNamespace(inputs=lambda p: p[9])       # 声明本身会抛错
+        assert E.indicatorEngine._declaredInputs(broken, 'ZZ_0') == []
+        assert E.indicatorEngine._needColumns(decl, 'ZZ_0', [], df) == ['close']
+        assert E.indicatorEngine._needColumns(plain, 'ZY_0', [], df) == ['close', 'volume']
+        assert E.indicatorEngine._needColumns(plain, 'ZY_0', [], pd.DataFrame({'x': [1.0]})) == []
+        assert E.indicatorEngine._needColumns(plain, 'ZY_0', ['high'], df) == []          # 解析出的列帧里没有：交给前面「缺列」那一步
+        assert E.indicatorEngine._needColumns(plain, 'RSI_0', ['close'], df) == ['close']  # 解析得出时不回退
+        # 列定不了 → 不算缺失（绝不能把全部列当输入）
+        assert not E.indicatorEngine._missingMask(pd.DataFrame({'amount': [np.nan, np.inf]}), []).any()
+        rate, n_bad, _n_win = E.indicatorEngine._nanRate(pd.DataFrame({'amount': [np.nan] * 3}), [], '20240101', '20241231')
+        assert (rate, n_bad) == (0.0, 0)

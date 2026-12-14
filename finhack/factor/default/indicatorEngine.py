@@ -578,10 +578,8 @@ class indicatorEngine():
 
     @staticmethod
     def _numericFrame(code_df, need):
-        """need 各列转成浮点帧（转不了的算缺失）；need 为空时取除 code 以外的全部列。"""
+        """need 各列转成浮点帧（转不了的算缺失）；need 为空 → 没有列（调用方据此不做判断，不拿不相干的列去算缺失率）。"""
         cols = [c for c in (need or []) if c in code_df.columns]
-        if not cols and not need:
-            cols = [c for c in code_df.columns if c != 'code']
         return code_df[cols].apply(pd.to_numeric, errors='coerce').astype(float), cols
 
     @staticmethod
@@ -621,6 +619,33 @@ class indicatorEngine():
     def _dropMissing(code_df, need):
         """去掉 need 各列里任一为 NaN / ±inf 的 bar（等价于那几根没行情）。"""
         return code_df[~indicatorEngine._missingMask(code_df, need)]
+
+    @staticmethod
+    def _declaredInputs(func, representative):
+        """指标函数用 @factor_node(inputs=…) 声明的输入列；没声明、求不出来 → []。
+
+        【12-14 生产预检发现】引擎按「函数体里直接读 df['列']」解析输入列，像 extend.PPSR 那样先拼子帧再算的函数解析出来是空的；
+        这时缺失率不能退到「全部列」——帧里不相干的列（amount 等）有一根 NaN 就会把整组指标的 bar 剔掉、甚至把新股整只拒绝
+        （生产上 PPSR 组 5,639 只全部「剔除 1 根」、920113.BJ 被拒）。先看函数自己的声明。"""
+        decl = getattr(func, '__factor_node__', None)
+        inp = getattr(decl, 'inputs', None)
+        if not callable(inp):
+            return []
+        try:
+            v = inp(str(representative).split('_')[:-1])
+        except Exception:  # noqa: BLE001 —— 声明写得不对就当没声明
+            return []
+        return [str(x) for x in (v or [])]
+
+    @staticmethod
+    def _needColumns(func, representative, referenced_fields, code_df):
+        """缺失率该看哪些列：解析出的输入列 → 函数声明的输入列 → 帧里有的行情列（开 / 高 / 低 / 收 / 量）；都定不了 → []（不做判断）。"""
+        cols = [c for c in (referenced_fields or []) if c in code_df.columns]
+        if not cols and not referenced_fields:
+            cols = [c for c in indicatorEngine._declaredInputs(func, representative) if c in code_df.columns]
+        if not cols and not referenced_fields:
+            cols = [c for c in ('open', 'high', 'low', 'close', 'volume') if c in code_df.columns]
+        return cols
 
     @staticmethod
     def _declaredLookback(func, representative):
@@ -948,7 +973,9 @@ class indicatorEngine():
                                     # （RSI 从缺失那一根起恒为 50、ADX 冻结、STOCHRSI 100 → 0），直接喂进去落库的是看不出来的坏值。
                                     # 按缺失率处理：输出区间内「本指标用到的输入列」缺失的 bar 超过 nanRateMax()（默认 30%）→ 告警并拒绝
                                     # （不算、不落库）；不超过 → 把缺失的 bar 剔除后再算（等价于那几根没行情），结果照常落库。
-                                    need_cols = [c for c in referenced_fields if c in code_df_copy.columns]
+                                    # 解析不出输入列的函数（先拼子帧再算的 PPSR 这类）→ 用函数声明的输入列，再不行用帧里的行情列；
+                                    # 都定不了就是 []：这种情况不做缺失率判断（宁可不算这个率，也不拿不相干的列去剔除 / 拒绝）
+                                    need_cols = indicatorEngine._needColumns(func, representative, referenced_fields, code_df_copy)
                                     _max_rate = indicatorEngine.nanRateMax()
                                     _rate, _n_bad, _n_win = indicatorEngine._nanRate(code_df_copy, need_cols, range_start, range_end)
                                     if _rate > _max_rate:
