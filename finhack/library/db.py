@@ -453,6 +453,49 @@ class DB:
             DB._write_lock.release()
     
     @staticmethod
+    def delete_strictly(sql: str, connection='default', what: str = '', retries: int = 3, wait_seconds: float = 30,
+                        sleep=None) -> bool:
+        """「先删、再写」用的删除：必须真的删掉了才算成功（【走查 B79 / B85 2026-12-14】）。
+
+        DB.delete 默认拿不到写入锁（等 5 分钟）或 SQL 出错时只记一条 ERROR 就返回 False——「先删再写」的调用方
+        不检查结果就照样追加，表里同一天就是两份。这里等一会再试，几次都没删掉返回 False：调用方必须停止这一步的写入。
+        tsSHelper.deleteStrictly 与 BaseCollector.write_db 都走这里。
+
+        Returns:
+            True：删除已执行；False：连续 retries 次都没执行（或适配器没执行）
+        """
+        import time
+        sleep = sleep or time.sleep
+        err = None
+        for attempt in range(1, max(1, int(retries)) + 1):
+            try:
+                if DB.delete(sql, connection, raise_on_fail=True):
+                    return True
+                err = RuntimeError('数据库适配器没有执行删除')
+            except Exception as e:
+                err = e
+            if attempt < retries:
+                Log.logger.warning(f"{what or sql[:60]}：旧数据没删掉（{err}），{wait_seconds} 秒后重试 {attempt + 1}/{retries}")
+                sleep(wait_seconds)
+        Log.logger.error(f"{what or sql[:60]}：旧数据连续 {retries} 次都没删掉（{err}），这一步的数据不写入")
+        return False
+
+    @staticmethod
+    def count_rows(sql: str, connection='default') -> Optional[int]:
+        """SELECT COUNT(*) ... 的结果；查不了返回 None（不抛）。"""
+        try:
+            row = DB.select_one(sql, connection) or {}
+        except Exception as e:
+            Log.logger.warning(f"核对行数失败: {str(e)}")
+            return None
+        for v in (row.values() if isinstance(row, dict) else [row]):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
     def safe_to_sql(df: pd.DataFrame, table_name: str, connection='default', **kwargs) -> int:
         """
         安全地将DataFrame写入数据库，处理可能的列缺失问题（线程安全）

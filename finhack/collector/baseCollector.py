@@ -489,16 +489,34 @@ class BaseCollector:
         else:
             raise ValueError('write_db 需要库口径列（ts_code/trade_date/vol/amount）或 canonical 8 列'
                              f'（time/code/open/high/low/close/volume/amount），收到 {sorted(cols)}')
+        rows = rows.drop_duplicates(subset=['ts_code', 'trade_date'], keep='last')
         if DB.table_exists(table, db):                                    # 首次写入时表还不存在
             # 幂等：按「票 × 交易日」精确删旧行。只按日期删会在逐票写入时把前面票的同日数据一并删掉
             #（采集器是一只票一次调用）——只按日期删过，库里就只剩最后一只票。
-            rows = rows.drop_duplicates(subset=['ts_code', 'trade_date'], keep='last')
+            # 【走查 B85 2026-12-14】删除必须真的执行（原来 DB.delete 拿不到锁只记 ERROR，这里照样追加 → 同日两份）；
+            # 删不掉就不写这一票，抛异常交给调用方（采集循环按「这一票失败」处理）。
             for ts_code, grp in rows.groupby('ts_code', sort=False):
                 days = sorted(set(grp['trade_date'].astype(str)))
                 if days:
-                    DB.delete(f"DELETE FROM {table} WHERE ts_code = {ts_code!r} AND "
-                              f"CAST(trade_date AS VARCHAR) IN ({','.join(repr(d) for d in days)})", db)
-        return int(DB.safe_to_sql(rows, table, db, if_exists='append', index=False) or 0)   # 不把 DataFrame 序号写成 index 列
+                    ok = DB.delete_strictly(f"DELETE FROM {table} WHERE ts_code = {ts_code!r} AND "
+                                            f"CAST(trade_date AS VARCHAR) IN ({','.join(repr(d) for d in days)})",
+                                            db, what=f"write_db {table} {ts_code}", retries=2, wait_seconds=10)
+                    if not ok:
+                        raise RuntimeError(f'write_db: {ts_code} 在 {days[0]}~{days[-1]} 的旧行没删掉，这一票不写入（避免同日两份）')
+        n = int(DB.safe_to_sql(rows, table, db, if_exists='append', index=False) or 0)   # 不把 DataFrame 序号写成 index 列
+        # 【B85】写后核对：这些「票 × 日」在表里的行数必须正好等于写入行数（不多 = 没有重复，不少 = 写全了）
+        if n and len(rows):
+            checks = []
+            for ts_code, grp in rows.groupby('ts_code', sort=False):
+                days = sorted(set(grp['trade_date'].astype(str)))
+                got = DB.count_rows(f"SELECT COUNT(*) AS n FROM {table} WHERE ts_code = {ts_code!r} AND "
+                                    f"CAST(trade_date AS VARCHAR) IN ({','.join(repr(d) for d in days)})", db)
+                checks.append((ts_code, len(grp), got))
+            bad = [(c, want, got) for c, want, got in checks if got is not None and got != want]
+            if bad:
+                raise RuntimeError(f'write_db: 写后核对不一致（票, 写入行数, 表内行数）{bad[:3]}——'
+                                   f'这一票的数据可能没写全或有重复，请重跑')
+        return n
 
     def collect(self, more: Iterable[ValidationResult] = ()) -> bool:
         """汇总本次所有写入结果：任一 errors 即失败。"""

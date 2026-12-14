@@ -295,7 +295,7 @@ class TestGetPrice:
         from finhack.library.db import DB
         _no_sleep(monkeypatch)
         _create(project, self.TABLE, _rows(D1))
-        lock = FlakyLock(4)                                      # getLastDateAndDelete 1 次 + 开头 3 次重试
+        lock = FlakyLock(5)                                      # getLastDateAndDelete 2 次（【B85】改为等一会再试）+ 开头 3 次重试
         monkeypatch.setattr(DB, '_write_lock', lock)
         tsAStockPrice.getPrice(FakePro({'daily_basic': {D1: _rows(D1), D0: _rows(D0)}}), 'daily_basic', self.TABLE, 'tushare')
         assert set(_counts(project, self.TABLE).values()) == {1}

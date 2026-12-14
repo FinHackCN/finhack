@@ -507,15 +507,46 @@ class TestBuildCache:
 # 9. write_db（「直接写库」便利入口）
 # ---------------------------------------------------------------------------
 class TestWriteDb:
-    def _db(self, monkeypatch, exists=True):
+    def _db(self, monkeypatch, exists=True, delete_result=True, count=None):
+        """假 DB：delete 返回真实接口的语义（True = 真的删了，【B85】write_db 现在会检查）；
+        count = 写后核对拿到的行数（None = 查不了，不核对）。"""
         import finhack.library.db as dbmod
         log = []
         monkeypatch.setattr(dbmod.DB, 'table_exists', staticmethod(lambda table, conn='default': exists))
         monkeypatch.setattr(dbmod.DB, 'delete', staticmethod(
-            lambda sql, conn='default': log.append(('delete', sql, conn))))
+            lambda sql, conn='default', **kw: log.append(('delete', sql, conn)) or delete_result))
         monkeypatch.setattr(dbmod.DB, 'safe_to_sql', staticmethod(
             lambda df, table, conn='default', **kw: log.append(('write', table, conn, kw, df.copy())) or len(df)))
+        monkeypatch.setattr(dbmod.DB, 'count_rows', staticmethod(lambda sql, conn='default': count))
+        # delete_strictly 重试之间的等待不真睡（它内部 import time，只能从入口注入 sleep）
+        real = dbmod.DB.delete_strictly
+        monkeypatch.setattr(dbmod.DB, 'delete_strictly', staticmethod(
+            lambda sql, conn='default', **kw: real(sql, conn, sleep=lambda s: None, **kw)))
         return log
+
+    def test_delete_not_executed_raises_and_writes_nothing(self, root, monkeypatch):
+        """【B85】旧数据没删掉（锁一直被占）：不写入、抛异常给采集循环——不再带着旧数据追加成同日两份。"""
+        log = self._db(monkeypatch, delete_result=False)
+        df = pd.DataFrame({'ts_code': ['000001.SZ'], 'trade_date': ['20240102'], 'open': [9.9], 'close': [10.0],
+                           'vol': [1234], 'amount': [5678.9]})
+        with pytest.raises(RuntimeError, match='旧行没删掉'):
+            _mk(root).write_db(df, 'astock_price_daily', 'tushare')
+        assert [x[0] for x in log] == ['delete', 'delete']        # 等一会再试一次（retries=2）
+
+    def test_row_count_mismatch_after_write_raises(self, root, monkeypatch):
+        """【B85】写后核对：表里的行数与写入行数不一致（没写全 / 有重复）→ 抛异常，调用方不能当成功。"""
+        self._db(monkeypatch, count=2)
+        df = pd.DataFrame({'ts_code': ['000001.SZ'], 'trade_date': ['20240102'], 'open': [9.9], 'close': [10.0],
+                           'vol': [1234], 'amount': [5678.9]})
+        with pytest.raises(RuntimeError, match='写后核对不一致'):
+            _mk(root).write_db(df, 'astock_price_daily', 'tushare')
+
+    def test_row_count_match_returns_written_rows(self, root, monkeypatch):
+        log = self._db(monkeypatch, count=2)
+        df = pd.DataFrame({'ts_code': ['000001.SZ', '000001.SZ'], 'trade_date': ['20240102', '20240103'],
+                           'open': [9.9, 9.9], 'close': [10.0, 10.0], 'vol': [1, 2], 'amount': [1.0, 2.0]})
+        assert _mk(root).write_db(df, 'astock_price_daily', 'tushare') == 2
+        assert [x[0] for x in log] == ['delete', 'write']           # 核对通过：正常返回写入行数
 
     def test_db_shaped_rows_are_written_as_is_after_deleting_same_days(self, root, monkeypatch):
         log = self._db(monkeypatch)

@@ -661,11 +661,12 @@ class tsAStockFinance:
                     sql="delete from "+table+" where ts_code='"+ts_code+"' and end_date='"+lastdate+"'"
                     if(report_type>0):
                         sql=sql+" and report_type="+str(report_type)
-                    try:
-                        DB.delete(sql,db)
-                        Log.logger.debug(f"已删除表 {table} 中 {ts_code} 在 {lastdate} 的数据")
-                    except Exception as delete_error:
-                        Log.logger.warning(f"删除表 {table} 中 {ts_code} 在 {lastdate} 的数据时出错: {str(delete_error)}")
+                    # 【走查 B85 2026-12-14】删除必须真的执行：原来 DB.delete 拿不到锁只记 ERROR（不抛），这里照样把这一期
+                    # 加进重采列表再追加 → 同一期两份。删不掉就跳过这只股票的这个 report_type（下次运行再补）。
+                    if not tsSHelper.deleteStrictly(sql, db, what=f"{api} {table} {ts_code} {lastdate}", retries=2, wait_seconds=10):
+                        Log.logger.error(f"{api}: {ts_code} 在 {lastdate}（report_type={report_type}）的旧行没删掉，这一期不重采")
+                        continue
+                    Log.logger.debug(f"已删除表 {table} 中 {ts_code} 在 {lastdate} 的数据")
                 else:
                     Log.logger.debug(f"表 {table} 不存在，跳过删除操作")
                 diff_list.insert(0,lastdate)
@@ -1083,16 +1084,14 @@ class tsAStockFinance:
     @staticmethod
     def delete_max_end_date_records(table_name, max_end_date, db='default'):
         """
-        删除最大end_date的记录
+        删除最大end_date的记录——必须真的删掉了才返回 True（【走查 B85 2026-12-14】原来 DB.delete 拿不到锁时
+        只记 ERROR 不抛，这里照样打印「已删除」并返回 True，调用方接着把这个期间重采追加 → 同一期两份）
         """
-        try:
-            sql = f"delete from {table_name} where end_date = '{max_end_date}'"
-            DB.delete(sql, db)
+        sql = f"delete from {table_name} where end_date = '{max_end_date}'"
+        if tsSHelper.deleteStrictly(sql, db, what=f"tsAStockFinance {table_name} end_date={max_end_date}"):
             Log.logger.info(f"已删除表{table_name}中end_date为{max_end_date}的记录")
             return True
-        except Exception as e:
-            Log.logger.error(f"删除表{table_name}中end_date为{max_end_date}的记录失败: {str(e)}")
-            return False
+        return False
     
     @staticmethod
     def get_periods_to_update(table_name, db='default'):

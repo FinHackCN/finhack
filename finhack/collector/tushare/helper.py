@@ -594,17 +594,18 @@ class tsSHelper:
                 
                 max_date = result[0]['max_date']
                 
-                # 删除最后一天的数据（为了避免不完整），使用参数化查询以避免SQL注入
-                try:
-                    if ts_code == "":
-                        DB.delete(f"DELETE FROM {table} WHERE {filed}='{max_date}'", db)
-                    else:
-                        DB.delete(f"DELETE FROM {table} WHERE {filed}='{max_date}' AND ts_code='{ts_code}'", db)
-                    
+                # 删除最后一天的数据（为了避免不完整）。【走查 B85 2026-12-14】删除要真的执行（等一会再试）；
+                # 仍删不掉不影响返回值——调用方的采集循环到这一天时还会按日先删再写，删不掉就不写、检查点不前移。
+                if ts_code == "":
+                    deleted = tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE {filed}='{max_date}'", db,
+                                                      what=f"{table} 最后一天 {max_date}", retries=2, wait_seconds=10)
+                else:
+                    deleted = tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE {filed}='{max_date}' AND ts_code='{ts_code}'",
+                                                      db, what=f"{table} {ts_code} 最后一天 {max_date}", retries=2, wait_seconds=10)
+                if deleted:
                     Log.logger.debug(f"已从表 {table} 删除日期为 {max_date} 的数据")
-                except Exception as delete_error:
-                    # 删除失败不应该影响后续处理，记录错误并继续
-                    Log.logger.warning(f"无法删除表 {table} 中日期为 {max_date} 的数据: {str(delete_error)}")
+                else:
+                    Log.logger.warning(f"无法删除表 {table} 中日期为 {max_date} 的数据：留给采集循环到这一天时先删再写")
                     
                 return max_date
             except Exception as query_error:
@@ -646,22 +647,7 @@ class tsSHelper:
         Returns:
             True：删除已执行；False：连续 retries 次都没执行
         """
-        sleep = sleep or time.sleep
-        err = None
-        for attempt in range(1, retries + 1):
-            try:
-                if DB.delete(sql, db, raise_on_fail=True):
-                    return True
-                err = RuntimeError('数据库适配器没有执行删除')
-            except Exception as e:
-                err = e
-            if attempt < retries:
-                Log.logger.warning(f"{what or sql[:60]}：旧数据没删掉（{err}），{wait_seconds} 秒后重试 "
-                                   f"{attempt + 1}/{retries}")
-                sleep(wait_seconds)
-        Log.logger.error(f"{what or sql[:60]}：旧数据连续 {retries} 次都没删掉（{err}），"
-                         f"这一天的数据不写入")
-        return False
+        return DB.delete_strictly(sql, db, what=what, retries=retries, wait_seconds=wait_seconds, sleep=sleep)
 
 
     @staticmethod

@@ -64,16 +64,14 @@ class tsAStockFinanceVIP:
     @staticmethod
     def delete_max_end_date_records(table_name, max_end_date, db='default'):
         """
-        删除最大end_date的记录
+        删除最大end_date的记录——必须真的删掉了才返回 True（【走查 B85 2026-12-14】原来 DB.delete 拿不到锁时
+        只记 ERROR 不抛，这里照样打印「已删除」并返回 True，调用方接着把这个期间重采追加 → 同一期两份）
         """
-        try:
-            sql = f"delete from {table_name} where end_date = '{max_end_date}'"
-            DB.delete(sql, db)
+        sql = f"delete from {table_name} where end_date = '{max_end_date}'"
+        if tsSHelper.deleteStrictly(sql, db, what=f"tsAStockFinanceVIP {table_name} end_date={max_end_date}"):
             Log.logger.info(f"已删除表{table_name}中end_date为{max_end_date}的记录")
             return True
-        except Exception as e:
-            Log.logger.error(f"删除表{table_name}中end_date为{max_end_date}的记录失败: {str(e)}")
-            return False
+        return False
     
     @staticmethod
     def get_periods_to_update(table_name, db='default', batch_size=20):

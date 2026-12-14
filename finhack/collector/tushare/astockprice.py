@@ -6,7 +6,10 @@ import pandas as pd
 import os
 import json
 import threading
-import fcntl
+try:
+    import fcntl                                   # POSIX 才有；Windows 上为 None，检查点文件只用线程锁（【W3】原来顶层 import 直接让模块在 Windows 上导不进来）
+except ImportError:                                # noqa: N814
+    fcntl = None
 import gc
 
 from finhack.library.db import DB
@@ -34,6 +37,94 @@ class tsAStockPrice:
             Log.logger.info(f"已创建检查点目录: {CHECKPOINT_DIR}")
     except Exception as e:
         Log.logger.error(f"创建检查点目录失败: {str(e)}")
+
+    @staticmethod
+    def _flock(f, op):
+        """检查点文件的进程级锁；没有 fcntl（Windows）或锁不上都不影响读写（线程锁 _file_locks 仍在）。"""
+        if fcntl is None:
+            return
+        try:
+            fcntl.flock(f.fileno(), getattr(fcntl, op))
+        except Exception:
+            pass
+
+    # 【12-14 B84】取数失败的日期记在 CHECKPOINT_DIR/collector_failed_dates.json（{api_table: {日期: 累计次数}}）。
+    # 规则：检查点只停在本轮最后一个连续成功日——原来 except 分支把失败日存成检查点、循环又继续，后面的成功把检查点
+    # 推过去，这一天就永久缺口了。现在失败日不进检查点（下次运行从它重试），同一天累计 KNOWN_GAP_AFTER 次仍失败才按
+    # 「已知缺口」放行（提示 collector fix 补）。
+    KNOWN_GAP_AFTER = 3
+
+    @classmethod
+    def _failed_dates_path(cls):
+        return os.path.join(cls.CHECKPOINT_DIR, 'collector_failed_dates.json')
+
+    @classmethod
+    def _load_failed_dates(cls):
+        try:
+            with open(cls._failed_dates_path(), encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _save_failed_dates(cls, data):
+        path = cls._failed_dates_path()
+        tmp = f"{path}.tmp"
+        try:
+            with open(tmp, "w", encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+            os.replace(tmp, path)
+        except Exception as e:
+            Log.logger.warning(f"写失败日期记录失败: {str(e)}")
+
+    @classmethod
+    def note_failure(cls, api, table, date_str) -> int:
+        """记一次「这一天取数失败」，返回累计次数。"""
+        with cls._checkpoint_lock:
+            data = cls._load_failed_dates()
+            days = data.setdefault(f"{api}_{table}", {})
+            days[date_str] = int(days.get(date_str, 0)) + 1
+            cls._save_failed_dates(data)
+            return days[date_str]
+
+    @classmethod
+    def clear_failure(cls, api, table, date_str):
+        """这一天写入成功：失败计数清掉。"""
+        with cls._checkpoint_lock:
+            data = cls._load_failed_dates()
+            days = data.get(f"{api}_{table}")
+            if days and date_str in days:
+                days.pop(date_str)
+                if not days:
+                    data.pop(f"{api}_{table}")
+                cls._save_failed_dates(data)
+
+    @classmethod
+    def is_known_gap(cls, api, table, date_str) -> bool:
+        return int(cls._load_failed_dates().get(f"{api}_{table}", {}).get(date_str, 0)) >= cls.KNOWN_GAP_AFTER
+
+    @classmethod
+    def register_failed_day(cls, api, table, date_str, first_gap, what):
+        """某一天没拿到数据：计数 +1；不满 KNOWN_GAP_AFTER 次时它成为「检查点不能越过」的第一天（返回新的 first_gap）。"""
+        n = cls.note_failure(api, table, date_str)
+        if n >= cls.KNOWN_GAP_AFTER:
+            Log.logger.warning(f"{what}：日期 {date_str} 已 {n} 次拿不到，按已知缺口处理——检查点可以越过这一天；"
+                               f"之后可用 finhack collector fix --vendor=tushare --auto=true 补")
+            return first_gap
+        if first_gap is None or date_str < first_gap:
+            first_gap = date_str
+        Log.logger.warning(f"{what}：日期 {date_str} 第 {n} 次没拿到，检查点不越过它（下次运行从它重试）")
+        return first_gap
+
+    @staticmethod
+    def save_progress(api, table, date_str, first_gap):
+        """中途停止时保存进度：有没解决的失败日就停在它前一天（下次从它开始重试），没有就停在 date_str。"""
+        if first_gap is not None and first_gap <= date_str:
+            d = (datetime.datetime.strptime(first_gap, "%Y%m%d") - datetime.timedelta(days=1)).strftime("%Y%m%d")
+            tsAStockPrice.save_checkpoint(api, table, d)
+        else:
+            tsAStockPrice.save_checkpoint(api, table, date_str)
 
     @classmethod
     def _get_file_lock(cls, checkpoint_path):
@@ -134,16 +225,10 @@ class tsAStockPrice:
 
                 # 步骤1: 写入临时文件（原子操作）
                 with open(temp_path, "w") as f:
-                    # 使用fcntl进行进程级文件锁（Linux/Mac）
-                    try:
-                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    except Exception:
-                        pass  # Windows不支持fcntl，忽略
+                    # 进程级文件锁（Linux/Mac；Windows 没有 fcntl 时只用上面的线程锁）
+                    tsAStockPrice._flock(f, 'LOCK_EX')
                     json.dump(data, f)
-                    try:
-                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-                    except Exception:
-                        pass
+                    tsAStockPrice._flock(f, 'LOCK_UN')
 
                 # 步骤2: 如果原检查点存在，备份它
                 if os.path.exists(checkpoint_path):
@@ -192,16 +277,9 @@ class tsAStockPrice:
             if os.path.exists(checkpoint_path):
                 try:
                     with open(checkpoint_path, "r") as f:
-                        # 尝试获取文件锁
-                        try:
-                            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
-                        except Exception:
-                            pass
+                        tsAStockPrice._flock(f, 'LOCK_SH')      # 进程级读锁（Windows 上退化为无锁）
                         data = json.load(f)
-                        try:
-                            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-                        except Exception:
-                            pass
+                        tsAStockPrice._flock(f, 'LOCK_UN')
 
                     # 验证数据完整性
                     if cls._validate_checkpoint_data(data):
@@ -365,6 +443,7 @@ class tsAStockPrice:
         # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
         checkpoint_blocked = False
         retried_days = set()
+        first_gap = None                 # 【B84】本轮第一个「没拿到、且还没到已知缺口」的日期：检查点不能越过它
         current_start_date = start_date
         
         while current_start_date <= end_date:
@@ -566,6 +645,7 @@ class tsAStockPrice:
         # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
         checkpoint_blocked = False
         retried_days = set()
+        first_gap = None                 # 【B84】本轮第一个「没拿到、且还没到已知缺口」的日期：检查点不能越过它
         current_start_date = start_date
         
         while current_start_date <= end_date:
@@ -631,6 +711,7 @@ class tsAStockPrice:
                             return False
                         else:
                             Log.logger.warning(f"跳过写入不完整的数据：{current_start_str}")
+                            first_gap = tsAStockPrice.register_failed_day("daily", table, current_start_str, first_gap, "日线数据不完整")
                             # ⭐ 修复：在continue前先更新日期，避免无限循环
                             current_start_date = current_start_date + datetime.timedelta(days=1)
                             continue
@@ -790,8 +871,12 @@ class tsAStockPrice:
                     
                     # ⭐ 改进：只有在数据完整且写入成功后才保存检查点
                     if target_date is None and 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
-                        max_date = df['trade_date'].max()
-                        tsAStockPrice.save_checkpoint("daily", table, max_date)
+                        tsAStockPrice.clear_failure("daily", table, current_start_str)
+                        if first_gap is None:
+                            max_date = df['trade_date'].max()
+                            tsAStockPrice.save_checkpoint("daily", table, max_date)
+                        else:
+                            Log.logger.info(f"日期 {current_start_str} 写入完成；{first_gap} 还没拿到，检查点不越过它")
                     
                     if target_date is not None:
                         Log.logger.info(f"单日期修复数据写入完成，日期: {current_start_str}，共 {len(df)} 条")
@@ -806,10 +891,10 @@ class tsAStockPrice:
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
-                    # 仅在正常模式下保存检查点
+                    # 仅在正常模式下保存检查点：【B84】停在最后一个连续成功日（有没拿到的日子就停在它前一天），下次从那里接着采
                     if target_date is None:
                         if not checkpoint_blocked:
-                            tsAStockPrice.save_checkpoint("daily", table, current_start_str)
+                            tsAStockPrice.save_progress("daily", table, current_start_str, first_gap)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -817,10 +902,9 @@ class tsAStockPrice:
                     continue
                 else:
                     Log.logger.error(f"获取日线数据失败: {str(e)}")
-                    # 仅在正常模式下保存检查点
+                    # 【B84】正常模式：这一天记为失败、不进检查点（下次运行从它重试；累计 3 次仍失败才按已知缺口放行）
                     if target_date is None:
-                        if not checkpoint_blocked:
-                            tsAStockPrice.save_checkpoint("daily", table, current_start_str)
+                        first_gap = tsAStockPrice.register_failed_day("daily", table, current_start_str, first_gap, "获取日线数据失败")
                     # 在单日期修复模式下，直接返回失败
                     if target_date is not None:
                         return False
@@ -876,6 +960,7 @@ class tsAStockPrice:
         # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
         checkpoint_blocked = False
         retried_days = set()
+        first_gap = None                 # 【B84】本轮第一个「没拿到、且还没到已知缺口」的日期：检查点不能越过它
         current_start_date = start_date
             
         while current_start_date <= end_date:
@@ -950,16 +1035,17 @@ class tsAStockPrice:
                 else:
                     Log.logger.warning(f"未获取到任何周线数据，日期: {current_start_str}")
                 
-                # 每天的数据处理完后，保存检查点（这一天没写对就不保存）
+                # 每天的数据处理完后，保存检查点（这一天没写对就不保存；【B84】前面还有没拿到的日子也不越过）
                 if not checkpoint_blocked:
-                    tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
-                
+                    tsAStockPrice.clear_failure("weekly", table, current_start_str)
+                    if first_gap is None:
+                        tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
-                    # 保存当前进度作为检查点
+                    # 保存当前进度作为检查点：【B84】停在最后一个连续成功日
                     if not checkpoint_blocked:
-                        tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
+                        tsAStockPrice.save_progress("weekly", table, current_start_str, first_gap)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -967,9 +1053,8 @@ class tsAStockPrice:
                     continue
                 else:
                     Log.logger.error(f"获取周线数据失败: {str(e)}")
-                    # 保存当前进度作为检查点
-                    if not checkpoint_blocked:
-                        tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
+                    # 【B84】这一天记为失败、不进检查点（下次运行从它重试）
+                    first_gap = tsAStockPrice.register_failed_day("weekly", table, current_start_str, first_gap, "获取周线数据失败")
                     # 继续处理下一批次，不中断整个流程
             
             # 移动到下一个日期 - 修复off-by-one错误
@@ -1017,6 +1102,7 @@ class tsAStockPrice:
         # 否则后面的日子成功后把检查点推过去，出问题的那天从此不再被重做
         checkpoint_blocked = False
         retried_days = set()
+        first_gap = None                 # 【B84】本轮第一个「没拿到、且还没到已知缺口」的日期：检查点不能越过它
         current_start_date = start_date
             
         while current_start_date <= end_date:
@@ -1091,16 +1177,17 @@ class tsAStockPrice:
                 else:
                     Log.logger.warning(f"未获取到任何月线数据，日期: {current_start_str}")
                 
-                # 每天的数据处理完后，保存检查点（这一天没写对就不保存）
+                # 每天的数据处理完后，保存检查点（这一天没写对就不保存；【B84】前面还有没拿到的日子也不越过）
                 if not checkpoint_blocked:
-                    tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
-                
+                    tsAStockPrice.clear_failure("monthly", table, current_start_str)
+                    if first_gap is None:
+                        tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
-                    # 保存当前进度作为检查点
+                    # 保存当前进度作为检查点：【B84】停在最后一个连续成功日
                     if not checkpoint_blocked:
-                        tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
+                        tsAStockPrice.save_progress("monthly", table, current_start_str, first_gap)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -1108,9 +1195,8 @@ class tsAStockPrice:
                     continue
                 else:
                     Log.logger.error(f"获取月线数据失败: {str(e)}")
-                    # 保存当前进度作为检查点
-                    if not checkpoint_blocked:
-                        tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
+                    # 【B84】这一天记为失败、不进检查点（下次运行从它重试）
+                    first_gap = tsAStockPrice.register_failed_day("monthly", table, current_start_str, first_gap, "获取月线数据失败")
                     # 继续处理下一批次，不中断整个流程
             
             # 移动到下一个日期 - 修复off-by-one错误
@@ -1315,16 +1401,11 @@ class tsAStockPrice:
             last_market_type = checkpoint.get("last_ts_code", "")
             Log.logger.info(f"ggt_top10: 从检查点恢复，使用日期 {last_date}，市场类型 {last_market_type}")
             
-            # 删除检查点日期的所有数据，确保重新获取完整数据
-            try:
-                DB.delete(f"DELETE FROM {table} WHERE trade_date = '{last_date}'", db)
-                Log.logger.info(f"ggt_top10: 已删除日期 {last_date} 的所有数据，准备重新获取")
-            except Exception as e:
-                # 如果是表不存在错误，则继续执行
-                if "no such table" in str(e).lower():
-                    Log.logger.warning(f"ggt_top10: 表 {table} 不存在，将使用初始日期")
-                else:
-                    Log.logger.error(f"ggt_top10: 删除日期 {last_date} 的数据时出错: {str(e)}")
+            # 【走查 B85 2026-12-14】这里原来把检查点日的数据整日删掉再往下采——但检查点带着 last_ts_code（已处理到哪个市场），
+            # 已处理完的那几个市场不会再重采，删了就丢了（D1 两个市场都写完、检查点 (D1,'3') → 重跑时 D1 整日消失）。
+            # 循环里每个「日 × 市场」写入前已经先删再写，检查点只在该段写完并核对通过后才保存，所以起点不用删。
+            if not DB.table_exists(table, db):
+                Log.logger.warning(f"ggt_top10: 表 {table} 不存在，将使用初始日期")
         else:
             last_date = tsSHelper.getLastDateAndDelete(table=table, filed='trade_date', db=db)
             last_market_type = ""
@@ -1366,6 +1447,16 @@ class tsAStockPrice:
                                    'code' in col.lower() or 'symbol' in col.lower() or 'date' in col.lower():
                                     # 使用.loc来避免SettingWithCopyWarning
                                     df.loc[:, col] = df[col].fillna('').astype(str)
+                            if 'market_type' not in df.columns:
+                                df['market_type'] = market_type
+
+                            # 【走查 B85 2026-12-14】这一天的这个市场先删再写（原来循环只追加：重跑 / 检查点重置后同一天两份）。
+                            # 删不掉就不写、不保存检查点，下次运行从检查点重做这一天。
+                            where = f"trade_date = '{current_date_str}' AND CAST(market_type AS VARCHAR) = '{market_type}'"
+                            if DB.table_exists(table, db) and not tsSHelper.deleteStrictly(
+                                    f"DELETE FROM {table} WHERE {where}", db, what=f"ggt_top10 {current_date_str}/{market_type}"):
+                                Log.logger.error(f"ggt_top10: {current_date_str} 市场类型 {market_type} 的旧行没删掉，本次不采（下次运行重做这一天）")
+                                return
                             
                             # 如果数据量很大，分批写入数据库
                             chunk_size = 5000
@@ -1380,6 +1471,11 @@ class tsAStockPrice:
                                 Log.logger.info(f"日期 {current_date_str} 市场类型 {market_type} 写入第 {i+1}/{total_chunks} 批数据，{len(chunk_df)} 条港股通十大成交股数据")
                             
                             Log.logger.info(f"日期 {current_date_str} 市场类型 {market_type} 写入 {len(df)} 条港股通十大成交股数据")
+                            got = DB.count_rows(f"SELECT COUNT(*) AS n FROM {table} WHERE {where}", db)
+                            if got != len(df):
+                                Log.logger.error(f"ggt_top10: 写后核对不一致：{current_date_str} 市场类型 {market_type} "
+                                                 f"写入 {len(df)} 条、表内 {got} 条——不保存检查点，下次运行重做这一天")
+                                return
                         else:
                             Log.logger.warning(f"未获取到日期 {current_date_str} 市场类型 {market_type} 的港股通十大成交股数据")
                         
