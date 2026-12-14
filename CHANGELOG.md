@@ -70,6 +70,11 @@
 - **修复前是红的**：未改的 `f06219a` 上 B105 文件 18 / 18、finhack check 后端 10 / 14、提交卫生 8 / 9、配置覆盖 4 / 4 红。
 - 真库端到端：三个后端各新建项目、把 `[tushare]` 指过去、写入同样三张表，`finhack check target=data` 全部 rc=0、日志 0 条 ERROR、
   输出去掉路径后逐行相同；`select_one` 同一条 `SELECT COUNT(*)`：SQLite 0.12 毫秒、DuckDB 8.8 毫秒、MySQL 0.96 毫秒（本机测试容器）。
+- 全量：最终提交的干净导出，Python 3.11 / 3.12 / 3.13 各 **1007 passed / 0 failed**（基线 `f06219a`：950 / 950 / 950）；
+  本条目的 6 个提交点 3.13 全量 962 / 980 / 994 / 1003 / 1007 / 1007 全绿（串行）。
+- 净室：三版本全新 venv 按新锁文件安装 rc=0、`pip check` 无冲突，装到 TA-Lib 0.8.4 / duckdb 1.3.2 / QuantStats 0.0.76 / yfinance 0.2.65；
+  端到端（3.13）project create → factor init 1.3 秒 → alpha101 4.9 秒 → 训练 4.8 秒 → 回测 103 秒 → 模拟盘 0.6 秒 → Web 五路径 200，
+  回测绩效行与 12-14 凌晨的基线逐字相同（总收益 0.0482%、基准 7.55%、跟踪误差 16.29%）。
 - TA-Lib 差分的脚本与结果：`work/r11_talib_diff.py`（函数级 12,320 条共有记录）、`work/r11_talib_wrappers.py`（模板写法级 2,400 列：
   1,118 逐位相同、1,108 末位噪声、174 实质不同）、`work/r11_talib_api.py`（API 面）。
 

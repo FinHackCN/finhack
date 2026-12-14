@@ -250,7 +250,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 ## 更新、回滚、参与开发
 
 - 每次行为性改动都记在 [CHANGELOG.md](CHANGELOG.md)：改了什么、怎么判定、怎么回滚；回滚快照在 `versions/<名字>-<日期>/`。
-- 跑仓库自带测试：`pip install -e ".[dev]" && python -m pytest tests`（零网络，不需要 MySQL / Redis / 行情；三个 Python 版本各 950 例）。
+- 跑仓库自带测试：`pip install -e ".[dev]" && python -m pytest tests`（零网络，不需要 MySQL / Redis / 行情；三个 Python 版本各 1007 例）。
 - 报问题请附：`finhack --version`、Python 版本、操作系统、完整命令与日志（`data/logs/`）。
 
 ## TODO List
