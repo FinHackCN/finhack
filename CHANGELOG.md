@@ -11,6 +11,63 @@
 
 ---
 
+## nan-rate-guard — 2026-12-14（快照于 `versions/nan-rate-guard-20261214/`）
+
+用户裁决「1 升；2 看率吧，低于 30% 就正常入库，高于 30% 告警后拒绝；3 修复不影响功能的就顺便修了，可能影响功能的就放着」。
+先写测试、在修复前的代码（`14d33c0`）上确认是红的，再改到绿。
+
+**改了什么:**
+1. **时序指标输入里的缺失值按缺失率处理**（B106）。背景：TA-Lib 0.8 起输入里一旦有 NaN，库不再「之后全 NaN」而是给常数——
+   0.8.4 上实测（`close` 第 150 根是 NaN）：`RSI` 从那一根起恒为 50、`ADX` 冻结在最后一个值、`STOCHRSI` 100 → 0、`AD`（volume 缺失）恒为 0，
+   `EMA` / `SMA` / `ATR` / `MFI` 之后全 NaN，`MAXINDEX` / `WILLR` 会恢复；`+inf` 与 NaN 同样处理（`RSI` 同样恒 50，`SMA` 先是 inf 之后 NaN）。
+   指标引擎原来把带缺失的帧原样喂给指标函数，落库的就是这些坏值，50 这种还看不出来。现在 `indicatorEngine.computeIndicator`
+   的时序分支逐只股票、在调用指标函数之前判断：
+
+   | 缺失率（输出区间内「本指标声明的输入列」任一为 NaN / ±inf 的 bar 占比） | 处理 |
+   |---|---|
+   | ≤ 30% | 剔除缺失的 bar 后计算，结果照常入库（那几根不落值；日志 INFO「已剔除后计算」） |
+   | > 30% | 逐只 WARNING「拒绝入库」+ 一组一条汇总 WARNING；这只股票这组指标不算、不写文件，同组其它股票照常 |
+
+   - 门槛 `indicatorEngine.nanRateMax()`：默认 0.30，环境变量 `FINHACK_INDICATOR_NAN_RATE_MAX` 可改（0～1，写得不合法用默认值）。
+   - 边界：缺失率只看输出区间（预热段里的缺失不计入，但同样会被剔除）；只看本指标声明的输入列（`RSI` 只用 close，volume 缺失与它无关）；
+     横截面（cs）与整帧对齐（mix）两类指标不在此规则内；没有缺失值时落库的值与原来逐位相同。
+   - 生产实测（只读，`cn_stock` 2026 / 2025 / 2024 / 2015 的 open / high / low / close / volume / amount）：**0 只标的有 NaN / inf**——
+     规则对现有生产数据是空操作，只对以后出现的缺失（停牌补 NaN、别的市场、用户自己的数据）生效。
+2. **文档里的作者机器路径**（审计「只列未改」项，按裁决只修不影响功能的）：
+   - `finhack/trader/backtest/markets/` 下 4 份说明文档（`MULTI_MARKET_SUMMARY.md`、`hk_stock/HK_STOCK_README.md`、
+     `us_stock/QUICK_REFERENCE.md`、`us_stock/README.md`）示例命令与目录树里的绝对路径改成仓库根目录下的相对路径；
+     `examples/demo-project/README.md` 新增——说明它是 2023 年布局的历史快照、与当前版本不兼容不能直接跑、要能跑的项目用
+     `finhack project create` 生成；`tests/test_oob_commit_hygiene.py` 加一条守护：`finhack/**/*.md`、`docs/*.md`、`README.md` 里
+     不再出现作者机器路径。
+   - 放着不动的（可能影响功能，或不是改个路径能解决的）：trainer 五个模块 `__main__` 调试块里的 `sys.path.insert`（作者专用的开发捷径，
+     第二行指向生产项目的 `data/cache`，`runtime.constant` 从那来；这 5 个文件在生产工作树里有别的会话的在途改动）、
+     `work/probe1m_runner.py` 与 `tests/backtest_bugverify/`、`tests/vendor_pipeline/`（要生产行情 / 生产项目才跑得起来的对账工具，路径就是它们的输入）、
+     `tests/test_oob_stop.py` 里作为测试数据的命令行参数、`tests/archive/` 下的旧测试、代码注释里「原来是写死 … 的」这类出处说明、
+     本文件两条历史条目的回滚命令、`versions/*/` 里的 `.before` 快照（本来就得与旧文件逐字节相同）。
+3. **生产环境的 TA-Lib 已升到 0.8.4**（运维动作，不在这次提交的代码里；上一条写的是「生产解释器没有升级」）。生产上其实有**两份**安装：
+   root 身份用环境 site-packages 里的 0.6.7（dc / nightly / dashboard 走这份），woldy 身份被 `~/.local/lib/python3.13/site-packages`
+   里的 0.6.6 遮住（r10 与 r11 看到的是两份不同的安装）——两份都升到 0.8.4，两个身份各算一遍 2,400 列逐位相同。
+   生产项目自己的 `ts_talib.py`（两份）换成仓库模板（APO / PPO 显式 `matype=0`），三份旧布局的 `ta_lib.py` 给 APO / PPO 补了 `matype=0`。
+   升级前后对照（生产解释器，20 只真实股票 × 2,400 列）：1,158 列逐位相同、1,108 列末位噪声（≤ 4.9e-11）、**134 列实质不同，只在
+   MFI / MFI_14_0 / MAXINDEX / MAXINDEX_120_0 / MININDEX / MININDEX_120_0**（清单里没有的 MINMAXINDEX / STOCHRSI 也不同）；
+   不补 `matype=0` 的话 APO / PPO 会各 20 / 20 只实质变化。这 6 条指标在 `cn_stock` 2010～2026 的已落库值是 0.6.x 算的，
+   已按年份全量重算（旧值留在项目的 `data/cache/pre_talib084_backup/`）；其余约 50 个函数只有末位差，不重算，当年文件由 nightly 照常重写。
+
+**判定规则:**
+- 新增测试：`tests/test_oob_nan_rate_guard.py` 14 例（库确实给常数 1、无缺失逐位不变 1、低缺失率 4、高缺失率 6、辅助函数 2）、
+  `tests/test_oob_commit_hygiene.py` 文档守护 1 例。
+- **修复前是红的**（未改的 `14d33c0`）：NaN 规则 12 / 14 红（另外 2 例是对照：库确实给常数、无缺失时行为不变），文档守护红。
+- 全量：本条目三个提交点的干净导出，Python 3.11 / 3.12 / 3.13 各 **1022 passed / 0 failed**（基线 `14d33c0`：1007 / 1007 / 1007；串行）。
+- 生产预检：以调度器同样的方式把当晚 `daily_indicators` 的计算那一步在当年区间上跑一遍（`cn_stock` 三个清单 + `us_stock`），
+  0 条「拒绝入库」、0 条「已剔除」（生产数据没有缺失，符合预期）；数字见本轮报告。
+
+**回滚:** `cp versions/nan-rate-guard-20261214/*.before 回原路径`（文件名里的 `_` 对应原路径里的 `/`），删除 `NEW_FILES.txt` 所列文件。
+只回滚规则、保留文档修订：只拷 `finhack_factor_default_indicatorEngine.py.before`——回滚后带缺失值的输入恢复成「直接喂给库」。
+生产解释器的 TA-Lib 回退到 0.6.x：`pip install --no-deps TA-Lib==0.6.7`（0.6.7 / 0.6.6 的 wheel 与安装文件整包备份在
+`/root/finhack_backup/talib-0.6.7-20261214/`、`talib-0.6.6-20261214/`），并把 6 条指标的历史值从 `data/cache/pre_talib084_backup/` 挪回。
+
+---
+
 ## talib-pin-mysql-select-one — 2026-12-14（快照于 `versions/talib-pin-mysql-select-one-20261214/`）
 
 用户裁决「TA-Lib 用新版并充分测试；修 B105 并充分测试；查提交里不该提交的内容；查示例配置全不全」。
