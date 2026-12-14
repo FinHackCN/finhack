@@ -1,0 +1,42 @@
+Bottleneck
+Flask
+PyMySQL
+# 回测报告用（trader/default/performance.py、server/api.py）。与 yfinance、duckdb 一样，这一行原来是手工追加、
+# 没钉版本的（2025-09-18）：新用户装到 QuantStats 0.0.86 + yfinance 1.x（大版本跳跃、依赖面都变了），
+# 和生产（0.0.76 + 0.2.65，长期在跑）不是一套。这里钉成与生产一致的版本；yfinance 是 QuantStats 的
+# 传递依赖，显式写一行是为了把它也钉住。要升级请两个一起升，升级后跑一遍 tests/test_fresh_env.py。
+QuantStats==0.0.76
+yfinance==0.2.65
+Requests
+SQLAlchemy
+alphalens_reloaded
+cloudpickle
+dask
+empyrical_reloaded
+filelock
+gplearn
+grpcio
+loguru
+# trainer/lightgbm 的顶层 import（核心训练路径）；MySQL 访问只用 PyMySQL，
+# mysql-connector / mysql-connector-python / mysql_connector_repackaged 全仓无人 import，已移除
+lightgbm
+matplotlib
+numpy
+objgraph
+openai
+pandarallel
+pandas
+plotext
+protobuf
+psutil
+redis
+scipy
+setuptools
+tabulate
+tushare
+pyarrow
+TA-Lib
+# 采集库的可选后端（默认库是 SQLite）。钉在与生产一致的 1.3.2：DuckDB 的库文件格式不向下兼容——
+# 2.x 写过的库 1.x 打不开；不钉的话新用户装到 2.0.x，两边的库互不相通，2.0.x 还不再提供 3.10 的包。
+# 1.x 内部格式互通（1.3.2 与 1.5.4 互读实测过），升级请留在 1.x；2.x 等生产也换过去再说。
+duckdb==1.3.2

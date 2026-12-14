@@ -11,6 +11,73 @@
 
 ---
 
+## talib-pin-mysql-select-one — 2026-12-14（快照于 `versions/talib-pin-mysql-select-one-20261214/`）
+
+用户裁决「TA-Lib 用新版并充分测试；修 B105 并充分测试；查提交里不该提交的内容；查示例配置全不全」。
+每个问题先写测试、在修复前的代码上确认是红的，再改到绿。
+
+**改了什么:**
+1. **TA-Lib 钉到 `0.8.4`**（B104）：`requirements.in` / `requirements.txt` 从区间 `>=0.6.6` 改成精确版本（PyPI 预编译 wheel，自带 C 库，
+   cp310～cp315 的 Linux / macOS / Windows 包齐全）。钉之前把生产的 0.6.7（C 库 0.6.4）与 0.8.4（C 库 0.8.4）逐函数、按模板的写法
+   各算了一遍真实行情（20 只 × 3 年）与 36 种病态输入，**不逐位一致**，差异分三类：
+   - 库默认值变了 3 处：`APO` / `PPO` 的 `matype` 从 SMA(0) 变成 EMA(1)，`BBANDS` 的周期从 5 变成 20。模板 `ts_talib.py` 的 APO / PPO
+     原来不传 matype——换成新版就会从 SMA 变成 EMA，现在显式写 `matype=_n(p, 3, 0)`（名字里第四个参数可指定别的）；BBANDS 本来就显式传周期。
+   - 算法层面不同（真实行情上会出现）：`MFI` 的取值（最大差 8.7 / 100）；`MAXINDEX` / `MININDEX` / `MINMAXINDEX` 在窗口里最高 / 最低价
+     出现多次时取后出现的那一次（旧版取先出现的）；`STOCHRSI` 在 RSI 一段恒定（%K 分母为 0）的那一根给 0（旧版 100）；全平输入上的 `RSI`
+     给 50（旧版 0）。这些指标生产清单里都有。
+   - 浮点末位差：其余约 50 个函数相对整段量级 ≤ 1e-10；K 线形态、AROON、数学函数等逐位相同。另有 92 个新增函数，模板没用到。
+   - NaN / inf：旧版遇到之后 RSI / ADX / CMO / BETA / CORREL / MFI / DI / STOCHRSI / WMA 从那一根起全部 NaN；新版 RSI 恒为 50、
+     CMO / STOCHRSI 恒为 0（像正常值其实不是）、EMA / MACD / MFI 之后全 NaN、ADX / ATR / BETA / CORREL 窗口过后恢复（记 B106，
+     喂给指标的行情不能带 NaN；生产 2024 年矩阵 5,439 只里没有 NaN 空档和 ≥10 天的平盘）。
+   - 旧版 0.6.7 在这轮扫描输入下进程退出时 glibc 报堆损坏（`free(): invalid next size` / `corrupted size vs. prev_size`，Python 接不住；
+   `nan` / `inf` / `flat` 场景单独跑也崩），新版同样输入退出码 0（记 B112）。
+   - **生产解释器没有升级**（按事先约定：不逐位一致就不动），仍在 0.6.7；升级与否待定，升级时生产项目自己的 `indicators/*/ts_talib.py`
+     里的 APO / PPO 也要补 `matype=0`，MFI / MAXINDEX 族 / STOCHRSI 的历史值会变。
+2. **MySQL 适配器的 `select_one` 返回一行字典**（B105）：原来返回一行 DataFrame，`finhack check` 的 default_check、`db_analyzer` 的
+   DatabaseAnalyzer 都按字典用（`result.get('cnt')` / `result['count']`），采集库配成 MySQL 时记录数 / 日期范围静默取不到。现在返回 dict，
+   没有行返回 None，出错记 ERROR 返回 None（与 SQLite / DuckDB 适配器一致），只取第一行不把整个结果集读进内存，用完关连接。
+   顺带：`select` 返回列表（原来是元组）；`select_to_df` 没有行时也带回列名；`table_exists` 只看 db.conf 里配置的那个库
+   （原来不带 table_schema 条件，别的库里有同名表也算存在）。
+3. **`finhack check` 的数据库一节三种采集库后端都能用**（B107）：原来只认 SQLite 文件（读 `path`、`os.path.exists`、`sqlite3.connect`、
+   `sqlite_master`、`PRAGMA table_info`），采集库配成 MySQL / DuckDB 时直接报「数据库连接失败」、表清单为空。现在按 db.conf 的 `type` 分流：
+   MySQL 用框架的 DB 接口 `SELECT 1` 探活；DuckDB 的库文件不存在按「不存在」报（存在才连，不把文件建出来）；表清单各走对应后端的 SQL；
+   列名走新增的 `DB.get_table_columns`（三个适配器各自实现）。另：没采 `astock_price_daily` / `astock_price_daily_basic` 时不再每次体检
+   留两条 `no such table` 的 ERROR（B111）。
+4. **提交内容卫生**（审计 main 全树后修会被别人机器执行到或拷进别人项目里的）：`finhack/trader/lean/lean_bridge.py`、`lean_trader.py`
+   不再写死作者机器上的目录（LEAN 源码位置取 `FINHACK_LEAN_SRC`，否则 `~/Lean`，找不到给中文指引；行情取当前项目的 `data/`；dotnet 取
+   `DOTNET_ROOT` 或 `~/.dotnet`）；模板 `data/cache/` 下被跟踪的 3 个运行时生成文件（`runtime.py`、`runtime/constant.py`、
+   `runtime/global_var.py`，里面是作者机器的路径）删除——`constant.py` / `global_var.py` 首条命令本来就会按 `constant.conf` 重新生成；
+   框架内置 dashboard 的三条调度任务模板改成不含作者机器路径的通用命令；`script/package.sh` 末尾调试残留的一行删除；模板
+   `testmodule/default/default_testmodule.py` 里的写死路径改用 `DATA_DIR` / `PREDS_DIR`，并让它真的读自己那两个演示键。
+   审计结论：全历史 2,655 个 blob 里生产真值（tushare token / db 口令 / 调度器 api_token）0 次命中；密钥形态去掉 dashboard 第三方静态文件后
+   11 处全是代码字面量或占位值。仍带作者路径、只列不改的：`examples/demo-project/`（2023 布局的旧示例）、`work/probe1m_runner.py`、
+   `tests/backtest_bugverify/` 与 `tests/vendor_pipeline/`（需要生产行情才跑得起来的对账工具）、trainer 五个模块 `__main__` 调试块里的
+   `sys.path.insert`、几份 README 类文档里的示例路径。
+5. **示例配置补全**：模板 `args.conf` 原来有 29 个代码在读却完全没提的键、2 个死键、1 个死段。补了 `[kline]`（market / freq / year /
+   force / append）与 `[collector-tushare]`（fix 的 auto / start_date / end_date）两段，akshare 段补 limit / backfill / overwrite / output / db /
+   retry_waits / max_consecutive_failures，factor 补 codes / process_num / stock300 / stock25，trainer 补 freq / market / matrix_list / vector_list，
+   trader 补 freq / universe / slip_value / channel / paper_match / match_mode / run_id，server 补 host；每个段开头写明对应的命令。
+   去掉死键 `globalarg`、`features` 与没有对应命令行模块的 `[backtest]` 段（回测参数在 `[trader]`）。
+6. **文档**：README 去掉「new 分支是主线」的说明、克隆命令不再带 `-b new`（main 已指向原 new 的内容，旧主线在标签 `legacy-main-20250402`），
+   TA-Lib 说明写明版本并新增常见问题「技术指标的值和以前或别的软件对不上」；`docs/数据库与存储.md` 补 `DB.get_table_columns` 与 MySQL 的
+   `select_one`；CI 只在 push 到 main 时触发。
+
+**判定规则:**
+- 新增测试 5 个文件 57 例：`test_mysql_adapter_select_one.py` 18（假连接 8 + DatabaseAnalyzer 2 + 真 MySQL 8，容器不可达则 skip）、
+  `test_finhack_check_backends.py` 14（SQLite / DuckDB / MySQL 各 4 + DuckDB 不建文件 + MySQL 只看本库）、`test_talib_pin_and_template.py` 12、
+  `test_oob_commit_hygiene.py` 9、`test_template_config_coverage.py` 4；`test_fresh_env.py` 的钉版本守护改为「没有区间依赖」，
+  `test_ci_workflow.py` 的触发分支改为 main，`test_oob_template_indicator_library.py` 的 APO 参照值显式 `matype=0` 并补 PPO / EMA 口径。
+- **修复前是红的**：未改的 `f06219a` 上 B105 文件 18 / 18、finhack check 后端 10 / 14、提交卫生 8 / 9、配置覆盖 4 / 4 红。
+- 真库端到端：三个后端各新建项目、把 `[tushare]` 指过去、写入同样三张表，`finhack check target=data` 全部 rc=0、日志 0 条 ERROR、
+  输出去掉路径后逐行相同；`select_one` 同一条 `SELECT COUNT(*)`：SQLite 0.12 毫秒、DuckDB 8.8 毫秒、MySQL 0.96 毫秒（本机测试容器）。
+- TA-Lib 差分的脚本与结果：`work/r11_talib_diff.py`（函数级 12,320 条共有记录）、`work/r11_talib_wrappers.py`（模板写法级 2,400 列：
+  1,118 逐位相同、1,108 末位噪声、174 实质不同）、`work/r11_talib_api.py`（API 面）。
+
+**回滚:** `cp versions/talib-pin-mysql-select-one-20261214/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件，`pip install -e .` 重装一次
+（会装回 `ta-lib>=0.6.6` 区间解析到的版本）。
+
+---
+
 ## default-db-sqlite-adapter — 2026-12-14（快照于 `versions/default-db-sqlite-adapter-20261214/`）
 
 新项目的默认采集库从 DuckDB 改回 SQLite，DuckDB 适配器重写写入与查询路径，`DB.delete` 的失败语义补齐，
