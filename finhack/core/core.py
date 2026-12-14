@@ -580,5 +580,9 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
             klass=loader_obj.klass
             klass.args=self.args
             method = getattr(klass, self.action)
-            
-        method()  
+
+        rc = method()
+        # 【12-14 B89】run 动作返回非 0 的 int → 进程退出码（采集全部失败 / 熔断 = 3、校验未通过 = 4）；
+        # bool 不算（True/False 是各动作自己的返回语义），非 run 动作的 int 也不算。
+        if self.action == 'run' and isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            sys.exit(rc)

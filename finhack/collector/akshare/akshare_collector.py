@@ -188,6 +188,7 @@ class AkshareCollector(BaseCollector):
         self._shares_per_unit: Optional[float] = None            # 成交量单位，探测成功后缓存
         self._adj_parts: List[pd.DataFrame] = []                  # 复权因子先攒着，收尾一次性写（避免并发读改写同一文件）
         self._warned_head_gap = False
+        self.aborted = False                                       # 连续失败熔断中止时置 True（B89：退出码 3）
         self.stats = {'done': 0, 'empty': 0, 'skipped': 0, 'failed': 0, 'adj_rows': 0, 'db_rows': 0}
 
     # ------------------------------------------------------------------ 入口
@@ -212,6 +213,7 @@ class AkshareCollector(BaseCollector):
             self.stats[outcome] += 1                             # 先计数再判熔断：中止那一票也算失败
             if streak >= self.max_consecutive_failures:
                 logger.error('连续 %d 只失败，中止（已完成的保留，重跑会从断点续抓）', streak)
+                self.aborted = True                             # 【B89】命令退出码 3 的依据（CollectorLoader.exit_code）
                 break
             if i % 100 == 0 or i == len(codes):
                 logger.info('进度 %d/%d  %s', i, len(codes), dict(self.stats))
@@ -445,9 +447,28 @@ class AkshareCollector(BaseCollector):
                 n = sum(1 for _ in f) - 1
         except OSError:
             return
-        if n >= 1000:
-            raise SystemExit(
-                f'目标项目已有 {n} 只 {MARKET} 的数据（{path}）。\n'
-                f'akshare 采集器会用免费源数据覆盖同交易日的存量行情，默认拒绝。\n'
-                f'  - 想用免费源补齐/覆盖：加 overwrite=true 重跑\n'
-                f'  - 想干净体验：finhack project create -p <新目录> 后在新项目里运行')
+        if n < 1000:
+            return
+        # 【12-14 B94】列表 ≠ 行情：第一次采集写完全市场列表后失败/被中断，重跑时列表已有几千只、日线一个都没有——
+        # 原来只看列表行数就把这个项目永远拦在外面。护栏改看「有没有行情存量」：timebased 的日文件（每个 = 全市场一天）
+        # + codebased 的每标的文件，不足 1000 就按首次采集放行（提示一句），达到才拦。
+        quotes = self._existing_quote_stock_count(MARKET)
+        if quotes < 1000:
+            logger.warning('目标项目已有 %d 只 %s 的列表、但行情文件只有 %d 个（列表：%s）——多半是上次采集在写列表后中断，'
+                           '按首次采集处理，不触发防覆盖护栏', n, MARKET, quotes, path)
+            return
+        raise SystemExit(
+            f'目标项目已有 {n} 只 {MARKET} 的数据（{quotes} 个行情文件；列表 {path}）。\n'
+            f'akshare 采集器会用免费源数据覆盖同交易日的存量行情，默认拒绝。\n'
+            f'  - 想用免费源补齐/覆盖：加 overwrite=true 重跑\n'
+            f'  - 想干净体验：finhack project create -p <新目录> 后在新项目里运行')
+
+    def _existing_quote_stock_count(self, market: str) -> int:
+        """该市场 1d 已有的行情文件数：timebased 的日文件（不含 .meta）+ codebased 的每标的文件（含 parquet）。"""
+        n = 0
+        for d in (self.timebased_dir(market, '1d'), self.codebased_dir(market, '1d')):
+            if not os.path.isdir(d):
+                continue
+            for _root, _dirs, files in os.walk(d):
+                n += sum(1 for f in files if not f.endswith('.meta'))
+        return n

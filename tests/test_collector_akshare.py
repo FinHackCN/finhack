@@ -393,12 +393,52 @@ class TestGuard:
         pd.DataFrame({'code': [f'{600000 + i}.SH' for i in range(n)], 'name': 'x'}).to_csv(p, index=False)
         return p
 
+    def _seed_quotes(self, root, n=1000, year=2023):
+        """造 n 只标的的存量日线（codebased 每标的一个文件）。"""
+        d = Path(root) / 'data' / 'market' / 'kline' / 'codebased' / 'cn_stock' / '1d' / str(year)
+        d.mkdir(parents=True)
+        for i in range(n):
+            (d / f'{600000 + i}.SH.csv').write_text('code,time,open,high,low,close,volume\n', encoding='utf-8')
+        return d
+
     def test_refuses_to_overwrite_established_dataset(self, tmp_path):
+        """列表 ≥1000 且有行情存量（≥1000 个文件）：拦。"""
         self._seed_list(tmp_path)
+        self._seed_quotes(tmp_path)
         ak = FakeAk()
         with pytest.raises(SystemExit) as ei:
             _run(tmp_path, ak)
-        assert 'overwrite=true' in str(ei.value) and ak.hist_calls == []
+        assert 'overwrite=true' in str(ei.value) and '1000 个行情文件' in str(ei.value) and ak.hist_calls == []
+
+    def test_timebased_day_files_count_as_existing_quotes(self, tmp_path):
+        """tushare 存量走 timebased：日文件（每个 = 全市场一天）也算行情存量；.meta 不算。"""
+        self._seed_list(tmp_path)
+        d = Path(tmp_path) / 'data' / 'market' / 'kline' / 'timebased' / 'cn_stock' / '1d' / '2024' / '01' / '02'
+        d.mkdir(parents=True)
+        for i in range(1000):
+            (d / f'cn_stock_kline_src{i}.csv').write_text('x\n', encoding='utf-8')
+        (d / 'cn_stock_kline_merged.meta').write_text('sources=demo\n', encoding='utf-8')
+        with pytest.raises(SystemExit) as ei:
+            _run(tmp_path, FakeAk())
+        assert '1000 个行情文件' in str(ei.value)
+
+    def test_list_without_quotes_is_not_blocked(self, tmp_path, caplog):
+        """【B94】上次采集中断在写完列表之后：列表 1000 只、日线 0 个 → 放行并提示，而不是永远拦着。"""
+        self._seed_list(tmp_path)
+        with caplog.at_level('WARNING', logger='finhack.collector'):
+            _, ok, _ = _run(tmp_path, FakeAk())
+        assert ok
+        assert any('行情文件只有 0 个' in r.message for r in caplog.records), [r.message for r in caplog.records]
+
+    def test_big_list_with_only_a_few_quotes_is_not_blocked(self, tmp_path, caplog):
+        """列表 1000 只、行情零星几只（limit=5 的试跑留下的）→ 放行并提示。"""
+        self._seed_list(tmp_path)
+        self._seed_quotes(tmp_path, n=5)
+        with caplog.at_level('WARNING', logger='finhack.collector'):
+            _, ok, _ = _run(tmp_path, FakeAk())
+        assert ok
+        assert any('行情文件只有 5 个' in r.message for r in caplog.records)
+
 
     def test_overwrite_flag_lets_through(self, tmp_path):
         self._seed_list(tmp_path)
