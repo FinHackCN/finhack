@@ -222,7 +222,7 @@ print(rule_2024)  # {'settlement_cycle': 'T+1'}
 运行测试验证功能：
 
 ```bash
-cd /mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/us_stock
+cd finhack/trader/backtest/markets/us_stock      # 在仓库根目录下执行
 python test_simple.py
 ```
 

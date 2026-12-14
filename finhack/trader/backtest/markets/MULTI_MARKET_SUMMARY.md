@@ -261,7 +261,7 @@ fee = HKCommissionCalculator.calculate_commission('00700.HK', 1000, 300, 'buy')
 ## 五、文件结构总览
 
 ```
-/mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/
+finhack/trader/backtest/markets/            # 仓库根目录下的相对路径
 ├── base_market.py                           # 基类
 ├── cn_fund/                                 # 中国基金/ETF
 │   ├── __init__.py

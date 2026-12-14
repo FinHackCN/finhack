@@ -221,7 +221,7 @@ A: 2024年5月28日起从T+2改为T+1，与中国相同。
 
 运行完整测试：
 ```bash
-cd /mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/us_stock
+cd finhack/trader/backtest/markets/us_stock      # 在仓库根目录下执行
 python test_simple.py
 ```
 

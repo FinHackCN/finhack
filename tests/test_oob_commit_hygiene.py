@@ -74,6 +74,33 @@ class TestNoAuthorMachinePathsInShippedCode:
         assert bad == [], '模板里还有作者机器路径：%s' % bad
 
 
+class TestDocsCarryNoAuthorPaths:
+    """随包发布的文档（finhack/**/*.md、docs/*.md、README.md）里的示例命令不再写作者机器上的绝对路径
+    （12-14 审计后「只列未改」的那几份 markets 说明文档，用户裁决：不影响功能的顺手修）。"""
+
+    def _md_files(self):
+        out = [os.path.join(ROOT, 'README.md')]
+        for dp, dn, fn in os.walk(os.path.join(ROOT, 'finhack')):
+            dn[:] = [d for d in dn if d not in ('__pycache__', 'static')]
+            out += [os.path.join(dp, f) for f in fn if f.endswith('.md')]
+        docs = os.path.join(ROOT, 'docs')
+        if os.path.isdir(docs):
+            out += [os.path.join(docs, f) for f in os.listdir(docs) if f.endswith('.md')]
+        return sorted(out)
+
+    def test_markdown_docs(self):
+        files = self._md_files()
+        assert len(files) >= 10, files
+        bad = []
+        for p in files:
+            with open(p, encoding='utf-8', errors='ignore') as f:
+                text = f.read()
+            for pre in AUTHOR_PATH_PREFIXES:
+                if pre in text:
+                    bad.append('%s  %s' % (os.path.relpath(p, ROOT), pre))
+        assert bad == [], '文档里还有作者机器上的绝对路径：%s' % bad
+
+
 class TestLeanSourceLocation:
     """Lean 是外部引擎：源码位置取 FINHACK_LEAN_SRC，否则 ~/Lean；找不到就明确报错。"""
 

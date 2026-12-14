@@ -182,7 +182,7 @@ print(f"最小交易单位: {lot_size} 股")
 运行独立测试：
 
 ```bash
-cd /mnt/ssd2/finhack-dev/finhack/finhack/trader/backtest/markets/hk_stock
+cd finhack/trader/backtest/markets/hk_stock      # 在仓库根目录下执行
 python test_hk_standalone.py
 ```
 
