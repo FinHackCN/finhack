@@ -91,12 +91,19 @@ finhack factor init market=cn_stock
 finhack factor run market=cn_stock task_list=alpha101
 
 # 5) 训练一个模型（lightgbm；模型 → data/models/，预测 → data/preds/，训练记录 → MySQL）
+#    end_date 是「训练 + 验证」的终点；预测段 = [end_date, end_date + 3 年)，也就是 end_date 之后三年每天都有一列预测值。
+#    预测段要有因子才算得出来：第 3、4 步的 end_date 要覆盖到预测段的终点（缺了会把训练期末的值一路填到底——日志会告警）。
+#    只想要某个日期之前的预测，就把 end_date 提前到那个日期之前。训练完成时控制台会打出 model_id。
 finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
     start_date=20230101 valid_date=20231001 end_date=20240331 \
     loss=l2 matrix_list=alpha101_001,alpha101_002,alpha101_003 device=cpu
 
-# 6) 回测（模板自带冒烟策略 buyhold；结果 → data/reports/）
-finhack trader run --vendor=backtest
+# 6) 用刚训练的模型回测：把 model_id 传给回测，策略里按 model_id 取预测（见下面「用模型回测」）
+finhack trader run --vendor=backtest strategy=ml_topn model_id=<第 5 步打出的 model_id> \
+    start_time=2024-04-01 end_time=2024-12-31 universe=600036.SH,000001.SZ,600519.SH,000858.SZ,601318.SH
+
+#    不用模型的冒烟回测（模板自带 buyhold 策略；结果 → data/reports/）
+#    finhack trader run --vendor=backtest
 
 # 7) 模拟盘（不对接任何交易网关、不下单；委托 / 成交 / 快照 → data/paper/{run_id}/）
 finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=buyhold \
@@ -106,11 +113,68 @@ finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=buy
 finhack server run port=5055                       # 浏览器打开 http://localhost:5055/dashboard
 ```
 
+### 用模型回测
+
+训练产物是「预测」而不是「买卖信号」：`trainer run` 把每一天、每只标的的预测值存成因子 `pred_{model_id}`（`data/preds/`），
+回测策略在 `context['settings']['model_id']` 拿到 model_id，再用 `trainer.getPredData` 取一段预测、自己决定买卖规则。
+最小可用策略（存成 `strategies/cn_stock/ml_topn.py`，每个交易日 09:35 买预测值最高的 5 只、持有 5 个交易日）：
+
+```python
+from finhack.trainer.trainer import trainer
+
+class MlTopNStrategy:
+    def __init__(self, config=None):
+        self.event_handlers = {}
+        config = config or {}
+        self.top_n = int(config.get('top_n', 5))
+        self.hold_days = int(config.get('hold_days', 5))
+        # 只对这些标的取行情 / 下单（在 args.conf [trader] universe=600036.SH,000001.SZ 或命令行 universe=... 传进来）；
+        # 留空 = 不限制（全市场都会预加载行情，数据多时很慢）
+        self.universe = list(config.get('universe', []))
+        self.bars_held = 0
+
+    def initialize(self, context):
+        self.model_id = context['settings'].get('model_id', '')
+        self.run_daily(self.rebalance, time="09:35")
+
+    def rebalance(self, context):
+        self.bars_held += 1
+        if self.bars_held % self.hold_days and self.bars_held > 1:
+            return
+        today = context['current_dt'].strftime('%Y-%m-%d')
+        preds = trainer.getPredData(context['settings'].get('market', 'cn_stock'), context['settings'].get('freq', '1d'),
+                                    self.model_id, today, today)        # 当天截面：index=time,code；列 pred_<model_id>
+        if preds is None or preds.empty:
+            return
+        col = [c for c in preds.columns if c.startswith('pred_')][-1]
+        latest = preds.groupby(level='code')[col].last().sort_values(ascending=False)
+        targets = list(latest.index[:self.top_n])
+        held = set(context.get('positions', {}).keys())
+        for code in list(held - set(targets)):          # 不在目标里的卖掉
+            self.order_sell(context, code, context['positions'][code]['volume'])
+        to_buy = [t for t in targets if t not in held]
+        if not to_buy:
+            return
+        cash_each = context['account']['cash_available'] / len(to_buy)
+        quotes = self.data_center.get_quotes(to_buy, freq=context['settings'].get('freq', '1d'),
+                                             time=context['current_dt'], fields=['close'])       # index=code，列 close
+        for code in to_buy:
+            price = float(quotes.loc[code, 'close'])
+            lots = int(cash_each / price / 100) if price > 0 else 0            # A 股 100 股一手
+            if lots > 0:
+                self.order_buy(context, code, lots * 100)
+
+__strategy__ = MlTopNStrategy
+```
+
+策略里用到的 `context` 字段（`settings` / `current_dt` / `positions` / `account` / `quotes`）与下单函数（`order_buy` / `order_sell`）
+见 [docs/回测引擎.md](docs/回测引擎.md)。`finhack trader run ... model_id=... top_n=10 universe=600036.SH,000001.SZ` 可以直接覆盖 `config` 里的参数。
+
 几件上手的头一个小时就会遇到的事：
 
 - **先小范围试**。`limit=50`（采集）、`codes=600036.SH,000001.SZ`（`factor init` / `factor run`，只算这两只）、`start_date` / `end_date`（圈一小段日期）——参数都可以直接跟在命令后面，写法 `key=value`、`--key=value`、`--key value` 三种等价，优先级高于配置文件。
 - **训练用的标的太少时，IC 会显示 `0 个交易日`**。评分只对「同一天截面不少于 10 只」的交易日计算，两三只标的试跑出不来分数是正常的，模型和预测都已经生成（换成几十只标的就有分数）。
-- **命令行与 dashboard 的默认基准不同**：命令行回测默认 `000001.SH`（`data/config/args.conf` 的 `[trader] benchmark`），dashboard 默认 `000300.SH`。两边对比同一个策略时先把基准改成一样。
+- **基准**：命令行与 dashboard 的默认基准都取 `MARKET_CONFIG`（cn_stock 是 `000300.SH`，其它市场见 `finhack/library/market_context.py`）；要换就在 `data/config/args.conf` 的 `[trader]` 写 `benchmark=<代码>`，或在 dashboard 的回测页里选。基准行情没入库时绩效里不算基准收益 / 跟踪误差 / 信息比率（日志会说）。
 - **缺东西时命令会直说**。缺前置数据（比如没跑 `factor init` 就 `trainer run`）、缺服务（MySQL / Redis 没起），命令会打印「缺什么、怎么办」并非零退出，不会静默产出空结果。
 - 采集器第二次写同一天的数据时是「先删当天、再追加」；删没执行就不写这一天（不会出现同一天两份）。
 
