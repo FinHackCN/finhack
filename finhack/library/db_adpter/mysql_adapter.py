@@ -139,12 +139,16 @@ class MySQLAdapter(DbAdapter):
     
     @dbMonitor
     def select_to_df(self, sql: str) -> pd.DataFrame:
-        """执行SQL查询，返回DataFrame"""
+        """执行SQL查询，返回DataFrame；没有行时也带回列名（与 SQLite / DuckDB 适配器一致）"""
         db, cursor = self.get_connection()
         try:
             cursor.execute(sql)
             results = cursor.fetchall()
-            results = pd.DataFrame(list(results))
+            if len(results) > 0:
+                results = pd.DataFrame(list(results))
+            else:
+                # 原来空结果是一张没有任何列的空表：调用方按列名取值会 KeyError，「没查到」和「列写错了」更难分辨
+                results = pd.DataFrame(columns=[d[0] for d in (cursor.description or [])])
         except Exception as e:
             Log.logger.error(f"MySQL查询错误: {str(e)}\nSQL: {sql}")
             results = pd.DataFrame()
@@ -154,11 +158,11 @@ class MySQLAdapter(DbAdapter):
     
     @dbMonitor
     def select(self, sql: str) -> List[Dict[str, Any]]:
-        """执行SQL查询，返回结果集"""
+        """执行SQL查询，返回结果集（字典列表）"""
         db, cursor = self.get_connection()
         try:
             cursor.execute(sql)
-            results = cursor.fetchall()
+            results = list(cursor.fetchall())      # pymysql 给的是元组，对外统一成列表（与 SQLite / DuckDB 适配器一致）
         except Exception as e:
             Log.logger.error(f"MySQL查询错误: {str(e)}\nSQL: {sql}")
             results = []
@@ -169,11 +173,24 @@ class MySQLAdapter(DbAdapter):
     
     @dbMonitor
     def select_one(self, sql: str) -> Optional[Dict[str, Any]]:
-        """执行SQL查询，返回单条结果"""
-        results = self.select_to_df(sql)
-        if len(results) > 0:
-            return results.iloc[0:1]
-        return pd.DataFrame()
+        """执行SQL查询，返回第一行（字典）；没有行返回 None——与 SQLite / DuckDB 适配器一致。
+
+        原来返回的是「一行的 DataFrame」（经 select_to_df）。调用方都按字典用：finhack check 的 default_check
+        写的是 result.get('cnt') / range_result.get('min_date')，db_analyzer 的 DatabaseAnalyzer 写的是
+        result['count']——采集库配成 MySQL 时记录数 / 日期范围静默取不到，表分析拿到的是 Series。
+        只取第一行，不把整个结果集读进内存；出错记 ERROR 并返回 None（select_* 一族的约定：不向调用方抛）。
+        """
+        db, cursor = self.get_connection()
+        try:
+            cursor.execute(sql)
+            row = cursor.fetchone()
+        except Exception as e:
+            Log.logger.error(f"MySQL查询错误: {str(e)}\nSQL: {sql}")
+            row = None
+        finally:
+            cursor.close()
+            db.close()
+        return dict(row) if row is not None else None
     
     def to_sql(self, df: pd.DataFrame, table_name: str, if_exists='append', **kwargs) -> int:
         """将DataFrame写入数据库"""
@@ -372,11 +389,12 @@ class MySQLAdapter(DbAdapter):
         return self.exec_sql(sql) is True
     
     def table_exists(self, table_name: str) -> bool:
-        """检查表是否存在"""
+        """检查表是否存在（只看 db.conf 里配置的那个库：原来不带 table_schema 条件，别的库里有同名表也会算「存在」）"""
         try:
             engine = self.get_engine()
             with engine.connect() as connection:
-                query = f"SELECT 1 FROM information_schema.tables WHERE table_name = '{table_name}'"
+                query = ("SELECT 1 FROM information_schema.tables "
+                         f"WHERE table_schema = DATABASE() AND table_name = '{table_name}'")
                 result = connection.execute(text(query)).fetchone()
                 return result is not None
         except Exception as e:
