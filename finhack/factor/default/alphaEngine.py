@@ -1005,6 +1005,7 @@ class alphaEngine():
             Log.logger.info(f"时间范围拆分为 {len(time_ranges)} 个区间: {time_ranges}")
 
             all_results = []  # 收集各时间区间的计算结果，用于跨区间合并
+            skipped_ranges = 0   # 【B131】「已存在 / 已不旧于依赖字段」而跳过的区间数：这是没事可做，不是失败
 
             # 遍历时间区间
             for i, (range_start, range_end) in enumerate(time_ranges):
@@ -1028,11 +1029,13 @@ class alphaEngine():
                         
                     if should_skip:
                         Log.logger.info(f"时间区间 {range_start} - {range_end} 的Alpha因子已存在，跳过计算")
+                        skipped_ranges += 1
                         continue
                 elif (not factorManager.skipDisabled()
                       and factorManager.factorFilesUpToDate([alpha_name], [s.replace('$', '', 1) for s in col_list],
                                                             market, freq, range_start, range_end, code_list=code_list)):
                     Log.logger.info(f"时间区间 {range_start} - {range_end} 的Alpha因子 {alpha_name} 已不旧于依赖字段，跳过计算")
+                    skipped_ranges += 1
                     continue
                     
                 # 加载该时间区间的依赖字段数据
@@ -1286,7 +1289,14 @@ class alphaEngine():
                 final_result = pd.concat(all_results)
                 Log.logger.info(f"Alpha因子 {alpha_name} 全部区间完成: {len(all_results)} 个区间, 合并后数据量: {len(final_result)}, 总耗时: {computation_time:.2f} 秒")
                 return {"name": alpha_name, "status": "ok", "result": final_result}
+            elif skipped_ranges and skipped_ranges == len(time_ranges):
+                # 【B131】每个区间都是「已是最新」被跳过的：没有可算的东西。原来落到下面的 empty（所有区间均无有效结果），
+                # 被 summarize_alpha 当成失败——输入没有变化的那天（周末 / 节假日 / 当天第二次运行）公式清单全是「失败」，
+                # 命令行退出码 3、还提示「检查基础字段是否已入库」。
+                Log.logger.info(f"Alpha因子 {alpha_name} 的 {len(time_ranges)} 个区间都已是最新，无需重算（FINHACK_FACTOR_FORCE=1 可强制），总耗时: {computation_time:.2f} 秒")
+                return {"name": alpha_name, "status": "skipped", "result": pd.DataFrame()}
             else:
+                # status 契约（2026-11-01 起）：ok=有结果 / empty=算过但全部区间无有效结果 / error=异常 / skipped=已是最新没算
                 Log.logger.warning(f"Alpha因子 {alpha_name} 所有区间均无有效结果, 总耗时: {computation_time:.2f} 秒")
                 return {"name": alpha_name, "status": "empty", "result": pd.DataFrame(), "error": last_error}
 

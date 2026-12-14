@@ -319,24 +319,35 @@ def classify_alpha_error(err):
 
 
 def summarize_alpha(results, alpha_list, limit=12):
-    """把 computeAlphaBatch 的返回值汇总成一段话（stderr）；返回 (ok, 失败清单[(名字, 类别)])。"""
+    """把 computeAlphaBatch 的返回值汇总成一段话（stderr）；返回 (退出码, 失败清单[(名字, 类别)])。
+
+    status：ok=算出了结果 / skipped=库里的结果已是最新、这次没算（B131）/ empty、error=失败。
+    退出码：有成功或「已是最新」就是 0；一条成功的都没有（全失败）才是 3。"""
     items = [r for r in (results or []) if isinstance(r, dict)]
     if not items:
         return 0, []
     ok = [r for r in items if r.get('status') == 'ok']
-    bad = [(str(r.get('name', '?')), classify_alpha_error(r.get('error'))) for r in items if r.get('status') != 'ok']
+    # 【B131 2026-12-15】B59 的「已不旧于依赖字段，跳过计算」原来落到 status=empty，在这里被算成失败：
+    # 输入没有变化的那天（周末 / 节假日 / 当天第二次运行）公式清单全是「失败」，退出码 3，还提示去 factor init。
+    skipped = [r for r in items if r.get('status') == 'skipped']
+    bad = [(str(r.get('name', '?')), classify_alpha_error(r.get('error'))) for r in items
+           if r.get('status') not in ('ok', 'skipped')]
+    skip_part = f"、已是最新跳过 {len(skipped)}" if skipped else ''
     if bad:
         by = {}
         for name, kind in bad:
             by.setdefault(kind, []).append(name)
-        print(f"【finhack】alpha 公式 {len(items)} 条：成功 {len(ok)}、失败 {len(bad)}（失败清单按原因归类，各原因最多列 {limit} 条）：",
+        print(f"【finhack】alpha 公式 {len(items)} 条：成功 {len(ok)}{skip_part}、失败 {len(bad)}（失败清单按原因归类，各原因最多列 {limit} 条）：",
               file=sys.stderr, flush=True)
         for kind, names in sorted(by.items(), key=lambda kv: -len(kv[1])):
             print(f"  - {kind}：{len(names)} 条  {', '.join(names[:limit])}{'…' if len(names) > limit else ''}",
                   file=sys.stderr, flush=True)
-        if not ok:
+        if not ok and not skipped:
             print("  全部失败：检查基础字段是否已入库（finhack factor init）与公式；退出码 3", file=sys.stderr, flush=True)
-    return (0 if ok else 3), bad
+    elif skipped and not ok:
+        print(f"【finhack】alpha 公式 {len(items)} 条都已是最新（库里的结果不旧于依赖字段），这次没有重算；"
+              f"要强制重算设 FINHACK_FACTOR_FORCE=1。", file=sys.stderr, flush=True)
+    return (0 if (ok or skipped) else 3), bad
 
 
 class taskRunner:
