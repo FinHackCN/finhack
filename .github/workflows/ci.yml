@@ -116,15 +116,17 @@ jobs:
         run: |
           set -euo pipefail
           # 【12-15 CI #8】逐条执行并记 rc（macOS 上一次「命令组」零输出退出 1，看不出是哪条）；-X faulthandler 让原生崩溃也留栈
-          FH="python -X faulthandler -m finhack.core.command.finhack"
+          export PYTHONFAULTHANDLER=1                     # 原生崩溃也留栈（不改命令行：CI #9 的 -X 写法在 macOS / Windows 上 --version 零输出退出，先排除它）
+          FH="python -m finhack.core.command.finhack"
           LOG="$RUNNER_TEMP/ci_5_cli.log"
+          # 每条命令单独 set +e 跑并记 rc：命令组里一条失败就中止的话后面没有 rc 行，看不出是哪条
           {
-            echo "== --version"; $FH --version; echo "rc=$?"
-            echo "== -h";        $FH -h > /dev/null; echo "rc=$?"
-            echo "== project create"; $FH project create -p "$RUNNER_TEMP/smoke_project"; echo "rc=$?"
-          } > "$LOG" 2>&1 || true
-          # 上面三条任何一条 rc 非 0 → 这一步失败（set -e 不管命令组里的单条，所以单独判）
-          if grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
+            echo "== --version"; set +e; $FH --version; echo "rc=$?"; set -e
+            echo "== -h";        set +e; $FH -h > /dev/null; echo "rc=$?"; set -e
+            echo "== project create"; set +e; $FH project create -p "$RUNNER_TEMP/smoke_project"; echo "rc=$?"; set -e
+          } > "$LOG" 2>&1
+          # 三条都要有 rc 行且都为 0
+          if [ "$(grep -c '^rc=' "$LOG")" -ne 3 ] || grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
           # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
           # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
           cd "$RUNNER_TEMP/smoke_project"
@@ -143,12 +145,18 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
       - name: 失败现场写成注释（各步日志的尾部；注释公开可读，不登录也能看到是哪一步、报了什么）
         if: failure()
-        # 每个步骤最多保留 10 条注释：所以每个日志合成一条（%0A 换行），而不是一行一条（CI #7 只留下了前 10 行）
+        # 每个步骤最多保留 10 条注释：ci_5_cli.log 的最后 9 行一行一条（CI #8 用这个方式能看到多行；CI #9 合成一条
+        # 在 macOS / Windows 上只显示了第一行），其余日志每个一条（%0A 换行）
         run: |
           for f in "$RUNNER_TEMP"/ci_*.log; do
             [ -f "$f" ] || continue
-            body=$(tail -n 40 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
-            printf '::error title=冒烟失败现场 %s::%s\n' "$(basename "$f")" "$body"
+            b=$(basename "$f")
+            if [ "$b" = "ci_5_cli.log" ]; then
+              tail -n 9 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed 's/^/::error title=冒烟失败现场 ci_5_cli.log（最后 9 行）::/'
+            else
+              body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+              printf '::error title=冒烟失败现场 %s::%s\n' "$b" "$body"
+            fi
           done
           true
       - name: 上传测试日志
