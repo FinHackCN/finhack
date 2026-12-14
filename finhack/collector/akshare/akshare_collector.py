@@ -47,6 +47,7 @@ import datetime as dt
 import glob
 import logging
 import os
+import re
 import time
 from typing import List, Optional, Sequence, Tuple
 
@@ -464,11 +465,31 @@ class AkshareCollector(BaseCollector):
             f'  - 想干净体验：finhack project create -p <新目录> 后在新项目里运行')
 
     def _existing_quote_stock_count(self, market: str) -> int:
-        """该市场 1d 已有的行情文件数：timebased 的日文件（不含 .meta）+ codebased 的每标的文件（含 parquet）。"""
+        """该市场 1d 已有的行情存量：timebased 的日文件（不含 .meta，每个 = 全市场一天）+ codebased 的每标的文件
+        （csv / parquet 各算 1）+ codebased 顶层的年分片 {年}.parquet（一个文件 = 全市场一年，按 parquet 元数据的行数计）。
+        【v15 复核修正 2026-12-15】只数文件数时，「kline cache / build_codebased_parquet 产物只有十几个年分片、
+        per-code csv 已清」的项目会被当成没有行情而放行——护栏对这种布局失效；年分片按行数计后同样会拦。"""
         n = 0
-        for d in (self.timebased_dir(market, '1d'), self.codebased_dir(market, '1d')):
+        cb = self.codebased_dir(market, '1d')
+        for d in (self.timebased_dir(market, '1d'), cb):
             if not os.path.isdir(d):
                 continue
-            for _root, _dirs, files in os.walk(d):
-                n += sum(1 for f in files if not f.endswith('.meta'))
+            for root, _dirs, files in os.walk(d):
+                for f in files:
+                    if f.endswith('.meta'):
+                        continue
+                    p = os.path.join(root, f)
+                    if root == cb and f.endswith('.parquet') and re.fullmatch(r'\d{4}\.parquet', f):
+                        n += self._parquet_rows(p)
+                    else:
+                        n += 1
         return n
+
+    @staticmethod
+    def _parquet_rows(path: str) -> int:
+        """年分片的行数（≈ 标的×交易日）；读不了元数据按 1000 计（宁可多拦，不让免费源覆盖存量）。"""
+        try:
+            import pyarrow.parquet as pq
+            return int(pq.ParquetFile(path).metadata.num_rows)
+        except Exception:
+            return 1000

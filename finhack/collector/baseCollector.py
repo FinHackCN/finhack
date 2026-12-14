@@ -454,6 +454,24 @@ class BaseCollector:
         """`finhack collector save --vendor=x`：数据已直接落 CSV，这里的 save 即重建 parquet 缓存（参数透传 build_cache）。"""
         return self.build_cache(*args, **kwargs)
 
+    @staticmethod
+    def _trade_date_is_text(table: str, db: str) -> bool:
+        """表里 trade_date 现有值是不是字符串（'YYYYMMDD'）。是 → 比较 / 删除直接写 trade_date IN (…)（能走 trade_date 索引）；
+        不是（如 DuckDB 把日期存成 DATE）→ 退回 CAST(trade_date AS VARCHAR) IN (…)（口径正确但全表扫描）。
+        【v15 复核修正 2026-12-15】CAST 写法在 SQLite 上让索引失效：生产 astock_price_daily 1,773 万行上一次删除 / 核对各全表扫描约 1 秒。
+        空表 / 查不了按文本处理（采集器写入的 trade_date 都是 'YYYYMMDD' 字符串）。"""
+        from finhack.library.db import DB
+        try:
+            row = DB.select_one(f"SELECT trade_date AS d FROM {table} LIMIT 1", db)
+        except Exception:
+            return True
+        v = None
+        if isinstance(row, dict):
+            v = row.get('d')
+        elif isinstance(row, (list, tuple)) and row:
+            v = row[0]
+        return v is None or isinstance(v, str)
+
     def write_db(self, df: pd.DataFrame, table: str = 'astock_price_daily', db: str = 'tushare',
                  unit: Optional[UnitSpec] = None) -> int:
         """「直接写库」路径：把日线写进项目 db.conf 里 `[db]` 配置的库（新项目默认是 SQLite 单文件 data/db/tushare.sqlite）。
@@ -490,6 +508,15 @@ class BaseCollector:
             raise ValueError('write_db 需要库口径列（ts_code/trade_date/vol/amount）或 canonical 8 列'
                              f'（time/code/open/high/low/close/volume/amount），收到 {sorted(cols)}')
         rows = rows.drop_duplicates(subset=['ts_code', 'trade_date'], keep='last')
+        # 【v15 复核修正 2026-12-15】trade_date 在表里是文本（'YYYYMMDD'）时直接写 trade_date IN (…)——能走 trade_date 索引；
+        # 原来 CAST(trade_date AS VARCHAR) IN (…) 让索引失效，生产 1,773 万行的 astock_price_daily 上每次删除与核对
+        # 各全表扫描约 1 秒（逐票写入时每票多 2 秒）。列不是文本（DuckDB 存成 DATE 等）才退回 CAST 写法。
+        _as_text = BaseCollector._trade_date_is_text(table, db)
+
+        def _day_pred(days):
+            vals = ','.join(repr(d) for d in days)
+            return f"trade_date IN ({vals})" if _as_text else f"CAST(trade_date AS VARCHAR) IN ({vals})"
+
         if DB.table_exists(table, db):                                    # 首次写入时表还不存在
             # 幂等：按「票 × 交易日」精确删旧行。只按日期删会在逐票写入时把前面票的同日数据一并删掉
             #（采集器是一只票一次调用）——只按日期删过，库里就只剩最后一只票。
@@ -498,8 +525,7 @@ class BaseCollector:
             for ts_code, grp in rows.groupby('ts_code', sort=False):
                 days = sorted(set(grp['trade_date'].astype(str)))
                 if days:
-                    ok = DB.delete_strictly(f"DELETE FROM {table} WHERE ts_code = {ts_code!r} AND "
-                                            f"CAST(trade_date AS VARCHAR) IN ({','.join(repr(d) for d in days)})",
+                    ok = DB.delete_strictly(f"DELETE FROM {table} WHERE ts_code = {ts_code!r} AND {_day_pred(days)}",
                                             db, what=f"write_db {table} {ts_code}", retries=2, wait_seconds=10)
                     if not ok:
                         raise RuntimeError(f'write_db: {ts_code} 在 {days[0]}~{days[-1]} 的旧行没删掉，这一票不写入（避免同日两份）')
@@ -510,7 +536,7 @@ class BaseCollector:
             for ts_code, grp in rows.groupby('ts_code', sort=False):
                 days = sorted(set(grp['trade_date'].astype(str)))
                 got = DB.count_rows(f"SELECT COUNT(*) AS n FROM {table} WHERE ts_code = {ts_code!r} AND "
-                                    f"CAST(trade_date AS VARCHAR) IN ({','.join(repr(d) for d in days)})", db)
+                                    f"{_day_pred(days)}", db)
                 checks.append((ts_code, len(grp), got))
             bad = [(c, want, got) for c, want, got in checks if got is not None and got != want]
             if bad:

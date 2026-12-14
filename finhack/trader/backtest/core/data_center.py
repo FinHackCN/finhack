@@ -2468,16 +2468,26 @@ class DataCenter:
                     # 都判一次「滞后」并重载——重载后 tmax 不变（那几天本来就没有数据），cn_stock 2024Q1 一次回测重载 37 次。
                     # 按 cache_key 记下触发时的 (tmax 日期, query_end 日期)：下次遇到同样一对 = 重载没带来新数据 → 已核实，不再重载；
                     # tmax 或 query_end 任一变化才允许再触发。
+                    # 【v15 复核修正 2026-12-15】「已核实」不能在触发时就记：触发只是 return None，真正的重载在调用方做，
+                    # 数据源瞬断抛异常时缓存对象没被替换——原来这次也算「已核实」，(tmax, query_end) 不变就永远不再自愈
+                    # （月末窗口一直读不到新补的 bar）。现在触发时记下当时的缓存对象，下次查询看到同一对签名且缓存对象
+                    # 已被替换（重载确实完成过）才标记已核实；对象没换 = 重载没完成 → 仍按「每回测日最多一次」重试。
                     _sig = (str(pd.Timestamp(_tmax).date()), str(pd.Timestamp(query_end).date()))
                     if not hasattr(self, '_cache_heal_verified'):
                         self._cache_heal_verified = {}
+                        self._cache_heal_pending = {}
+                    _pend = self._cache_heal_pending.get(cache_key)
+                    if _pend is not None and _pend[0] == _sig and self.kline_cache.get(cache_key) is not _pend[1]:
+                        self._cache_heal_verified[cache_key] = _sig          # 上次触发的重载已完成：这一对签名才算核实
+                        self._cache_heal_pending.pop(cache_key, None)
                     if self._cache_heal_verified.get(cache_key) == _sig:
                         pass   # 已核实：这个窗口尾部确实没有更多数据（非交易日 / 停牌），直接命中
                     elif self._cache_heal_log.get(cache_key) == _today:
                         pass   # 今日已自愈，缓存已是当前可见最新，直接命中
                     else:
                         self._cache_heal_log[cache_key] = _today
-                        self._cache_heal_verified[cache_key] = _sig
+                        self._cache_heal_pending[cache_key] = (_sig, cached_df)
+                        self._cache_heal_verified.pop(cache_key, None)
                         logger.info(f"[缓存自愈] {cache_key} 快照滞后(tmax={_tmax} < "
                                     f"query_end~{query_end})，触发重载合并")
                         return None
