@@ -143,20 +143,26 @@ jobs:
       - name: 全量测试（跨平台观察项：已知有测试依赖 POSIX 专有接口，失败不影响本 job 的结论）
         continue-on-error: true
         run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
-      - name: 失败现场写成注释（各步日志的尾部；注释公开可读，不登录也能看到是哪一步、报了什么）
+      - name: 失败现场写成注释（最重要的先发；注释公开可读，不登录也能看到是哪一步、报了什么）
         if: failure()
-        # 每个步骤最多保留 10 条注释：ci_5_cli.log 的最后 9 行一行一条（CI #8 用这个方式能看到多行；CI #9 合成一条
-        # 在 macOS / Windows 上只显示了第一行），其余日志每个一条（%0A 换行）
+        # 【12-15 CI #10】一个 job 的失败级注释最多留 10 条（含 runner 自己那条「Process completed」）。原来按文件名顺序发、
+        # ci_5_cli.log 排最后又按旧到新发，它最新的 3 行（factor run 的 rc 行）正好被挤掉——macOS 败在哪一行看不见。
+        # 现在：① ci_5 的关键行（rc= / Traceback / Error / 失败）合成一条最先发；② ci_5 最后 5 行一行一条、最新在前；
+        #      ③ 其余日志只有非空才发、各一条，pip 自升级那条不发。合计不超过 9 条。
+        # macOS 自带的 bash 3.2 / BSD 工具：不用 tail -r、tac、{1..3}（倒序用 sed '1!G;h;$!d'）。
         run: |
-          for f in "$RUNNER_TEMP"/ci_*.log; do
+          F5="$RUNNER_TEMP/ci_5_cli.log"
+          if [ -f "$F5" ]; then
+            key=$(grep -n -E '(^|[^a-zA-Z])rc=|Traceback|Error|Fatal|Segmentation|Exception|失败' "$F5" | tail -n 6 | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            if [ -n "$key" ]; then printf '::error title=冒烟失败现场 ci_5_cli.log（关键行）::%s\n' "$key"; fi
+            rev=$(tail -n 5 "$F5" | cut -c1-300 | sed 's/%/%25/g' | sed '1!G;h;$!d' | sed '/^[[:space:]]*$/d')
+            if [ -n "$rev" ]; then printf '%s\n' "$rev" | sed 's/^/::error title=冒烟失败现场 ci_5_cli.log（最后 5 行，最新在前）::/'; fi
+          fi
+          for b in ci_6_import_inside.log ci_4_import_outside.log ci_2_install.log; do
+            f="$RUNNER_TEMP/$b"
             [ -f "$f" ] || continue
-            b=$(basename "$f")
-            if [ "$b" = "ci_5_cli.log" ]; then
-              tail -n 9 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed 's/^/::error title=冒烟失败现场 ci_5_cli.log（最后 9 行）::/'
-            else
-              body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
-              printf '::error title=冒烟失败现场 %s::%s\n' "$b" "$body"
-            fi
+            body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            if [ -n "$body" ]; then printf '::error title=冒烟失败现场 %s::%s\n' "$b" "$body"; fi
           done
           true
       - name: 上传测试日志
