@@ -92,11 +92,11 @@ class TestSetup:
         monkeypatch.setattr(setuptools, 'setup', lambda **kw: captured.update(kw))
         runpy.run_path(os.path.join(ROOT, 'setup.py'), run_name='__main__')
         reqs = {r.lower() for r in captured['install_requires']}
-        assert {'duckdb==1.3.2', 'quantstats==0.0.76', 'yfinance==0.2.65'} <= reqs
+        assert {'duckdb==1.3.2', 'quantstats==0.0.76', 'yfinance==0.2.65', 'ta-lib==0.8.4'} <= reqs
         left = sorted(r for r in reqs if '==' not in r)
-        assert left == ['ta-lib>=0.6.6'], left      # 唯一还留着区间的：钉哪个版本待定，别的都必须是精确版本
+        assert left == [], left                      # install_requires 里没有区间依赖了（ta-lib 2026-12-14 钉到 0.8.4）
         req_in = _read(os.path.join(ROOT, 'requirements.in'))
-        for pin in ('QuantStats==0.0.76', 'yfinance==0.2.65', 'duckdb==1.3.2'):
+        for pin in ('QuantStats==0.0.76', 'yfinance==0.2.65', 'duckdb==1.3.2', 'TA-Lib==0.8.4'):
             assert re.search(rf'^{re.escape(pin)}\s*$', req_in, re.M), pin     # 源头也钉住，下次 pip-compile 不会丢
 
 

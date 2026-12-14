@@ -1,10 +1,8 @@
 # FinHack® 炼金术
 
-> **当前状态（2026-12-14）**：`new` 分支是主线，持续修复中。最近一次在全新的机器环境里按本页实测（Ubuntu）：
-> 安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（950 例全绿）；从新建项目到 Web 界面的全流程在 Python 3.13 走了一遍。
->
-> **如果你在 GitHub 上看到的默认分支是 `main`**：那边是 2023 年的旧版本，不再维护。本页说明的代码在 `new` 分支，
-> 克隆时请带上分支名：`git clone -b new https://github.com/FinHackCN/finhack.git`。
+> **当前状态（2026-12-14）**：持续修复中。最近一次在全新的机器环境里按本页实测（Ubuntu）：
+> 安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍；从新建项目到 Web 界面的全流程在 Python 3.13 走了一遍。
+> 2025-04 之前的旧主线保留在标签 `legacy-main-20250402`。
 
 ## 项目介绍
 
@@ -54,7 +52,7 @@
 ## 安装（从源码）
 
 ```bash
-git clone -b new https://github.com/FinHackCN/finhack.git && cd finhack
+git clone https://github.com/FinHackCN/finhack.git && cd finhack
 
 # 1) 建环境并安装（conda 或 venv 任选其一）
 conda create -n finhack python=3.12 -y && conda activate finhack      # 或: python3.12 -m venv .venv && source .venv/bin/activate
@@ -69,7 +67,7 @@ pip install -e ".[akshare]"            # 另有 yfinance / baostock，或 ".[dat
 bash script/docker.sh                  # 需要本机有 docker；用自建的 MySQL / Redis 就跳过，建完项目后改 db.conf
 ```
 
-安装做了什么：按 `requirements.txt` 的**精确锁定版本**装 120 个左右的包（`duckdb`、`QuantStats`、`yfinance` 等与长期运行的生产环境一致）；`TA-Lib` 用的是 PyPI 的预编译 wheel，不需要另装 C 库；源码以可编辑方式装进环境，`finhack` 命令随之可用。
+安装做了什么：按 `requirements.txt` 的**精确锁定版本**装 120 个左右的包（`duckdb`、`QuantStats`、`yfinance` 等与长期运行的生产环境一致）；技术指标库 `TA-Lib==0.8.4` 用的是 PyPI 的预编译 wheel（自带 C 库，Linux / macOS / Windows、Python 3.10 ～ 3.15 都有包），不需要另装；源码以可编辑方式装进环境，`finhack` 命令随之可用。
 
 ## 十分钟跑通全流程
 
@@ -238,7 +236,8 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 ## 常见问题
 
 - **`finhack` 命令找不到**：环境没激活，或者没在仓库目录下执行 `pip install -e .`。
-- **`TA-Lib` 装不上**：用的是 PyPI 的预编译 wheel，不需要另装 C 库；装不上多半是 Python 版本不在 3.11 ～ 3.13 里。
+- **`TA-Lib` 装不上**：锁的是 0.8.4，用的是 PyPI 的预编译 wheel，不需要另装 C 库；装不上多半是 Python 版本不在 3.11 ～ 3.13 里。
+- **技术指标的值和以前（TA-Lib 0.6.x）或别的软件对不上**：库从 0.6 升到 0.8 后有五处是算法层面变了，不是算错——`MFI` 的取值、`MAXINDEX` / `MININDEX` / `MINMAXINDEX` 在窗口里最高 / 最低价出现多次时取后出现的那一次（以前取先出现的）、`STOCHRSI` 在 RSI 一段恒定（%K 分母为 0）的那一根给 0（以前给 100）、全平输入上的 `RSI` 给 50（以前给 0）；其余指标只有浮点末位差（相对量级 1e-10 以内）。`APO` / `PPO` 在模板里显式用 SMA，库默认值变成 EMA 不影响它。另外：喂给指标的行情不能带 NaN——输入里一旦有 NaN，`RSI` 从那一根起恒为 50、`CMO` / `STOCHRSI` 恒为 0（看起来像正常值，其实不是），`EMA` / `MACD` / `MFI` 之后全是 NaN，`ADX` / `ATR` / `BETA` / `CORREL` 要等窗口滑过去才恢复（0.6.x 则是 RSI / ADX / CMO / BETA / CORREL / MFI 从那一根起全是 NaN）。
 - **`pip install` 提示 Python 版本不符**：见上面「环境要求」——3.10 及以下、3.14 都不支持，`setup.py` 写死了范围。
 - **采集报 `Push2RateLimitError`**：东方财富限流了本机 IP，等几分钟再跑（断点续采，不会重抓）。
 - **采集报「目标项目已有 N 只 … 的数据，默认拒绝」**：防覆盖护栏。第一次采集在写完列表后中断、行情文件一个都没有时也会触发，确认要覆盖加 `overwrite=true`。

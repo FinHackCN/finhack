@@ -291,8 +291,17 @@ class TestEveryTimeseriesEntryComputes:
             r = np.asarray(r, dtype=float)
             m = ~np.isnan(r)
             assert np.allclose(out[col].values[m], r[m]), col
+        # APO / PPO 的 matype：模板显式用 0（SMA）——TA-Lib 0.8 起库默认值是 1（EMA），不显式写的话换个库版本算法就变了
         out = mod.APO(df.copy(), ['APO', '5', '30'])['APO'].values
-        ref = np.asarray(ta.APO(close, 5, 30), dtype=float)
+        ref = np.asarray(ta.APO(close, 5, 30, matype=0), dtype=float)
+        m = ~np.isnan(ref)
+        assert np.allclose(out[m], ref[m])
+        out = mod.PPO(df.copy(), ['PPO', '5', '30'])['PPO'].values
+        ref = np.asarray(ta.PPO(close, 5, 30, matype=0), dtype=float)
+        m = ~np.isnan(ref)
+        assert np.allclose(out[m], ref[m])
+        out = mod.APO(df.copy(), ['APO', '5', '30', '1'])['APO'].values            # 名字里第四个参数指定 matype
+        ref = np.asarray(ta.APO(close, 5, 30, matype=1), dtype=float)
         m = ~np.isnan(ref)
         assert np.allclose(out[m], ref[m])
         out = mod.SAR(df.copy(), ['SAR', '0.02', '0.2'])['SAR'].values

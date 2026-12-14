@@ -45,7 +45,7 @@ class TestWorkflowFile:
         assert isinstance(wf, dict) and set(wf['jobs']) == {'pytest', 'smoke'}
         triggers = wf.get('on') or wf.get(True)           # YAML 1.1 会把键 on 读成布尔 True
         assert {'push', 'pull_request'} <= set(triggers)
-        assert triggers['push']['branches'] == ['new', 'main']
+        assert triggers['push']['branches'] == ['main']
 
     def test_pytest_job_matrix_matches_setup_py(self, wf):
         versions = wf['jobs']['pytest']['strategy']['matrix']['python']

@@ -35,7 +35,15 @@ setuptools
 tabulate
 tushare
 pyarrow
-TA-Lib
+# 技术指标库。钉在 0.8.4（PyPI 预编译 wheel，自带 C 库；cp310～cp315 的 Linux / macOS / Windows 包都有）。
+# 0.6.x → 0.8.x 的行为差异已逐函数实测（2026-12-14，见 CHANGELOG「talib-pin」条目）：
+#   - APO / PPO 的库默认 matype 从 SMA(0) 变成 EMA(1)，BBANDS 的库默认周期从 5 变成 20——
+#     模板 ts_talib.py 里 APO / PPO 已显式写 matype=0，BBANDS 本来就显式传周期；
+#   - MFI、MAXINDEX / MININDEX / MINMAXINDEX（平局取法）、STOCHRSI（%K 分母为 0 的那根）、全平输入上的 RSI 与旧版不同；
+#   - 输入里有 NaN / inf 时旧版递归类指标从此全部 NaN，新版只影响窗口内、之后自动恢复；
+#   - 其余约 50 个函数只有浮点末位差（相对整段量级 ≤ 1e-10）。
+# 升级时把这段结论重跑一遍：work/r11_talib_diff.py（函数级）与 r11_talib_wrappers.py（模板写法级）。
+TA-Lib==0.8.4
 # 采集库的可选后端（默认库是 SQLite）。钉在与生产一致的 1.3.2：DuckDB 的库文件格式不向下兼容——
 # 2.x 写过的库 1.x 打不开；不钉的话新用户装到 2.0.x，两边的库互不相通，2.0.x 还不再提供 3.10 的包。
 # 1.x 内部格式互通（1.3.2 与 1.5.4 互读实测过），升级请留在 1.x；2.x 等生产也换过去再说。

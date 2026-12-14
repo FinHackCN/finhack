@@ -1,6 +1,6 @@
 name: CI
 
-# 持续集成：每次推送到 new / main、每个 PR，以及手动触发时跑。
+# 持续集成：每次推送到 main、每个 PR，以及手动触发时跑。
 #
 #   pytest  —— Linux 上受支持的每个 Python 版本（3.11～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
 #              必须全绿。不需要任何外部服务（MySQL / Redis / 行情）：测试全部零网络，冒烟只验证「没装数据库时命令给出指引」。
@@ -13,7 +13,7 @@ name: CI
 
 on:
   push:
-    branches: [new, main]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

@@ -162,7 +162,9 @@ def ADXR(df,p):
              inputs=lambda p: ['close'], outputs=lambda p: ['APO'],
              lookback=lambda p: 270)
 def APO(df,p):
-        df['APO']=ta.APO(df['close'], _n(p, 1, 30), _n(p, 2, 90))
+        # matype 显式写成 0（SMA）：TA-Lib 0.8 起库默认值从 SMA 变成了 EMA，不写的话换个库版本这条指标就换了算法；
+        # 名字里第四个参数可以指定别的（APO_30_90_1_0 = EMA），不写就是 0，与 0.6.x 的结果一致
+        df['APO']=ta.APO(df['close'], _n(p, 1, 30), _n(p, 2, 90), matype=_n(p, 3, 0))
         df = df.replace([np.inf, -np.inf], np.nan) 
         return df
 
@@ -290,7 +292,8 @@ def PLUS_DM(df,p):
              inputs=lambda p: ['close'], outputs=lambda p: ['PPO'],
              lookback=lambda p: 270)
 def PPO(df,p):
-        df['PPO']=ta.PPO(df['close'], _n(p, 1, 30), _n(p, 2, 90))
+        # matype 显式写成 0（SMA），理由同 APO：TA-Lib 0.8 起库默认值是 EMA
+        df['PPO']=ta.PPO(df['close'], _n(p, 1, 30), _n(p, 2, 90), matype=_n(p, 3, 0))
         df = df.replace([np.inf, -np.inf], np.nan) 
         return df
 
