@@ -1,0 +1,3 @@
+tests/test_executor_lifecycle.py
+tests/test_risk_monitor_paper.py
+tests/test_fix_batch_20261210.py

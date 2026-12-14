@@ -87,6 +87,8 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
                               freq=freq, config=cfg)
     try:
         # ---- 一次性加载（含 processors——与正式训练同口径）----
+        # 【2026-12-10 并发约定】tr 共享实例的 ds_a/ds_b 逐 trial 覆写，仅在 optuna 单线程
+        # （optimize 未传 n_jobs>1）下安全——若未来开并发搜索，必须改为每 trial 独立实例。
         tr = LightgbmTrainer()
         x_train, y_train, x_valid, y_valid, _df_pred, _dp = tr.getTrainData(
             market=market, freq=freq, start_date=start_date, valid_date=valid_date,
@@ -105,7 +107,6 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
         _ds_params = {'feature_pre_filter': False}
         dtr = lgb.Dataset(x_train, y_train, params=_ds_params)
         dva = lgb.Dataset(x_valid, y_valid, params=_ds_params)
-        va_times = None
         # times 对齐：getTrainData 的 valid 段时间（从 _df_pred 拿不到——用 y_valid index 顺序
         # 不可靠；改为直接在 eval 集上做整体 spearman（非逐日），简化且方向一致）
         trials_log = []

@@ -212,6 +212,17 @@ def train_rolling(market='cn_stock', freq='1d', start_date='20200101', end_date=
         pname = f'pred_{run_md5}'
         pdf = oos.set_index(['time', 'code'])[['pred']].rename(columns={'pred': pname})
         factorManager.saveFactors(pdf, [pname], market, freq)
+        # 【2026-12-10】saveFactors 异常时吞错返回原 df（无失败信号）——回读抽验落盘
+        # 真实生效；失败则置 run 失败，避免"训练成功但 pred 未入库"的静默半态。
+        try:
+            _chk = factorManager.loadFactors(market=market, freq=freq, matrix_list=[pname],
+                                             start_date=str(pdf.index.get_level_values('time').min())[:10].replace('-', ''),
+                                             end_date=str(pdf.index.get_level_values('time').max())[:10].replace('-',''))
+            if _chk is None or _chk.empty:
+                raise ValueError(f'pred 落盘回读为空: {pname}')
+        except Exception as ex:
+            recorder.finish_run(run_id, model_id=run_md5, status='save_failed')
+            raise RuntimeError(f'rolling pred 落盘验证失败: {ex}') from ex
 
         # OOS 全期 IC（shift 后 pred vs 未来收益——与 score() 同消费语义）
         base = factorManager.loadFactors(market=market, freq=freq, matrix_list=['open', 'close'],

@@ -208,38 +208,27 @@ class DefaultKline:
         # 检查是否有恢复文件
         csv_files_to_process = []
         if os.path.exists(recovery_file) and not self.force:
-            self.logger.info(f"发现恢复文件 {recovery_file}，尝试继续处理...")
+            # 【S1 修复 2026-12-11】原「断点续传」只处理剩余文件：中断时已处理的
+            # 一半数据被永久丢弃（60→10 实证），且残缺 parquet 因 mtime 变新此后
+            # 永不重建。.recovery 现在只作为「上次异常中断」的信号——警告并全量重建。
+            self.logger.warning(
+                f"发现恢复标记 {recovery_file}（上次处理被中断），将全量重建 {year} 年数据（宁重算勿残缺）")
             try:
-                with open(recovery_file, 'r') as f:
-                    processed_files = set(line.strip() for line in f if line.strip())
-                
-                # 获取所有CSV文件
-                all_csv_files = set(f for f in os.listdir(source_dir) if f.endswith('.csv'))
-                
-                # 找出未处理的文件
-                csv_files_to_process = list(all_csv_files - processed_files)
-                
-                if csv_files_to_process:
-                    self.logger.info(f"从恢复点继续，已处理 {len(processed_files)} 个文件，剩余 {len(csv_files_to_process)} 个文件")
-                else:
-                    self.logger.info("所有文件已处理完成")
-                    # 删除恢复文件
-                    try:
-                        os.remove(recovery_file)
-                        self.logger.info("已删除恢复文件")
-                    except:
-                        pass
-                    # 验证现有文件
-                    if os.path.exists(target_file):
-                        self._verify_parquet(target_file, len(all_csv_files))
-                        return True
-                    else:
-                        # 如果目标文件不存在，重新处理
-                        csv_files_to_process = list(all_csv_files)
-                        self.logger.info("目标文件不存在，重新处理所有文件")
+                os.remove(recovery_file)
             except Exception as e:
-                self.logger.error(f"读取恢复文件失败: {e}，将重新处理所有文件")
+                self.logger.warning(f"删除恢复标记失败: {e}")
+            try:
                 csv_files_to_process = [f for f in os.listdir(source_dir) if f.endswith('.csv')]
+            except PermissionError as e:
+                self.logger.error(f"无法读取目录 {source_dir}: {e}")
+                return False
+            if os.path.exists(target_file):
+                # 旧目标文件可能是残缺产物，删除后由本次全量重建顶替
+                try:
+                    os.remove(target_file)
+                    self.logger.info("已删除旧目标文件（待全量重建）")
+                except Exception as e:
+                    self.logger.warning(f"删除旧目标文件失败: {e}")
         else:
             # 检查是否需要处理
             if not self._should_process_year(source_dir, target_file):
@@ -286,7 +275,8 @@ class DefaultKline:
             return True # 表示已处理
             
         except KeyboardInterrupt:
-            # 用户中断，不删除恢复文件，方便下次继续
+            # 用户中断：_create_parquet 已清理 .tmp 并删除 .recovery（S1 修复），
+            # 下次运行将全量重建，不存在「断点续传写残缺缓存」的路径。
             self.logger.warning("处理被用户中断")
             return False
             
@@ -331,14 +321,16 @@ class DefaultKline:
         self.logger.info(f"创建 {temp_target_file}")
         
         # 定义数据类型 - 使用更灵活的类型定义
+        # 【S5 修复 2026-12-11】价格列 float64（原 float32：1m 价格精度损失，且同一
+        # 数据因 code 数量不同 dtype 不同——撮合/账务运算被 float32 污染）。
         dtypes = {
             'time': 'str',
             'code': 'str',
-            'open': 'float32',
-            'high': 'float32',
-            'low': 'float32',
-            'close': 'float32',
-            'volume': 'float64',  # 先用float64读取，后面再转换
+            'open': 'float64',
+            'high': 'float64',
+            'low': 'float64',
+            'close': 'float64',
+            'volume': 'float64',
             'amount': 'float64'
         }
         
@@ -346,6 +338,9 @@ class DefaultKline:
         batch_size = 50  # 每批处理50个文件
         writer = None
         processed_files = []
+        # 【S1 修复 2026-12-11】重命名前校验的基准：本次成功读取的累计行数与 code 集合
+        total_rows_written = 0
+        expected_codes = set()
         
         try:
             for i in range(0, len(csv_files), batch_size):
@@ -388,6 +383,7 @@ class DefaultKline:
                 # 2026-11-01 美股进入冬令时起，us 1m 当年 parquet 重建每日静默失败(文件不生成但 rc=0)。
                 # 统一转市场命名时区：类型批间一致、钟面保持市场本地；映射与读端
                 # data.py::_normalize_kline_time 同源(MARKET_CONFIG)，naive/UTC/任意偏移读端均可归一。
+                _mkt = None
                 try:
                     from finhack.library.market_context import MARKET_CONFIG
                     _mkt = self.market
@@ -397,12 +393,13 @@ class DefaultKline:
                     batch_df['time'] = batch_df['time'].dt.tz_convert(_tz)
                 except Exception as e:
                     self.logger.warning(f"time 时区归一失败(保留 UTC): {e}")
-                
-                # 转换volume列为int64（处理可能的float值和NaN）
-                if 'volume' in batch_df.columns:
-                    # 先填充NaN为0，然后转换为int64
+                    _mkt = self.market
+
+                # 【S5 修复 2026-12-11】volume 口径按市场区分：crypto 等以小数计量的市场
+                # 保持 float64——原 round().astype('Int64') 把 BTCUSDT 0.28~0.49 的量写成 0
+                # （28% 行相对误差 >1%，撮合判「成交量为 0」）；整数股数市场仍取整 Int64。
+                if 'volume' in batch_df.columns and not self._decimal_volume_market(_mkt):
                     batch_df['volume'] = batch_df['volume'].fillna(0)
-                    # 四舍五入到整数
                     batch_df['volume'] = batch_df['volume'].round().astype('Int64')
                 
                 # 创建Arrow表
@@ -421,6 +418,11 @@ class DefaultKline:
                 # 写入数据
                 writer.write_table(table)
                 
+                # 【S1】累计本次成功处理的行数与 code 集合（重命名前校验基准）
+                total_rows_written += len(batch_df)
+                for _csv in batch_processed_files:
+                    expected_codes.add(_csv[:-4] if _csv.endswith('.csv') else _csv)
+                
                 # 记录已处理的文件
                 processed_files.extend(batch_processed_files)
                     
@@ -434,6 +436,29 @@ class DefaultKline:
             # 验证临时文件
             if not os.path.exists(temp_target_file):
                 self.logger.error("临时文件创建失败")
+                return False
+            
+            # 【S1 修复 2026-12-11】重命名前只读校验：行数与 code 数必须与本次成功读取
+            # 完全一致。原实现无校验，任何环节丢批/丢 code 都会让残缺文件顶替目标且静默
+            # （中断恢复路径 60→10 实证）。iter_batches 只读扫描，不整表载入内存。
+            try:
+                pq_rows, pq_codes = self._parquet_stats(temp_target_file)
+            except Exception as e:
+                self.logger.error(f"校验临时 parquet 失败: {e}")
+                try:
+                    os.remove(temp_target_file)
+                except Exception:
+                    pass
+                return False
+            if pq_rows != total_rows_written or pq_codes != expected_codes:
+                self.logger.error(
+                    f"临时 parquet 校验不一致，拒绝替换目标: 行数 {pq_rows} vs 累计 {total_rows_written}, "
+                    f"code 数 {len(pq_codes)} vs 成功读取 {len(expected_codes)}; "
+                    f"缺失 code 示例: {sorted(expected_codes - pq_codes)[:5]}")
+                try:
+                    os.remove(temp_target_file)
+                except Exception:
+                    pass
                 return False
             
             # 原子性重命名：只有在完整写入后才重命名
@@ -464,16 +489,19 @@ class DefaultKline:
                 except Exception as e:
                     self.logger.error(f"删除临时文件失败: {e}")
             
-            # 记录已处理的文件信息，便于后续恢复
-            if processed_files:
-                recovery_file = target_file + '.recovery'
+            # 【S1 修复 2026-12-11】不再写 .recovery 断点文件：原实现把已处理文件清单写入
+            # .recovery，下次运行走「恢复分支」只处理剩余文件，生成只含剩余文件的残缺
+            # parquet 并顶替目标（60→10 实证），且因 mtime 变新此后永不重建。现在删除
+            # .recovery（含旧残留），下次运行自动全量重建——宁可重算，不可静默丢数据。
+            recovery_file = target_file + '.recovery'
+            if os.path.exists(recovery_file):
                 try:
-                    with open(recovery_file, 'w') as f:
-                        f.write('\n'.join(processed_files))
-                    self.logger.info(f"已保存处理进度到 {recovery_file}")
-                    self.logger.info(f"已处理 {len(processed_files)} 个文件，共 {len(csv_files)} 个")
+                    os.remove(recovery_file)
+                    self.logger.info("已删除恢复标记文件（下次将全量重建）")
                 except Exception as e:
-                    self.logger.error(f"保存恢复信息失败: {e}")
+                    self.logger.error(f"删除恢复标记失败: {e}")
+            self.logger.info(
+                f"中断时已处理 {len(processed_files)}/{len(csv_files)} 个文件，本次全部作废待重算")
             
             raise
             
@@ -537,6 +565,9 @@ class DefaultKline:
         self._create_parquet(source_dir, target_file + ".tmp", new_files)
         
         # 合并现有文件和临时文件
+        # 【S1 修复 2026-12-11】原实现 pq.write_table 直接覆写 target_file——中途失败
+        # 会把现有缓存损坏成半截文件。改为写 .merge.tmp 后 os.replace 原子替换。
+        merged_tmp_file = target_file + '.merge.tmp'
         try:
             # 读取现有文件
             existing_table = pq.read_table(target_file)
@@ -547,13 +578,14 @@ class DefaultKline:
             # 合并表
             merged_table = pa.concat_tables([existing_table, temp_table])
             
-            # 写入合并后的文件
+            # 写入合并后的临时文件，原子替换目标
             pq.write_table(
                 merged_table,
-                target_file,
+                merged_tmp_file,
                 compression='snappy',
                 write_statistics=True
             )
+            os.replace(merged_tmp_file, target_file)
             
             # 删除临时文件
             os.remove(target_file + ".tmp")
@@ -565,16 +597,43 @@ class DefaultKline:
         except Exception as e:
             self.logger.error(f"合并文件失败: {e}")
             # 清理临时文件
-            if os.path.exists(target_file + ".tmp"):
-                os.remove(target_file + ".tmp")
+            for _tmp in (target_file + ".tmp", merged_tmp_file):
+                if os.path.exists(_tmp):
+                    try:
+                        os.remove(_tmp)
+                    except Exception as e2:
+                        self.logger.error(f"清理临时文件失败 {_tmp}: {e2}")
             # 回退到完全重建
             self.logger.info("回退到完全重建...")
             self._create_parquet(source_dir, target_file, csv_files)
         
+    @staticmethod
+    def _decimal_volume_market(market):
+        """【S5 配套】以小数计量成交量的市场（crypto 现货/合约），volume 不取整。"""
+        return 'crypto' in str(market or '').lower()
+
+    @staticmethod
+    def _parquet_stats(path):
+        """iter_batches 只读扫描：返回 (总行数, distinct code 集合)，不整表载入内存。
+
+        【S1 配套】供重命名前校验使用：parquet 内的行数与 code 数必须与本次
+        成功读取的 CSV 完全一致，否则拒绝替换目标文件。
+        """
+        pf = pq.ParquetFile(path)
+        total = 0
+        codes = set()
+        for batch in pf.iter_batches(batch_size=65536, columns=['code']):
+            total += batch.num_rows
+            codes.update(batch.column('code').to_pylist())
+        return total, codes
+
     def _verify_parquet(self, target_file, expected_file_count):
-        """验证Parquet文件"""
+        """验证Parquet文件（iter_batches 取样，不整表载入内存）。
+
+        【S18 配套 2026-12-11】原实现 `pq.read_table(target_file).slice(0, 10)`
+        为取 10 行样本把整个 Parquet（cn 1m 单年可达数 GB）读进内存。
+        """
         try:
-            # 读取文件信息
             parquet_file = pq.ParquetFile(target_file)
             
             # 获取行数
@@ -589,12 +648,13 @@ class DefaultKline:
             self.logger.info(f"  文件大小: {file_size_mb:.1f}MB")
             self.logger.info(f"  预期文件数: {expected_file_count}")
             
-            # 尝试读取少量数据进行验证
-            sample_table = pq.read_table(target_file).slice(0, 10)
-            sample_df = sample_table.to_pandas()
-            
-            self.logger.info(f"  样本数据预览:")
-            self.logger.info(f"{sample_df.head()}")
+            # iter_batches 取首个小批量样本验证可读性（不整表读入）
+            for batch in parquet_file.iter_batches(batch_size=10):
+                sample_df = batch.to_pandas()
+                if not sample_df.empty:
+                    self.logger.info(f"  样本数据预览:")
+                    self.logger.info(f"{sample_df.head()}")
+                break
             
             return True
             

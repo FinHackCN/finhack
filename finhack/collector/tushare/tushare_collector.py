@@ -1386,7 +1386,10 @@ class TushareCollector:
             return False
         
         # 检查是否开启自动修复模式
-        auto_fix = getattr(self.args, 'auto', 'false').lower() == 'true'
+        # 【2026-12-11】append_args 布尔字面量转换后 args.auto 可能是真 bool（conf auto=false
+        # → False），旧 `.lower()` 会 AttributeError——改为类型兼容判断（bool/str 均可）。
+        _auto = getattr(self.args, 'auto', False)
+        auto_fix = _auto if isinstance(_auto, bool) else str(_auto).strip().lower() == 'true'
         
         print(f"\n{'='*60}")
         print(f"发现 {market_type} 市场表 {table_name} 的质量异常数据")

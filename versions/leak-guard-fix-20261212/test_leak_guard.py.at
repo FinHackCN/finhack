@@ -1,0 +1,162 @@
+# -*- coding: utf-8 -*-
+"""防泄漏守卫回归测试（leak-guard-fix 2026-12-12）——脚本式，与 test/ 目录同风格。
+
+用法：
+    /root/anaconda3/envs/finhack-dev/bin/python test/test_leak_guard.py            # 绿测：被测=生产 alphaEngine
+    /root/anaconda3/envs/finhack-dev/bin/python test/test_leak_guard.py --before   # 红测：被测=修复前快照
+                                                                                   #（期望失败 ≥6，证明本测试能抓到缺陷）
+
+覆盖：静态层 6 例 / delta 运行期 4 例 / 线程安全 1 例 / mp worker 1 例 / label 域放行与域恢复 2 例。
+运行环境：纯内存人造 df，零落盘、零 DB。
+"""
+import importlib.util
+import multiprocessing as mp
+import os
+import sys
+import threading
+import time
+
+_IS_BEFORE = '--before' in sys.argv          # 先读标志——下一行 sys.argv 会被重置为 finhack 运行约定
+sys.path.insert(0, '/data/ssd2/finhack-dev/finhack')
+sys.path.insert(0, '/data/ssd2/finhack-dev/demo_project/data/cache')
+sys.argv = ['finhack']
+os.environ.setdefault('FINHACK_LOG_LEVEL', 'ERROR')
+
+import numpy as np
+import pandas as pd
+
+BEFORE = '/data/ssd2/finhack-dev/finhack/versions/leak-guard-fix-20261212/alphaEngine.py.before'
+if _IS_BEFORE:
+    import importlib.machinery
+    # .before 扩展名 importlib 不识别——显式 SourceFileLoader
+    _loader = importlib.machinery.SourceFileLoader('alphaEngine_before', BEFORE)
+    _spec = importlib.util.spec_from_loader('alphaEngine_before', _loader)
+    AE = importlib.util.module_from_spec(_spec)
+    _loader.exec_module(AE)
+    TARGET = 'BEFORE(修复前快照，红测)'
+else:
+    import finhack.factor.default.alphaEngine as AE
+    TARGET = 'HEAD(修复后，绿测)'
+
+FEE = AE.FormulaEvalError
+eng = AE.alphaEngine
+_idx = pd.MultiIndex.from_product([pd.date_range('2024-01-01', periods=6), ['A']], names=['time', 'code'])
+
+
+def _mk():
+    return pd.DataFrame({'close': [10., 11., 12., 13., 14., 15.], 'open': [9., 10., 11., 12., 13., 14.],
+                         'vwap': [10.1, 11.1, 12.1, 13.1, 14.1, 15.1]}, index=_idx)
+
+
+def _calc(formula, **kw):
+    """返回 ('FEE', None) 或 ('OK', values)。"""
+    try:
+        r = eng.calc(formula=formula, name='t', save=False, df=_mk(), **kw)
+        return 'OK', r.values
+    except FEE:
+        return 'FEE', None
+
+
+PASS, FAIL = 0, []
+
+
+def check(name, cond, detail=''):
+    global PASS
+    if cond:
+        PASS += 1
+        print(f'  ✓ {name}')
+    else:
+        FAIL.append(name)
+        print(f'  ✗ {name}  {detail}')
+
+
+def _static(f):
+    try:
+        AE._assert_factor_domain(f)
+        return '放行'
+    except FEE:
+        return '拒绝'
+
+
+print(f'== 防泄漏守卫测试 被测={TARGET} ==')
+# ---- 静态层（面A）6 例：含 $ 的生产形态公式必须被扫到 ----
+check('静态 shift($close,-1) 拒', _static('shift($close, -1)') == '拒绝')
+check('静态 delay($vwap,-2) 拒', _static('delay($vwap, -2)') == '拒绝')
+check('静态 delta($close,-1) 拒', _static('delta($close, -1)') == '拒绝')
+check('静态 delta($close, -(1)) 拒', _static('delta($close, -(1))') == '拒绝')
+check('静态 delta($close,1)/rank($) 放行', _static('delta($close, 1)') == '放行'
+      and _static('rank($close)') == '放行')
+check('静态 fwd($) 拒', _static('fwd($close, 1)') == '拒绝')
+
+# ---- delta 运行期（面B）4 例 ----
+st, v = _calc('delta($close, -1)')
+check('运行期 delta(-1) 因子域拒', st == 'FEE', f'got {st} {v}')
+st, v = _calc('delta($close, 1)')
+check('运行期 delta(+1) 值不变 [nan,1,1,1,1,1]', st == 'OK' and np.allclose(v, [np.nan, 1, 1, 1, 1, 1], equal_nan=True))
+st, v = _calc('delta($close, 0-1)')
+check('运行期 delta(0-1) 算术负数兜底拒', st == 'FEE', f'got {st}')
+st, v = _calc('delta($close, -1)', _domain='label')
+check('label 域 delta(-1) 对称放行且值正确', st == 'OK' and np.allclose(v, [-1, -1, -1, -1, -1, np.nan], equal_nan=True))
+
+# ---- 线程安全（P1）1 例：线程 A 持 label 域（直接求值，模拟 labelEngine 路径）期间，
+#      线程 B **不设域**（模拟批量链/主线程默认 factor 域）直接调 delay(-1) 必须被拒——
+#      修复前共享进程级全局：A 把全局改成 label，B 读到 label 域被放行（真实泄漏方向）。
+#      （原设计让 B 经 calc 入口——calc 自带 _domain_scope 会把共享全局覆写回 factor，抵消串扰，
+#       在修复前也能通过，无法区分；改为不经 calc 的直接算子调用。）
+res = {}
+bar = threading.Barrier(2)
+hold = threading.Event()
+_s = pd.Series([10., 11., 12.], index=_idx[:3])
+
+
+def _a():
+    with AE._domain_scope('label'):
+        bar.wait()
+        try:
+            AE.delay(_s.copy(), -1)
+            res['a'] = 'OK'
+        except FEE:
+            res['a'] = 'FEE'
+        hold.wait(5)
+
+
+def _b():
+    bar.wait()
+    time.sleep(0.2)            # 确保 A 已持 label 域
+    try:
+        AE.delay(_s.copy(), -1)
+        res['b'] = 'OK'
+    except FEE:
+        res['b'] = 'FEE'
+    hold.set()
+
+
+ta, tb = threading.Thread(target=_a), threading.Thread(target=_b)
+ta.start(); tb.start(); ta.join(); tb.join()
+check('线程安全：A(label 域)负期放行 且 B(默认域)并发负期被拒',
+      res.get('a') == 'OK' and res.get('b') == 'FEE', f"got a={res.get('a')} b={res.get('b')}")
+
+
+# ---- mp worker 1 例 ----
+def _w(_):
+    return _calc('delta($close, -1)')[0]
+
+
+if __name__ == '__main__':
+    with mp.Pool(2) as p:
+        mpres = p.map(_w, [1, 2])
+    check('mp.Pool worker 内 delta(-1) 拒', all(x == 'FEE' for x in mpres), f'got {mpres}')
+
+    # ---- label 域放行与域恢复 2 例 ----
+    st, v = _calc('shift($close, -1)', _domain='label')
+    check('label 域 shift(-1) 放行且值正确（labels.py mv 契约）', st == 'OK'
+          and np.allclose(v, [11, 12, 13, 14, 15, np.nan], equal_nan=True))
+    with AE._domain_scope('label'):
+        inner = AE._current_domain() if hasattr(AE, '_current_domain') else AE._CURRENT_DOMAIN[0]
+    outer_after = (AE._current_domain() if hasattr(AE, '_current_domain') else AE._CURRENT_DOMAIN[0])
+    check('域作用域退出后恢复 factor', inner == 'label' and outer_after == 'factor')
+
+    print(f'== {TARGET}: PASS {PASS}  FAIL {len(FAIL)} ==')
+    for f in FAIL:
+        print('   -', f)
+    sys.exit(0 if not FAIL else 1)

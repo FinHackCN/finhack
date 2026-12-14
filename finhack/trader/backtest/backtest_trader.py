@@ -678,7 +678,12 @@ class PriceRelatedSlippage:
         # ========== 数据获取方法 ==========
         # K线和行情数据
         self.strategy.get_quotes = self.data_center.get_quotes
-        self.strategy.get_klines = self.data_center.get_klines
+        # 【S1 机制 2026-12-12】策略取数走 get_klines_for_strategy：不带 adj_type 的查询继承
+        # 策略经 set_signal_adj_type 设定的信号口径（默认 'none'，零行为变化）；引擎内部
+        # 撮合/涨跌停/盯市仍直接调 get_klines，永远是原始价，不受策略口径影响。
+        self.strategy.get_klines = self.data_center.get_klines_for_strategy
+        if hasattr(self.data_center, 'set_signal_adj_type'):
+            self.strategy.set_signal_adj_type = self.data_center.set_signal_adj_type
         self.strategy.get_factors = self.data_center.get_factors
         # v21 因子闭环（2026-11-01）：本地缺失→实时计算→save_factors 回写→复用
         if hasattr(self.data_center, 'save_factors'):
@@ -690,7 +695,7 @@ class PriceRelatedSlippage:
         
         # 为了兼容性，提供别名
         self.strategy.get_price = self.get_price_sync
-        self.strategy.get_kline = self.data_center.get_klines
+        self.strategy.get_kline = self.data_center.get_klines_for_strategy
         
         # ========== 交易方法（同步版本） ==========
         self.strategy.place_order = self.place_order_sync

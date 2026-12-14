@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
 
@@ -812,12 +813,32 @@ class UnitraderHTTPChannel(ExecutionChannel):
             self._cb(kind, payload)
 
     # ---- M10-T1/T2 新增：订单簿回填与成交拉取（执行器/对账用） ----
-    def refresh_orders(self) -> List[Dict[str, Any]]:
-        """拉当日全部订单，回填本地订单簿（order_id 关联）。"""
-        r = self._requests.get(
-            f"{self.base_url}/api/v1/accounts/{self.adapter_id}/orders",
-            params={'limit': 200}, timeout=self.timeout)
-        r.raise_for_status()
+    def refresh_orders(self, refresh: bool = False,
+                       attempts: int = 3, retry_wait: float = 1.5) -> List[Dict[str, Any]]:
+        """拉当日全部订单，回填本地订单簿（order_id 关联）。
+
+        refresh=False 读服务端 Redis 缓存（30s 盲窗，日常刷新用）；
+        refresh=True 强制回源——**超时对账必须用它**：盲窗期内 NOT_FOUND 是假阴性。
+        强制回源走 binance 链路间歇性不稳（实测 ~40% 成功率易超时），故 refresh
+        路径内置 attempts 次退避重试，耗尽才向上抛。
+        """
+        last_exc: Optional[Exception] = None
+        for i in range(max(1, attempts)):
+            try:
+                params: Dict[str, Any] = {'limit': 200}
+                if refresh:
+                    params['refresh'] = 'true'
+                r = self._requests.get(
+                    f"{self.base_url}/api/v1/accounts/{self.adapter_id}/orders",
+                    params=params, timeout=self.timeout)
+                r.raise_for_status()
+                break
+            except Exception as e:                       # noqa: BLE001 对账路径要稳，逐类退避
+                last_exc = e
+                if i + 1 < max(1, attempts):
+                    time.sleep(retry_wait * (i + 1))
+        else:
+            raise last_exc if last_exc else RuntimeError('refresh_orders 未知失败')
         out = r.json().get('orders', [])
         by_oid = {str(o.get('order_id')): o for o in out}
         for rec in self.orders.values():
@@ -829,8 +850,13 @@ class UnitraderHTTPChannel(ExecutionChannel):
         return out
 
     def query_by_client_order_id(self, client_order_id: str) -> Optional[Dict[str, Any]]:
-        """按幂等键查服务端订单（OrderTimeoutError 后的查单对账路径）。"""
-        for o in self.refresh_orders():
+        """按幂等键查服务端订单（OrderTimeoutError 后的查单对账路径）。
+
+        【2026-12-10 修复】此前经 refresh_orders() 走默认缓存读——30s Redis 盲窗内
+        NOT_FOUND 是假阴性，叠加 executor 重发换新幂等键 → 真实双单。现强制
+        refresh=true 回源（内置退避重试），把盲窗假阴性窗口压到最小。
+        """
+        for o in self.refresh_orders(refresh=True):
             if str(o.get('client_order_id')) == str(client_order_id):
                 return o
         return None

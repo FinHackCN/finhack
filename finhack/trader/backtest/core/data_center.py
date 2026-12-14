@@ -173,6 +173,19 @@ class DataCenter:
         # 覆盖校验排除负缓存成员，避免"永远缺标的→永远 miss→每次走磁盘"退化。
         self._cache_missing_codes = {}
 
+        # 【S2 修复 2026-12-12】#13 timebased 回退的「日文件码集备忘」：
+        # {(文件路径, mtime, size): frozenset(文件内 code)}，有界 LRU。
+        # 回退前先查码集——目标码不在任何日文件里（未上市新股/换码前的新代码段）
+        # 就不解析大文件。此前这类代码每次查询都整表 read_csv（cn_stock 1m 单个
+        # 日文件 95MB/0.51s，月窗口 21 个 ≈ 11s/码）且不留任何痕迹。
+        self._tb_day_codes_cache = {}
+        self._tb_day_codes_lock = threading.Lock()
+        self._tb_day_codes_max = 128
+
+        # 【S1 机制 2026-12-12】策略级信号复权口径：get_klines 不带 adj_type 时取此值
+        # （默认 'none'，零行为变化）；策略经 set_signal_adj_type('front') 开启。
+        self.signal_adj_type = 'none'
+
         # 【快照自愈配套·B01b】日线快照逐标的去抖：{日期: {(code, 复权口径)}}。
         # 同一标的同一天最多直连重载一次当日 bar（停牌股不会每笔查询都走磁盘）。
         self._stale_reload_done = {}
@@ -1613,8 +1626,15 @@ class DataCenter:
             time = backtest_time
 
         # 【性能优化】对1m频率，优先使用O(1)价格字典查找
-        if freq == '1m' and self._daily_price_dict:
-            minute_key = time.strftime('%Y-%m-%d %H:%M')
+        # 【S3 修复 2026-12-11】复权请求跳过快速路径：_daily_price_dict 只存原始价、
+        # 不按复权口径分键（月缓存已做 @front/@back 分键，字典没有）——原实现请求
+        # 后复权返回未复权价（实测 11.45 vs 真值 71.14），静默无报错。
+        if freq == '1m' and not self._adj_skips_fast_path(adj_type, market) and self._daily_price_dict:
+            # 【S2 修复 2026-12-11】可见性基准 = 上一分钟（bar M 收盘于 M+1，分钟 M
+            # 只能看到 ≤M-1 的 bar）：10:13 查询取 10:12 bar。原实现查当根键
+            # （10:13 查询命中 10:13 bar 的 close，与慢路径 get_klines 差一根，实证）。
+            base_time = time - pd.Timedelta(minutes=1)
+            minute_key = base_time.strftime('%Y-%m-%d %H:%M')
             results = {}
             if isinstance(codes, str):
                 codes_list = [codes]
@@ -1625,29 +1645,19 @@ class DataCenter:
                 if price:
                     results[code] = {f: price[f] for f in fields if f in price}
                 else:
-                    # 精确分钟未命中，回退查找最近的历史分钟。
-                    # 【A2 修复 2026-10-29】原窗口 10 分钟够不到午休场景（12:00
-                    # 查询距上午最后 bar 31 分钟）→ 回退失败落入「首根 fallback」
-                    # 返回开盘价（v16 实锤：12:00 返回 09:30 的 4.538 而非
-                    # 11:29 的 4.626）。扩大到 136 分钟覆盖 A 股午休（90min）
-                    # + 缓冲；dict.get O(1) 无性能顾虑。首根 fallback 保留
-                    # （crypto 00:00 无前日数据场景）。
-                    found = False
+                    # 精确分钟未命中，从 base_time 再回退查找最近的历史分钟。
+                    # 【A2 修复 2026-10-29】窗口 136 分钟覆盖 A 股午休（90min）
+                    # + 缓冲；dict.get O(1) 无性能顾虑。
+                    # 【S2 修复 2026-12-11】删除「首根 K 线」fallback：向后搜不到说明
+                    # 当日该标的还没有已收盘 bar（盘前/00:00），取首根 = 未来 bar
+                    # （盘前 09:20 拿到 09:30 bar 的 close，实证）。未命中即留空，
+                    # 交由后面的日级缓存/慢路径处理（同样严格 < 回测时间）。
                     for offset in range(1, 136):
-                        prev_key = (time - pd.Timedelta(minutes=offset)).strftime('%Y-%m-%d %H:%M')
+                        prev_key = (base_time - pd.Timedelta(minutes=offset)).strftime('%Y-%m-%d %H:%M')
                         price = self._daily_price_dict.get((code, prev_key))
                         if price:
                             results[code] = {f: price[f] for f in fields if f in price}
-                            found = True
                             break
-                    # 向后搜索失败时（如00:00无前日数据），使用首根K线
-                    # 适用于7x24市场（crypto UTC+8数据首根在08:01）
-                    if not found:
-                        first_min = self._daily_price_first_minute.get(code)
-                        if first_min:
-                            price = self._daily_price_dict.get((code, first_min))
-                            if price:
-                                results[code] = {f: price[f] for f in fields if f in price}
             if results:
                 import pandas as _pd
                 result_df = _pd.DataFrame.from_dict(results, orient='index')
@@ -1663,7 +1673,8 @@ class DataCenter:
                 return result_df
 
         # 【性能优化】对1m频率，字典未命中时使用日级缓存（避免月度缓存未命中时的重复磁盘加载）
-        if freq == '1m':
+        # 【S3 修复 2026-12-11】复权请求同样跳过快速路径（原因同价格字典）。
+        if freq == '1m' and not self._adj_skips_fast_path(adj_type, market):
             daily_result = self._get_or_load_daily_klines(
                 codes, market, freq, time, fields
             )
@@ -1671,19 +1682,18 @@ class DataCenter:
                 # 从日级缓存数据中提取目标时间点的价格
                 try:
                     time_level = daily_result.index.get_level_values('time')
-                    before_or_at = daily_result[time_level <= time]
+                    # 【S2 修复 2026-12-11】严格小于：bar M 收盘于 M+1，分钟 M 只能看到
+                    # ≤M-1 的 bar。原实现 <= 命中当根 bar（10:13 查询返回 10:13 bar 的
+                    # close 1.666，慢路径 get_klines 只给 10:12 的 1.671，实证）。
+                    before_or_at = daily_result[time_level < time]
                     if not before_or_at.empty:
                         matching_data = before_or_at.groupby(level='code').tail(1)
-                    else:
-                        # 00:00等场景：请求时间早于首根K线（如crypto UTC+8首根在08:01）
-                        # 使用每只代码的首根K线作为当前价格
-                        matching_data = daily_result.groupby(level='code').head(1)
-                    result = matching_data.reset_index(level='time', drop=True).reset_index()
-                    if 'code' in result.columns:
-                        result = result.set_index('code')
-                    if fields:
-                        available = [f for f in fields if f in result.columns]
-                        result = result[available]
+                        result = matching_data.reset_index(level='time', drop=True).reset_index()
+                        if 'code' in result.columns:
+                            result = result.set_index('code')
+                        if fields:
+                            available = [f for f in fields if f in result.columns]
+                            result = result[available]
                         # 【性能诊断】记录耗时
                         _dt = _time.perf_counter() - _t0
                         _key = 'get_quotes(daily_cache)'
@@ -1692,6 +1702,8 @@ class DataCenter:
                         self._perf_api_timings[_key][0] += _dt
                         self._perf_api_timings[_key][1] += 1
                         return self._normalize_return_index(result, codes)
+                    # 【S2 修复 2026-12-11】请求时间早于当日首根已收盘 bar（盘前/00:00）：
+                    # 不再返回首根 K 线（=未来 bar），落空交慢路径处理。
                 except Exception as e:
                     logger.debug(f"[get_quotes] 日级缓存提取失败，回退到原有逻辑: {e}")
 
@@ -2174,7 +2186,9 @@ class DataCenter:
                 else:
                     matching_data = klines_df.groupby(level='code').tail(1)
             else:
-                before_or_at = klines_df[time_index <= time]
+                # 【S2 修复 2026-12-11】严格小于：与字典/日级缓存路径同口径（分钟 M
+                # 只能看到 ≤M-1 的 bar），原 <= 会命中当根 bar（未来函数）。
+                before_or_at = klines_df[time_index < time]
                 if not before_or_at.empty:
                     matching_data = before_or_at.groupby(level='code').tail(1)
                 else:
@@ -2195,11 +2209,15 @@ class DataCenter:
             return None
 
     def get_minute_prices(self, codes: List[str], market: str, freq: str,
-                          current_time: datetime) -> Dict[str, Dict[str, float]]:
+                          current_time: datetime, _loaded: bool = False) -> Dict[str, Dict[str, float]]:
         """快速获取当前分钟的价格数据（用于撮合引擎）
 
         相比get_klines，避免了DataFrame copy + filter + time slice的开销。
         直接从预加载缓存中按索引查找，时间复杂度O(1)。
+
+        【S2 修复 2026-12-11】可见性口径：bar M 收盘于 M+1，撮合在 M 时刻只能取
+        ≤M-1 的 bar（键与月缓存窗口都平移到上一分钟）；不再有「首根K线」fallback。
+        _loaded 供内部防递归使用（加载后仅重试一次）。
 
         Returns:
             Dict[symbol, {'close': float, 'volume': float}]
@@ -2213,44 +2231,48 @@ class DataCenter:
         cache_key = f"{market}_{freq}_{month_key}"
 
         with self._kline_cache_lock:
-            if cache_key not in self.kline_cache:
-                return {}
+            # 【S2 配套修复 2026-12-11】月缓存不存在/为空时不再 `return {}` 短路：
+            # 原实现使「price_dict → 日级缓存加载」整条兜底链路不可达（月缓存只能由
+            # get_quotes/get_klines 先行触发加载，get_minute_prices 首次调用永远空手
+            # 而归）。改为跳过月缓存段继续走后续兜底。
+            month_df = self.kline_cache.get(cache_key)
+            if month_df is not None and not month_df.empty:
+                try:
+                    # 直接用loc精确查找上一分钟的数据，避免copy整个月份数据
+                    # 【S2 修复 2026-12-11】撮合在 M 时刻只能用 ≤M-1 的 bar（bar M 收盘于
+                    # M+1）：窗口平移到上一分钟。原实现取当根 bar 的 close（未来函数：
+                    # 10:13 撮合拿到 10:13 bar 的 1.666 而非 10:12 的 1.671，实证）。
+                    if hasattr(month_df.index, 'get_level_values') and 'time' in month_df.index.names:
+                        time_level = month_df.index.get_level_values('time')
+                        # 使用searchsorted快速定位时间范围
+                        minute_start = pd.Timestamp(current_time.strftime('%Y-%m-%d %H:%M:00')) - pd.Timedelta(minutes=1)
+                        minute_end = minute_start + pd.Timedelta(minutes=1) - pd.Timedelta(seconds=1)
 
-            month_df = self.kline_cache[cache_key]
-            if month_df.empty:
-                return {}
+                        left = time_level.searchsorted(minute_start, side='left')
+                        right = time_level.searchsorted(minute_end, side='right')
 
-            try:
-                # 直接用loc精确查找当前分钟的数据，避免copy整个月份数据
-                if hasattr(month_df.index, 'get_level_values') and 'time' in month_df.index.names:
-                    time_level = month_df.index.get_level_values('time')
-                    # 使用searchsorted快速定位时间范围
-                    minute_start = pd.Timestamp(current_time.strftime('%Y-%m-%d %H:%M:00'))
-                    minute_end = minute_start + pd.Timedelta(minutes=1) - pd.Timedelta(seconds=1)
+                        if left < right and left < len(month_df):
+                            minute_slice = month_df.iloc[left:right]
+                            code_level = minute_slice.index.get_level_values('code')
 
-                    left = time_level.searchsorted(minute_start, side='left')
-                    right = time_level.searchsorted(minute_end, side='right')
-
-                    if left < right and left < len(month_df):
-                        minute_slice = month_df.iloc[left:right]
-                        code_level = minute_slice.index.get_level_values('code')
-
-                        for code in codes:
-                            base_code = code.split('.')[0] if '.' in code else code
-                            mask = code_level.str.split('.').str[0] == base_code
-                            matched = minute_slice[mask]
-                            if not matched.empty:
-                                last_row = matched.iloc[-1]
-                                result[code] = {
-                                    'close': float(last_row.get('close', 0)),
-                                    'volume': float(last_row.get('volume', 0)),
-                                }
-            except Exception:
-                pass
+                            for code in codes:
+                                base_code = code.split('.')[0] if '.' in code else code
+                                mask = code_level.str.split('.').str[0] == base_code
+                                matched = minute_slice[mask]
+                                if not matched.empty:
+                                    last_row = matched.iloc[-1]
+                                    result[code] = {
+                                        'close': float(last_row.get('close', 0)),
+                                        'volume': float(last_row.get('volume', 0)),
+                                    }
+                except Exception:
+                    pass
 
         # 【性能优化】优先使用 price_dict O(1)查找，避免DataFrame操作
         if not result and self._daily_price_dict:
-            minute_key_str = current_time.strftime('%Y-%m-%d %H:%M')
+            # 【S2 修复 2026-12-11】取上一分钟的键（撮合在 M 只能看到 ≤M-1 的 bar）。
+            base_time = current_time - pd.Timedelta(minutes=1)
+            minute_key_str = base_time.strftime('%Y-%m-%d %H:%M')
             for code in codes:
                 price = self._daily_price_dict.get((code, minute_key_str))
                 if price:
@@ -2260,38 +2282,29 @@ class DataCenter:
                     }
                 else:
                     # 向前回溯10分钟
-                    found = False
                     for offset in range(1, 11):
-                        prev_key = (current_time - pd.Timedelta(minutes=offset)).strftime('%Y-%m-%d %H:%M')
+                        prev_key = (base_time - pd.Timedelta(minutes=offset)).strftime('%Y-%m-%d %H:%M')
                         price = self._daily_price_dict.get((code, prev_key))
                         if price:
                             result[code] = {
                                 'close': price.get('close', 0.0),
                                 'volume': price.get('volume', 0.0),
                             }
-                            found = True
                             break
-                    # 仍未找到：使用该code的首根K线价格（解决crypto 00:00无数据问题）
-                    if not found:
-                        first_min = self._daily_price_first_minute.get(code)
-                        if first_min:
-                            price = self._daily_price_dict.get((code, first_min))
-                            if price:
-                                result[code] = {
-                                    'close': price.get('close', 0.0),
-                                    'volume': price.get('volume', 0.0),
-                                }
+                    # 【S2 修复 2026-12-11】删除首根K线 fallback（=未来 bar）；未命中
+                    # 留空，由下方日级加载触发后重查一次，仍无则返回空。
 
         # price_dict也未命中（当天首次调用），触发日级缓存加载
         # 加载后会级联构建price_dict和回填kline_cache，后续调用直接走price_dict路径
-        if not result:
+        # 【S2 修复 2026-12-11】仅重试一次（_loaded 标志）：原实现依赖「首根 fallback
+        # 必有返回」保证递归终止，删除 fallback 后盘前无已收盘 bar 会无限递归。
+        if not result and not _loaded:
             try:
                 self._get_or_load_daily_klines(
                     codes, market, freq, current_time, ['close', 'volume']
                 )
                 # 加载后price_dict已构建，递归调用自身获取数据
-                # 递归深度最多1层（price_dict已填充）
-                return self.get_minute_prices(codes, market, freq, current_time)
+                return self.get_minute_prices(codes, market, freq, current_time, _loaded=True)
             except Exception:
                 pass
 
@@ -2315,6 +2328,18 @@ class DataCenter:
             return bool(supports_adj(market))
         except Exception:
             return True
+
+    @classmethod
+    def _adj_skips_fast_path(cls, adj_type, market) -> bool:
+        """【S3 修复 2026-12-11】复权请求不得走只存原始价的快速路径。
+
+        _daily_price_dict / _daily_klines_cache 只存原始价、构造时不区分复权口径
+        （月缓存已做 @front/@back 分键，字典没有）；复权请求跳过快速路径，落到
+        已分键的月缓存 / DataInterface 复权链路。否则请求后复权拿到未复权价
+        （实测 000001.SZ 11.45 vs 真值 71.14），且无任何报错。
+        """
+        adj = cls._normalize_adj_type(adj_type)
+        return adj in ('front', 'back') and cls._adjustment_applies(market)
 
     @classmethod
     def _kline_cache_key(cls, market: str, freq: str, adj_type, month_key: str) -> str:
@@ -2606,6 +2631,141 @@ class DataCenter:
         except Exception as e:
             logger.debug(f"[缓存回写] 写回缓存失败（不影响正常流程）: {e}")
 
+    # ---------------- S1 机制：策略级信号复权口径（默认关闭，2026-12-12） ----------------
+
+    def set_signal_adj_type(self, adj_type: str):
+        """设定策略的信号复权口径：此后策略经 self.get_klines 发出的、不带 adj_type 的
+        查询按该口径取数（默认 'none'，零行为变化）。
+
+        作用域仅限「策略绑定的取数入口」（get_klines_for_strategy）——引擎内部撮合/
+        涨跌停/盯市直接调 get_klines，永远拿默认 'none'，不受本设置影响。
+        仅 cn_stock/cn_fund 真做复权（其余市场框架内为 no-op，与显式传参一致）；
+        月缓存按复权口径分键（B02），切换安全；建议仅在 initialize 调用。
+        """
+        if adj_type not in ('none', 'front', 'back'):
+            raise ValueError(f"signal_adj_type 须为 'none'|'front'|'back'，收到 {adj_type!r}")
+        self.signal_adj_type = adj_type
+
+    def get_klines_for_strategy(self, codes, freq=None, start_time=None, end_time=None,
+                                fields=None, adj_type=None, **kw):
+        """策略绑定的取数入口（backtest_trader 把 strategy.get_klines / get_kline 绑到这里）。
+
+        不带 adj_type 的调用继承 set_signal_adj_type 的口径；显式传参原样生效。
+        """
+        if adj_type is None:
+            adj_type = getattr(self, 'signal_adj_type', None) or 'none'
+        return self.get_klines(codes=codes, freq=freq, start_time=start_time,
+                               end_time=end_time, fields=fields, adj_type=adj_type, **kw)
+
+    # ---------------- S2 修复：#13 回退的日文件码集备忘（2026-12-12） ----------------
+
+    def _resolve_tb_day_file(self, day_dir, market):
+        """返回 timebased 日目录下的数据文件路径；目录/文件不存在返回 None。
+
+        文件名形态：{market}_kline_merged.csv 优先，否则 glob 任意 {market}_kline_*.csv
+        （与 #13 原实现一致）。"""
+        import glob as _glob
+        if not os.path.isdir(day_dir):
+            return None
+        mp = os.path.join(day_dir, f"{market}_kline_merged.csv")
+        if not os.path.exists(mp):
+            cands = sorted(_glob.glob(os.path.join(day_dir, f"{market}_kline_*.csv")))
+            mp = cands[0] if cands else None
+        return mp if (mp and os.path.exists(mp)) else None
+
+    def _tb_day_codes(self, mp):
+        """日文件内 code 集合（按 (路径, mtime, size) 备忘，有界 LRU）。只解析 code 列，
+        比整表解析快得多；读失败返回 None（调用方不跳过，保持原行为）。"""
+        try:
+            st = os.stat(mp)
+            key = (mp, st.st_mtime, st.st_size)
+            with self._tb_day_codes_lock:
+                hit = self._tb_day_codes_cache.get(key)
+                if hit is not None:
+                    self._tb_day_codes_cache.pop(key, None)
+                    self._tb_day_codes_cache[key] = hit      # touch（LRU）
+                    return hit
+            with open(mp) as fh:
+                head = fh.readline().lower()
+            has_header = ('time' in head) or ('code' in head)
+            col = pd.read_csv(mp, names=self._TB_CSV_COLS, header=0 if has_header else None,
+                              usecols=['code'], dtype={'code': str})
+            codes = frozenset(col['code'].astype(str))
+            with self._tb_day_codes_lock:
+                self._tb_day_codes_cache[key] = codes
+                while len(self._tb_day_codes_cache) > self._tb_day_codes_max:
+                    self._tb_day_codes_cache.pop(next(iter(self._tb_day_codes_cache)))
+            return codes
+        except Exception as e:
+            logger.debug(f"[get_klines] #13 码集解析失败（不跳过该文件） {mp}: {e}")
+            return None
+
+    def _tb_candidates(self, codes, market, freq, start_time, end_time):
+        """窗口内各 timebased 日文件里出现过的目标码（码集备忘 O(1) 判定）。
+
+        返回空列表 = 目标码在窗口内任何日文件里都没有数据（未上市新股/换码前的
+        新代码段），调用方据此跳过 #13 整表解析。预检自身异常或窗口过长时返回
+        全部目标码（退回原 #13 行为，不拦截）。
+        """
+        try:
+            cl = [codes] if isinstance(codes, str) else list(codes or [])
+            if not cl:
+                return []
+            s0, e1 = pd.Timestamp(start_time), pd.Timestamp(end_time)
+            if s0 is None or e1 is None or (e1 - s0).days > 400:
+                return cl
+            base = os.path.join(self.project_path, 'data', 'market', 'kline',
+                                'timebased', market, freq)
+            if not os.path.isdir(base):
+                return []
+            want, found = set(cl), set()
+            d, end_n = s0.normalize(), e1.normalize() + pd.Timedelta(days=1)
+            while d <= end_n:
+                mp = self._resolve_tb_day_file(
+                    os.path.join(base, f"{d.year}", f"{d.month:02d}", f"{d.day:02d}"), market)
+                if mp is not None:
+                    codes_in_file = self._tb_day_codes(mp)
+                    if codes_in_file:
+                        found |= want & codes_in_file
+                        if want <= found:
+                            break
+                d += pd.Timedelta(days=1)
+            return sorted(found)
+        except Exception as e:
+            logger.debug(f"[get_klines] #13 码集预检失败（退回原路径）: {e}")
+            return [codes] if isinstance(codes, str) else list(codes or [])
+
+    def _tb_record_missing(self, codes, tb, market, freq, adj_type, start_time, end_time):
+        """#13 回退后仍无数据的代码 → 窗口「完整覆盖」的月份记入月负缓存。
+
+        与回写路径同语义（_write_back_to_cache 的负缓存记录）；单日/部分窗口不登记
+        （单日查不到 ≠ 整月无数据，停牌股次日照常交易）。之后同码同月查询在
+        _get_from_cache 覆盖校验即被判「已知缺」，不再进 #13 分支。
+        """
+        try:
+            cl = [codes] if isinstance(codes, str) else list(codes or [])
+            got = set() if tb is None or tb.empty else set(tb.index.get_level_values('code').unique())
+            still = [c for c in cl if c not in got]
+            if not still:
+                return
+            s0, e1 = pd.Timestamp(start_time), pd.Timestamp(end_time)
+            if pd.isna(s0) or pd.isna(e1):
+                return
+            cur = s0.normalize().replace(day=1)
+            with self._kline_cache_lock:
+                while cur <= e1:
+                    m_end = (cur + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+                    if s0 <= cur and e1 >= m_end:
+                        key = self._kline_cache_key(market, freq, adj_type, cur.strftime('%Y-%m'))
+                        neg = self._cache_missing_codes.setdefault(key, set())
+                        neg.update(still)
+                        cached = self.kline_cache.get(key)
+                        if cached is not None and len(cached):
+                            neg -= set(cached.index.get_level_values('code').unique())
+                    cur = cur + pd.offsets.MonthBegin(1)
+        except Exception as e:
+            logger.debug(f"[get_klines] #13 负缓存登记失败（不影响主流程）: {e}")
+
     _TB_CSV_COLS = ['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']
 
     def _klines_from_timebased_files(self, codes, market, freq, start_time, end_time, fields=None):
@@ -2633,13 +2793,14 @@ class DataCenter:
             while d <= end_n:
                 dp = os.path.join(base, f"{d.year}", f"{d.month:02d}", f"{d.day:02d}")
                 if os.path.isdir(dp):
-                    mp = os.path.join(dp, f"{market}_kline_merged.csv")
-                    if not os.path.exists(mp):
-                        cands = sorted(_glob.glob(
-                            os.path.join(dp, f"{market}_kline_*.csv")))
-                        mp = cands[0] if cands else None
-                    if mp and os.path.exists(mp):
+                    mp = self._resolve_tb_day_file(dp, market)
+                    if mp:
                         try:
+                            # 【S2 修复 2026-12-12】码集备忘：目标码都不在该日文件里 → 跳过解析
+                            _in_file = self._tb_day_codes(mp)
+                            if _in_file and cl and not (set(cl) & _in_file):
+                                d += pd.Timedelta(days=1)
+                                continue
                             with open(mp) as fh:
                                 head = fh.readline().lower()
                             has_header = ('time' in head) or ('code' in head)
@@ -2779,7 +2940,10 @@ class DataCenter:
         logger.debug(f"[缓存] get_klines缓存未命中: {market} {freq} codes={codes[:3] if isinstance(codes, list) else codes} start={start_time} end={end_time}")
 
         # 【性能优化】月度缓存miss时，对1m频率尝试日级缓存
-        if freq == '1m':
+        # 【S3 修复 2026-12-11】复权请求跳过日级缓存分支：_get_or_load_daily_klines
+        # 只按原始价加载（不传 adj_type、不按口径分键），复权请求走它会静默返回
+        # 未复权价——跳过，落到下方 data_interface 链路（带 adj_type）。
+        if freq == '1m' and not self._adj_skips_fast_path(adj_type, market):
             daily_result = self._get_or_load_daily_klines(
                 codes, market, freq, backtest_time or pd.Timestamp.now(), fields
             )
@@ -2833,12 +2997,32 @@ class DataCenter:
             query_codes = [_normalize_future_code(code) if isinstance(code, str) else code for code in codes]
             logger.debug(f"[DataCenter] 期货代码标准化: {codes[:3]} -> {query_codes[:3]}")
 
+        # 【S4 配套修复 2026-12-11】月缓存快照完整性。
+        # DataInterface.get_klines 现按请求时间精确裁剪（S4），而本函数把加载结果原样
+        # 回写月缓存（_write_back_to_cache——「缓存应含完整数据，返回策略前再
+        # _filter_future_data」）。若加载窗口右端停在回测时刻（end_time 已被钳到
+        # backtest_time+1bar），回写的月缓存在回测当日就截断在首查时刻；月缓存自愈
+        # 只按【日期粒度】判定（同日不触发），同日更晚的宽窗口查询命中月缓存即丢中间
+        # bar（实测 1m 复权：10:13 首查后 11:00 再查只到 10:13，丢 10:14~10:59）。
+        # 修复：加载窗口右端落在回测当日时扩到当日末尾——月缓存对「回测当日」始终是
+        # 完整快照（与预加载/修复前整天加载语义一致），历史日仍享受 S4 精确裁剪。
+        # 返回给策略前仍由下方 _filter_future_data 按 backtest_time 截断，无未来函数。
+        load_end = end_time
+        try:
+            if backtest_time is not None and end_time is not None:
+                _e = pd.Timestamp(end_time)
+                if _e.date() == pd.Timestamp(backtest_time).date():
+                    load_end = (_e.normalize() + pd.Timedelta(days=1)
+                                - pd.Timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+        except Exception as _ee:
+            logger.debug(f"[get_klines] 加载窗口右端扩展失败(用原窗口): {_ee}")
+
         result = self.data_interface.get_klines(
             codes=query_codes,
             market=market,
             freq=freq,
             start_date=start_time,
-            end_date=end_time,
+            end_date=load_end,
             fields=fields,
             adj_type=adj_type,
             use_cache=True
@@ -2872,14 +3056,28 @@ class DataCenter:
             # timebased 日目录（逻辑与 bt host _load_klines_timebased 对齐：表头
             # 嗅探[iquart 带表头 vs tushare 无] + 文件名 merged→glob 多形态）。
             # 只在空结果时触发，正常标的不进此路径；结果写回月缓存后续零成本。
-            tb = self._klines_from_timebased_files(
-                query_codes, market, freq, start_time, end_time, fields)
+            # 【S2 修复 2026-12-12】先做码集预检：目标码在窗口内任何日文件里都没出现
+            # （未上市新股/换码前的新代码段）→ 不解析大文件，直接判无数据；只有确实
+            # 出现在日文件里的码才进 #13 整表读取（原用例形态不变）。
+            _probe = self._tb_candidates(query_codes, market, freq, start_time, load_end)
+            tb = None
+            if _probe:
+                tb = self._klines_from_timebased_files(
+                    _probe, market, freq, start_time, load_end, fields)
+            else:
+                logger.info(f"[get_klines] #13 码集预检：{len(_cl)} 个目标码在窗口内日文件"
+                            f"均无数据，跳过整表解析 codes={display_codes}")
             if tb is not None and not tb.empty:
                 logger.info(f"[get_klines] #13 timebased 日文件回退命中: "
                             f"{len(tb)} 行 codes={display_codes}")
                 result = tb
                 self._write_back_to_cache(result, market, freq, requested_codes=query_codes,
                                           adj_type=adj_type)
+            # 【S2 修复】回退后仍无数据的代码：窗口完整覆盖的月份记入月负缓存——
+            # 此前「全空 → #13 → 仍空 → 不留任何痕迹」，同码每次查询都重来一遍
+            # （月预加载逐码触发，每个死代码 ≈ 21 个日文件 × 0.51s）。
+            self._tb_record_missing(query_codes, tb, market, freq, adj_type,
+                                    start_time, load_end)
 
         # 【O1优化】将加载的数据写回月度缓存，避免后续重复从磁盘加载
         # 注意：使用未过滤的result，因为缓存应包含完整月份数据；回写键按本次取数的

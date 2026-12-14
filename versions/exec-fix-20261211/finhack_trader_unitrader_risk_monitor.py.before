@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""净值监控与回撤三级熔断（M10-T5）。
+
+分级（默认阈值可配）：
+  warn   回撤 ≥ 5%   告警（on_warn 回调 + 审计），不动作
+  reduce 回撤 ≥ 8%   自动减仓：目标持仓 = 当前 × (1-reduce_ratio)，
+                     走 ReconcileExecutor（卖出方向天然受 available/T+1
+                     约束——熔断减仓不会制造 A 股 T+1 废单风暴）
+  halt   回撤 ≥ 10%  停止开仓：executor 置 guard（BUY 一律拒绝）；
+                     flatten=True 时同时全平（紧急撤离，默认关）
+
+峰值语义：running peak（新高上移不回落）；reset() 人工复位（如补仓后）。
+状态持久化：state_json 路径给定则落盘（跨进程重启保留峰值/halted）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any, Callable, Dict, Optional
+
+
+class DrawdownCircuitBreaker:
+    """通道无关熔断器（channel + executor 注入；也可独立对任意权益序列工作）。"""
+
+    DEFAULT_LEVELS = {'warn': 0.05, 'reduce': 0.08, 'halt': 0.10}
+
+    def __init__(self, channel=None, executor=None,
+                 levels: Optional[Dict[str, float]] = None,
+                 reduce_ratio: float = 0.5,
+                 flatten_on_halt: bool = False,
+                 state_json: Optional[str] = None,
+                 on_event: Optional[Callable[[str, Dict], None]] = None,
+                 log: Callable[[str], None] = print):
+        self.channel = channel
+        self.executor = executor
+        self.levels = dict(self.DEFAULT_LEVELS)
+        self.levels.update(levels or {})
+        self.reduce_ratio = float(reduce_ratio)
+        self.flatten_on_halt = bool(flatten_on_halt)
+        self.state_json = state_json
+        self.on_event = on_event
+        self.log = log
+        self.peak: float = 0.0
+        self.halted: bool = False
+        self.last_level: str = 'normal'
+        self.history = []            # [(ts, equity, drawdown, level)]
+        self._load_state()
+
+    # ------------------------------------------------------------------
+    def _load_state(self) -> None:
+        if self.state_json and os.path.exists(self.state_json):
+            try:
+                s = json.load(open(self.state_json, encoding='utf-8'))
+                self.peak = float(s.get('peak') or 0)
+                self.halted = bool(s.get('halted'))
+                self.last_level = s.get('last_level', 'normal')
+            except Exception:
+                pass
+
+    def _save_state(self) -> None:
+        if not self.state_json:
+            return
+        try:
+            tmp = self.state_json + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'peak': self.peak, 'halted': self.halted,
+                           'last_level': self.last_level,
+                           'updated': time.strftime('%F %T')}, f)
+            os.replace(tmp, self.state_json)
+        except Exception as e:
+            self.log(f'[breaker] 状态落盘失败: {e}')
+
+    def _emit(self, level: str, info: Dict[str, Any]) -> None:
+        info = {'level': level, 'ts': time.strftime('%F %T'), **info}
+        self.log(f'[breaker] {info}')
+        if self.on_event:
+            try:
+                self.on_event(level, info)
+            except Exception as e:
+                self.log(f'[breaker] on_event 回调异常: {e}')
+
+    # ------------------------------------------------------------------
+    def classify(self, equity: float) -> Dict[str, Any]:
+        """更新峰值并分级（不动作）。"""
+        if equity <= 0:
+            return {'level': 'normal', 'drawdown': 0.0}
+        if equity > self.peak:
+            self.peak = equity
+        dd = (self.peak - equity) / self.peak if self.peak > 0 else 0.0
+        level = 'normal'
+        if dd >= self.levels['halt']:
+            level = 'halt'
+        elif dd >= self.levels['reduce']:
+            level = 'reduce'
+        elif dd >= self.levels['warn']:
+            level = 'warn'
+        self.history.append((time.strftime('%F %T'), equity, round(dd, 4), level))
+        self.history = self.history[-500:]
+        return {'level': level, 'drawdown': round(dd, 4),
+                'equity': equity, 'peak': self.peak}
+
+    # ------------------------------------------------------------------
+    def check(self, equity: Optional[float] = None) -> Dict[str, Any]:
+        """主入口：拉权益（或显式传入）→ 分级 → 执行对应动作。"""
+        if equity is None:
+            acct = self.channel.get_account() if self.channel else None
+            equity = float((acct or {}).get('total') or 0)
+            if equity <= 0:
+                return {'level': 'unknown', 'reason': '权益不可得'}
+
+        st = self.classify(equity)
+        level = st['level']
+        prev, self.last_level = self.last_level, level
+
+        if level == 'warn' and prev != 'warn':
+            self._emit('warn', {**st, 'action': '告警（不动作）'})
+        elif level == 'reduce' and prev not in ('reduce', 'halt'):
+            self._emit('reduce', {**st, 'action': f'自动减仓 {self.reduce_ratio:.0%}'})
+            self._do_reduce()
+        elif level == 'halt':
+            if prev != 'halt':
+                self._emit('halt', {**st,
+                                    'action': '停止开仓' +
+                                    ('+全平' if self.flatten_on_halt else '')})
+                self._do_halt()
+            else:  # 已 halt：保持，仅刷新峰值记录
+                pass
+        elif level == 'normal' and prev != 'normal':
+            self._emit('recover', {**st, 'action': '回撤修复'})
+            self._unhalt()
+        self._save_state()
+        return st
+
+    # ------------------------------------------------------------------
+    def _do_reduce(self) -> None:
+        """自动减仓：目标 = 当前 × (1-reduce_ratio)，走执行器（过 T+1/限额）。"""
+        if not (self.channel and self.executor):
+            self._emit('reduce', {'error': 'channel/executor 未注入，跳过减仓'})
+            return
+        try:
+            positions = self.channel.get_positions() or []
+            prices = getattr(self.channel, 'last_prices', None) or {}
+            target = {}
+            for p in positions:
+                sym = p.get('symbol')
+                vol = float(p.get('volume') or 0)
+                if sym and vol > 0:
+                    keep = int(vol * (1 - self.reduce_ratio))
+                    target[sym] = keep   # 少于目标的部分被执行器卖出
+            rep = self.executor.reconcile(target, prices)
+            self._emit('reduce_done', {'summary': rep.summary(),
+                                       'residual': rep.residual_target})
+        except Exception as e:
+            self._emit('reduce_error', {'error': f'{type(e).__name__}: {e}'})
+
+    def _do_halt(self) -> None:
+        self.halted = True
+        if self.executor is not None:
+            self.executor.halt_open = True     # 执行器拒新开仓（BUY）
+        if self.flatten_on_halt and self.channel and self.executor:
+            try:
+                positions = self.channel.get_positions() or []
+                prices = getattr(self.channel, 'last_prices', None) or {}
+                self.executor.reconcile({p['symbol']: 0 for p in positions
+                                         if p.get('volume')}, prices)
+            except Exception as e:
+                self._emit('halt_flatten_error', {'error': str(e)})
+
+    def _unhalt(self) -> None:
+        self.halted = False
+        if self.executor is not None:
+            self.executor.halt_open = False
+
+    def reset(self) -> None:
+        """人工复位（峰值归零重学；halt 解除）。"""
+        self.peak = 0.0
+        self.last_level = 'normal'
+        self._unhalt()
+        self._save_state()
+        self._emit('reset', {'action': '人工复位'})

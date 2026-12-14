@@ -52,8 +52,16 @@ def sanitize_run_id(raw: str) -> str:
 def make_run_id(market: str, strategy: str, freq: str, mode: str,
                 ts: Optional[datetime] = None) -> str:
     ts = ts or datetime.now()
+    # 【2026-12-10 修复】秒级时间戳在同秒同策略并发时撞 run 目录（flush 全量重写互相
+    # 覆盖）——追加微秒+短随机后缀保证唯一；ts 显式传入（重放/测试定 timestamp）时
+    # 保持确定性输出以便既有引用不受影响。
+    if ts is None:
+        import random as _random
+        suffix = f"{ts.microsecond:06d}{_random.randrange(100):02d}"
+    else:
+        suffix = f"{ts.microsecond:06d}"
     return sanitize_run_id(
-        f"paper_{ts.strftime('%Y%m%d_%H%M%S')}_{market}_{strategy}_{freq}_{mode}")
+        f"paper_{ts.strftime('%Y%m%d_%H%M%S')}{suffix}_{market}_{strategy}_{freq}_{mode}")
 
 
 def _atomic_write(df: pd.DataFrame, path_noext: str) -> None:

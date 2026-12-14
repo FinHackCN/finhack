@@ -460,7 +460,9 @@ class TestFrameworkContract:
         core.append_args()
         a = core.args
         assert a.vendor == 'akshare'
-        assert (a.start_date, a.with_adj, a.request_interval, a.end_date, a.limit) == ('20100101', 'true', '0.3', '', '7')
+        # 【2026-12-10】append_args 布尔字面量转换：conf 的 with_adj=true 现在直接落为
+        # bool True（旧为字符串 'true'，靠 _as_bool 兜底）；语义等价，形态更正确。
+        assert (a.start_date, a.with_adj, a.request_interval, a.end_date, a.limit) == ('20100101', True, '0.3', '', '7')
         c = ac.AkshareCollector(args=a)                            # 原样喂给采集器
         assert (c.limit, c.with_adj, c.start_date, c.retry_waits) == (7, True, '20100101', ac.DEFAULT_RETRY_WAITS)
         assert c.end_date == dt.date.today().strftime('%Y%m%d') and c.request_interval == 0.3

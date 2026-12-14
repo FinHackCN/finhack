@@ -64,7 +64,8 @@ def _reads():
             self.mod = mod
 
         def visit_Attribute(self, node):
-            if isinstance(node.ctx, ast.Load) and _is_args(node.value):
+            # args.get('k', …) 读的是键 k，不是名为 get 的参数（父节点 visit_Call 已把它标记）
+            if isinstance(node.ctx, ast.Load) and _is_args(node.value) and not getattr(node, '_call_func', False):
                 out[self.mod].add(node.attr)
             self.generic_visit(node)
 
@@ -76,8 +77,13 @@ def _reads():
 
         def visit_Call(self, node):
             f = node.func
+            if isinstance(f, ast.Attribute) and f.attr == 'get' and _is_args(f.value):
+                f._call_func = True                      # dict 形式的参数对象：args.get('k', default)
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    out[self.mod].add(node.args[0].value)
             if isinstance(f, ast.Name) and f.id in ('getattr', 'hasattr') and len(node.args) >= 2 and _is_args(node.args[0]) \
-                    and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) \
+                    and node.args[1].value != 'get':             # hasattr(args, 'get')：探的是 dict 接口，不是参数 get
                 out[self.mod].add(node.args[1].value)
             self.generic_visit(node)
 

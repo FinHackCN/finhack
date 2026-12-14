@@ -152,7 +152,11 @@ class DefaultTrader:
 
         hassql='select id from backtest where instance_id="%s"' % (context.id)
         has=DB.select_to_df(hassql,'finhack')
-        if(not has.empty and args['replace'].lower()[0:1]!="t"): 
+        # 【2026-12-11】append_args 布尔字面量转换后 args['replace'] 可能是真 bool（conf
+        # replace=false → False），旧 `.lower()` 会 AttributeError——类型兼容（bool/str 同语义）。
+        _rep = args.get('replace', False) if hasattr(args, 'get') else getattr(args, 'replace', False)
+        _rep_yes = _rep if isinstance(_rep, bool) else str(_rep).strip().lower()[0:1] == "t"
+        if(not has.empty and not _rep_yes): 
             log("存在相同回测记录，本次回测结束！")
             return  
 

@@ -91,6 +91,23 @@ def registered_value_options(parser):
     return keys
 
 
+def _coerce_bool_like(v):
+    """布尔字面量字符串 → bool（仅精确 'true'/'false'，大小写不敏感；其余原样返回）。
+
+    【2026-12-10 根治】args.conf 的布尔值以字符串注入 args（argparse Namespace 不做类型
+    转换），而下游 `getattr(args, 'append', False)` 直接做真值判断——'false' 是非空字符串
+    恒为真。实证危害：finhack kline cache 配置 append=false 仍走 append 短路，对已存在
+    parquet 的年份重建静默无效。与 64105ff（vendor 裸写法）同族，本函数统一根治。
+    """
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s == 'true':
+            return True
+        if s == 'false':
+            return False
+    return v
+
+
 def build_namespace(parser, argv, cfg_items):
     """把「配置默认值 + 命令行覆盖项」合成最终参数命名空间（纯函数，可单测）。
 
@@ -116,12 +133,12 @@ def build_namespace(parser, argv, cfg_items):
     value_keys = registered | {k for k, _d in cfg_items} | eq_keys
     cmdline_args = {}
     for _pos, key, value in collect_cli_overrides(argv, value_keys):
-        cmdline_args[key] = value          # 按出现顺序，后者覆盖前者
+        cmdline_args[key] = _coerce_bool_like(value)   # 按出现顺序，后者覆盖前者
 
     args_list = {}
     for key, default in cfg_items:         # 命令行没给的键才用配置值
         if key not in cmdline_args:
-            args_list[key] = default
+            args_list[key] = _coerce_bool_like(default)
     args_list.update(cmdline_args)         # 命令行参数（优先级最高）
 
     group = parser.add_argument_group('config')

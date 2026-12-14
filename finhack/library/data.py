@@ -419,7 +419,8 @@ class DataInterface:
             if cached_data is not None:
                 # 【性能优化】改为debug级别
                 logger.debug(f"[Cache] 从缓存获取K线数据: {len(codes)} 只股票, {len(cached_data)} 条记录")
-                return cached_data
+                # 【S9 修复 2026-12-11】返回副本，防调用方就地修改污染缓存
+                return cached_data.copy()
             else:
                 logger.debug(f"[Cache] 缓存未命中: {len(codes)} 只股票")
 
@@ -478,9 +479,49 @@ class DataInterface:
             # 横截面算子 groupby('time') 分裂(如 us_stock 夏令时 21:30/22:30 双戳)。
             data = self._normalize_kline_time(data, market)
 
+            # 【S4 修复 2026-12-11】按请求时间精确过滤。
+            # 原实现：timebased 路径只按日期挑文件不裁时间（6 分钟请求返回 86,400 行，
+            # crypto 最远越过 end 8h54m）；CSV 路径 normalize() 放宽整天。加载粒度是
+            # 「天」，这里统一裁到 [start_dt, end_dt]。此时钟面已归一为市场本地 naive，
+            # 与请求时间同钟面可直接比较。DataCenter 策略路径有 _filter_future_data
+            # 兜上界，但 factor/baseFields、indicatorEngine 等直接调用方没有——必须在此收口。
+            if not data.empty:
+                try:
+                    if isinstance(data.index, pd.MultiIndex) and 'time' in (data.index.names or []):
+                        _t = data.index.get_level_values('time')
+                    elif 'time' in data.columns:
+                        _t = pd.DatetimeIndex(data['time'])
+                    else:
+                        _t = None
+                    if _t is not None and isinstance(_t, pd.DatetimeIndex) and len(_t):
+                        _in_window = (_t >= start_dt) & (_t <= end_dt)
+                        if not bool(_in_window.all()):
+                            before = len(data)
+                            data = data.loc[_in_window] if _in_window.ndim == 1 else data
+                            logger.debug(f"[S4] 按请求时间裁剪: {before} -> {len(data)} 行 "
+                                         f"({start_dt} ~ {end_dt})")
+                except Exception as _e:
+                    logger.warning(f"[S4] 时间过滤失败(返回未裁剪数据): {_e}")
+
             # 应用复权
             if adj_type != 'none' and market in ['cn_stock', 'cn_fund']:
                 data = self._apply_adjustment(data, market, adj_type)
+
+            # 【S9 修复 2026-12-11】先完成索引修复与 dtype 优化再入缓存，且返回副本：
+            # 原实现 put 原对象后由 _optimize_dtypes 就地改缓存对象，且命中时直接
+            # 返回缓存对象——调用方就地修改即污染缓存（close 改 -1 后下次同参查询
+            # 拿到 -1，实证）。
+
+            # 检查返回数据的索引结构
+            if not data.empty:
+                if not hasattr(data.index, 'names') or 'code' not in data.index.names:
+                    logger.warning(f"[DataInterface] 索引结构不正确，尝试修复")
+                    if 'code' in data.columns and 'time' in data.columns:
+                        data = data.set_index(['time', 'code'])
+                    elif 'code' in data.columns:
+                        data = data.set_index('code')
+
+            data = self._optimize_dtypes(data)
 
             # 缓存结果（含负缓存：空结果也缓存）
             # 否则对"无数据 symbol+日期组合"（crypto 小币/退市币）每次查询都触发慢速
@@ -493,22 +534,10 @@ class DataInterface:
                 else:
                     logger.debug(f"[Cache] 已缓存数据: {len(data)}条记录")
 
-            # 【内存优化】优化数据类型
-            data = self._optimize_dtypes(data)
-
-            # 检查返回数据的索引结构
-            if not data.empty:
-                if not hasattr(data.index, 'names') or 'code' not in data.index.names:
-                    logger.warning(f"[DataInterface] 索引结构不正确，尝试修复")
-                    if 'code' in data.columns and 'time' in data.columns:
-                        data = data.set_index(['time', 'code'])
-                    elif 'code' in data.columns:
-                        data = data.set_index('code')
-
             if data.empty:
                 logger.warning(f"[DataInterface] 返回空DataFrame！codes={len(codes)}, market={market}, freq={freq}")
 
-            return data
+            return data.copy()
 
         except RecursionError:
             # 栈溢出（多见于 pandas dtype 推断在深栈/畸形数据下触发）。
@@ -1139,6 +1168,15 @@ class DataInterface:
             if available_fields:
                 df = df[available_fields]
 
+            # 【S5 读取端兜底 2026-12-11】价格列统一 float64：存量 parquet（写入端
+            # 2026-12-11 之前生成）schema 为 float32，同一数据经 parquet 与 CSV 路径
+            # 返回的 dtype 不同（S10 的 dtype 漂移源之一）；float32 价 ×100 股仍是
+            # float32，污染撮合/账务（invariant I1 float32 精度带）。写入端修复后
+            # 新建 parquet 即 float64，此处兜住旧文件。
+            for _pf in ('open', 'high', 'low', 'close'):
+                if _pf in df.columns and df[_pf].dtype != 'float64':
+                    df[_pf] = df[_pf].astype('float64')
+
             # 排序索引
             df = df.sort_index()
 
@@ -1368,8 +1406,11 @@ class DataInterface:
                         year_data['code'] = symbol
 
                     # 精确过滤（前缀过滤是粗筛，这里做精确时间范围过滤）
-                    start_dt = pd.to_datetime(start_date).normalize()
-                    end_dt = pd.to_datetime(end_date).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+                    # 【S4 修复 2026-12-11】按原始起止时间过滤（原 normalize() 把时间
+                    # 放宽到整天：请求 10:00~10:05 返回整天 720 行）。get_klines 入口
+                    # 已对「只传日期」的 start/end 补 00:00:00/23:59:59，整天请求不受影响。
+                    start_dt = pd.to_datetime(start_date)
+                    end_dt = pd.to_datetime(end_date)
 
                     # 已通过slice去掉了时区，无需再tz_localize(None)
                     filtered_count = len(year_data)
@@ -1447,7 +1488,8 @@ class DataInterface:
             cached_data = self.kline_cache.get(cache_key)
             if cached_data is not None:
                 logger.debug(f"从缓存获取行情数据: {len(codes)} 只股票")
-                return cached_data
+                # 【S9 修复 2026-12-11】返回副本，防调用方就地修改污染缓存
+                return cached_data.copy()
         
         # 从数据源获取
         try:
@@ -2211,19 +2253,23 @@ class DataInterface:
             calendar_df = pd.read_csv(calendar_file)
 
             # 过滤条件
+            # 【S7 修复 2026-12-11】is_open==1 过滤移出日期分支：原实现只在传了
+            # start/end 日期时过滤，无日期参数返回全部行（13,527 天含 3,864 个周末，
+            # is_open==1 仅 9,040 行）。带日期参数的行为（日期过滤 + is_open）不变。
+            calendar_df['cal_date'] = calendar_df['cal_date'].astype(str)
+
             if start_date or end_date:
                 if isinstance(start_date, (str, date)):
                     start_date_int = int(str(start_date).replace('-', ''))
                 if isinstance(end_date, (str, date)):
                     end_date_int = int(str(end_date).replace('-', ''))
 
-                calendar_df['cal_date'] = calendar_df['cal_date'].astype(str)
-
                 if start_date:
                     calendar_df = calendar_df[calendar_df['cal_date'].astype(int) >= start_date_int]
                 if end_date:
                     calendar_df = calendar_df[calendar_df['cal_date'].astype(int) <= end_date_int]
 
+            if 'is_open' in calendar_df.columns:
                 calendar_df = calendar_df[calendar_df['is_open'] == 1]
 
             # 转换为date对象
@@ -2614,39 +2660,31 @@ class DataInterface:
                 )
                 
                 # 应用复权计算
+                # 【S6+S8 修复 2026-12-11】首/末因子直接从 symbol_adj（本查询已加载的
+                # 该标的全部历史因子）按日期排序取。
+                # S6：原实现 iloc[0]/iloc[-1] 按文件行序取——cn_stock_adj.csv 主体按
+                #   日期分块、2000 年前是后补行，788/6178 个 code 的首行不是其最早日期
+                #   （600881.SH 9.80 vs 87.86），后复权价被等比低估 1.1~9 倍。
+                # S8：原实现每标的再调 2 次 get_adj_factors → 整表 copy+isin 过滤
+                #   1874 万行（实测 0.3s/标的，5500 只约 24 分钟/次），且缓存键按
+                #   codes 列表区分逐标的撑爆 reference_cache。
+                _sym_factors = symbol_adj[['date', 'adj_factor']].dropna(
+                    subset=['adj_factor']).sort_values('date')
+
                 if adj_type == 'front':
                     # 前复权：当前价格 = 原始价格 * 当前复权因子 / 最新复权因子
-                    # 获取该股票历史上的最新复权因子（不限于查询日期范围）
-                    latest_adj_factors = self.get_adj_factors(
-                        market=market,
-                        codes=[symbol],
-                        start_date=None,
-                        end_date=None,  # 获取全部历史数据
-                        use_cache=True
-                    )
-                    # 【2026-12-12 晚 走查 B67】最新因子 = 该标的最晚一天的因子（按日期取），不是文件里的最后一行——
-                    # cn_stock_adj.csv 是按日期分块追加的，后补的历史块排在文件后段，行序 ≠ 日期序
-                    latest_adj_factor = (latest_adj_factors.sort_values('date', kind='stable')['adj_factor'].dropna().iloc[-1]
-                                         if not latest_adj_factors.empty else 1.0)
-                    
+                    latest_adj_factor = (
+                        _sym_factors['adj_factor'].iloc[-1] if not _sym_factors.empty else 1.0)
+
                     for field in available_price_fields:
                         if field in merged_data.columns and not merged_data['adj_factor'].isna().all():
                             merged_data[field] = merged_data[field] * merged_data['adj_factor'] / latest_adj_factor
-                
+
                 elif adj_type == 'back':
                     # 后复权：当前价格 = 原始价格 * 当前复权因子 / 首个复权因子
-                    # 获取该股票历史上的首个复权因子
-                    first_adj_factors = self.get_adj_factors(
-                        market=market,
-                        codes=[symbol],
-                        start_date=None,
-                        end_date=None,  # 获取全部历史数据
-                        use_cache=True
-                    )
-                    # 【走查 B67】首个因子 = 该标的最早一天的因子（按日期取），不是文件里的第一行
-                    first_adj_factor = (first_adj_factors.sort_values('date', kind='stable')['adj_factor'].dropna().iloc[0]
-                                        if not first_adj_factors.empty else 1.0)
-                    
+                    first_adj_factor = (
+                        _sym_factors['adj_factor'].iloc[0] if not _sym_factors.empty else 1.0)
+
                     for field in available_price_fields:
                         if field in merged_data.columns and not merged_data['adj_factor'].isna().all():
                             merged_data[field] = merged_data[field] * merged_data['adj_factor'] / first_adj_factor

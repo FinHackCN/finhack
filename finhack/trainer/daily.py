@@ -56,7 +56,10 @@ def _resolve_model_file(model_id, algorithm):
             else:
                 p = os.path.join(DATA_DIR, 'models', f'ml_{base_algo}_{wid}.pkl')
             return p if os.path.exists(p) else None
-        except Exception:
+        except Exception as ex:
+            # 【2026-12-10】不再裸吞：DB 故障伪装成 model_file_missing 会静默跳过日更；
+            # 打日志后仍返回 None（保持调用方语义），但原因可查。
+            print(f'[daily] _resolve_model_file 查询异常 model={model_id}: {ex}', flush=True)
             return None
     if str(algorithm) == 'lgb' or str(algorithm) == 'lightgbm':
         p = os.path.join(DATA_DIR, 'models', f'lgb_model_{model_id}.txt')
@@ -74,6 +77,26 @@ def _latest_feature_date(features, market, freq, lookback_end):
         return None
     t = df.index.get_level_values('time').max()
     return t.strftime('%Y%m%d') if hasattr(t, 'strftime') else str(t)[:10].replace('-', '')
+
+
+def _extract_processors(config_json):
+    """从 auto_train.config_json 提取训练时 processors 链（无/损坏/空 → None）。
+
+    注意：recorder 落库时有 .replace 单引号转义（有损），解析失败时降级 None——
+    此时不回放 processors，与旧行为一致（不比错误回放更坏）；日志可见。
+    """
+    import json as _json
+    if not config_json or str(config_json) in ('nan', 'None'):
+        return None
+    try:
+        cfg = _json.loads(str(config_json))
+        procs = cfg.get('processors') if isinstance(cfg, dict) else None
+        if not procs:
+            return None
+        return [str(p) for p in procs]
+    except Exception as ex:
+        print(f'[daily] config_json 解析失败（不回放 processors）: {ex}', flush=True)
+        return None
 
 
 def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
@@ -96,11 +119,11 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
         where_extra += f" AND market='{market}'"
     try:
         models = DB.select_to_df(
-            f"SELECT hash, features, algorithm, market, freq, shift FROM auto_train "
+            f"SELECT hash, features, algorithm, market, freq, shift, config_json FROM auto_train "
             f"WHERE daily_pred=1{where_extra}", 'finhack')
     except Exception as ex:
         models = DB.select_to_df(
-            f"SELECT hash, features, algorithm, market, freq, shift FROM auto_train WHERE 1=1{where_extra}", 'finhack')
+            f"SELECT hash, features, algorithm, market, freq, shift, config_json FROM auto_train WHERE 1=1{where_extra}", 'finhack')
         if models is not None and not models.empty:
             models = models[models['hash'].isin(only_models or [])]
     results, n_ok, n_skip = [], 0, 0
@@ -147,7 +170,19 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
                                            start_date=lookback_start, end_date=yesterday)
             if df is None or df.empty:
                 raise ValueError('feature_load_empty')
-            df = df.groupby(level='code').ffill().fillna(0)
+            # 【2026-12-10 修复】对齐训练侧特征口径：
+            # 1) 去掉 fillna(0)——训练默认保 NaN（trainer.py P1-B6：LGB 原生缺失方向学习），
+            #    推理侧洗 0 会造成同特征两套分布；sklearn 分支 predict 前 fillna(0)
+            #    （与 SklearnTrainer.pred 同语义）。
+            # 2) 回放训练时的 processors 链（M5-D）——processors 训练的模型若推理不回放，
+            #    特征口径漂移，预测质量静默劣化。processors 从 auto_train.config_json 取。
+            df = df.groupby(level='code').ffill()
+            procs = _extract_processors(m.get('config_json'))
+            if procs:
+                from finhack.trainer.processors import run_processors
+                feat_cols = [c for c in feats if c in df.columns]
+                df = run_processors(df, feat_cols, procs)
+                st['processors'] = ','.join(procs)
             last_day = df.index.get_level_values('time').max()
             snap = df[df.index.get_level_values('time') == last_day]
             if len(snap) < min_codes:

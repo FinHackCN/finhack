@@ -25,6 +25,18 @@ from finhack.library.db import DB
 _CONN = 'finhack'
 
 
+def _json_sql_safe(obj) -> str:
+    """JSON 序列化且 SQL 字面量安全（MySQL/SQLite/DuckDB 通用）。
+
+    【2026-12-10 修复】旧实现 ensure_ascii=False + .replace("'", '"')：把内容里的
+    单引号字符改写成双引号——数据有损且 JSON 非法。新实现：ensure_ascii=True
+    （非 ASCII 转 unicode 转义）再把单引号转 u0027 转义（JSON 标准转义，json.loads
+    无损还原；SQL 字面量内不再含裸单引号）。根治而非规避；参数化收口另批。
+    """
+    return json.dumps(obj, ensure_ascii=True, default=str).replace("'", '\\u0027')
+
+
+
 def _table_exists(table):
     try:
         r = DB.select_to_df(
@@ -123,14 +135,15 @@ def new_run(run_type='single', model_id=None, algorithm=None, market='cn_stock',
             config=None, status='running'):
     """开 run：返回 run_id。config 序列化进 config_json。"""
     run_id = uuid.uuid4().hex[:12] + datetime.now().strftime('%m%d%H%M')
-    cfg = json.dumps(config or {}, ensure_ascii=False, default=str)
+    # 【2026-12-10 修复】见 _json_sql_safe：内容无损且 SQL 字面量安全
+    cfg = _json_sql_safe(config or {})
     try:
         ensure_tables()
         DB.exec(
             "INSERT INTO train_runs (run_id, run_type, model_id, algorithm, market, freq, "
             "config_json, code_version, status) VALUES ('%s','%s','%s','%s','%s','%s','%s','%s','%s')"
             % (run_id, run_type, model_id or '', algorithm or '', market, freq,
-               cfg.replace("'", '"'), code_version(), status), _CONN)
+               cfg, code_version(), status), _CONN)
     except Exception as ex:
         print(f"[recorder] new_run 降级: {ex}")
     return run_id
@@ -143,8 +156,7 @@ def finish_run(run_id, model_id=None, status='ok', metrics=None):
         if model_id:
             sql += f", model_id='{model_id}'"
         if metrics:
-            sql += ", metrics_json='%s'" % json.dumps(
-                metrics, ensure_ascii=False, default=str).replace("'", '"')
+            sql += ", metrics_json='%s'" % _json_sql_safe(metrics)
         sql += f" WHERE run_id='{run_id}'"
         DB.exec(sql, _CONN)
     except Exception as ex:
@@ -158,13 +170,11 @@ def sync_model_row(model_id, run_id=None, config=None, metrics=None, code_ver=No
         if run_id:
             sets.append(f"run_id='{run_id}'")
         if config is not None:
-            sets.append("config_json='%s'" % json.dumps(
-                config, ensure_ascii=False, default=str).replace("'", '"'))
+            sets.append("config_json='%s'" % _json_sql_safe(config))
         if code_ver:
             sets.append(f"code_version='{code_ver}'")
         if metrics is not None:
-            sets.append("metrics_json='%s'" % json.dumps(
-                metrics, ensure_ascii=False, default=str).replace("'", '"'))
+            sets.append("metrics_json='%s'" % _json_sql_safe(metrics))
         if sets:
             DB.exec(f"UPDATE auto_train SET {', '.join(sets)} WHERE hash='{model_id}'", _CONN)
     except Exception as ex:

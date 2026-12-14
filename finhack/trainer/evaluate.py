@@ -53,8 +53,8 @@ def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 2
     end_date = str(end_date).replace('-', '')[:8]
 
     # 主 horizon = 模型训练 shift（评估口径与训练目标一致）
-    hz_main = shift if shift in tuple(horizons) else shift
-    all_h = sorted(set(tuple(horizons) + (hz_main,)))
+    # 【2026-12-10】清理死代码：原 `shift if shift in tuple(horizons) else shift` 两分支相同。
+    all_h = sorted(set(tuple(horizons) + (shift,)))
 
     base = factorManager.loadFactors(market=market, freq=freq,
                                      matrix_list=['open', 'close'] + [pname],
@@ -70,7 +70,7 @@ def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 2
            'n_rows': int(len(df)), 'horizons': list(all_h)}
 
     # ---- 主 horizon：IC 序列 / IR / 胜率 ----
-    h = hz_main
+    h = shift
     df['ret'] = df.groupby('code', group_keys=False).apply(
         lambda x: x['close'].shift(-h) / x['open'].shift(-1))
     d = df.dropna(subset=[pname, 'ret'])

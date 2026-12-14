@@ -93,7 +93,7 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
                 from scipy.stats import ks_2samp
                 lookback = tail[tail.index.get_level_values('time') >=
                                 pd.Timestamp(last_day) - pd.Timedelta(days=lookback_days)]
-                hist = lookout_days(lookback, last_day)
+                hist = lookback_days_values(lookback, last_day)
                 if len(d1) >= 50 and len(hist) >= 200:
                     ks = float(ks_2samp(d1.iloc[:, 0].values, hist).statistic)
                     r['ks_stat'] = round(ks, 4)
@@ -122,11 +122,15 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
         # 落库（逐行，失败降级）
         try:
             detail = json.dumps({k: v for k, v in r.items() if k not in ('level',)},
-                                ensure_ascii=False, default=str).replace("'", '"')
+                                ensure_ascii=True, default=str)
+            # 【2026-12-10 修复】lag_days=0 被 `or 'NULL'` falsy 误伤落成 NULL——
+            # 改为显式 None 判断（lag_days=0 是合法值：特征当日即最新）。
+            lag_v = r.get('lag_days')
+            lag_sql = 'NULL' if lag_v is None else int(lag_v)
             DB.exec(
                 "INSERT INTO train_monitor (model_id, check_date, freshness, lag_days, coverage, "
                 "ks_stat, lagged_ic, level, detail) VALUES ('%s','%s','%s',%s,%s,%s,%s,'%s','%s')"
-                % (mid, today, r.get('freshness') or '', r.get('lag_days') or 'NULL',
+                % (mid, today, r.get('freshness') or '', lag_sql,
                    r.get('coverage') if r.get('coverage') is not None else 'NULL',
                    r.get('ks_stat') if r.get('ks_stat') is not None else 'NULL',
                    r.get('lagged_ic') if r.get('lagged_ic') is not None else 'NULL',
@@ -152,9 +156,17 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
     return payload
 
 
-def lookout_days(df, exclude_day):
-    """近 lookback 日的 pred 值 pooled（排除末日）。"""
+def lookback_days_values(df, exclude_day):
+    """近 lookback 日的 pred 值 pooled（排除末日）。
+
+    【2026-12-10】原函数名 lookout_days 系拼写错误（应为 lookback），改名并保留旧名
+    别名一版以防外部引用。
+    """
     return df[df.index.get_level_values('time') < pd.Timestamp(exclude_day)].iloc[:, 0].values
+
+
+# 兼容别名（旧名拼写错误，本仓内已改用新名）
+lookout_days = lookback_days_values
 
 
 def _lagged_ic(mid, market, freq, today, shift):

@@ -57,6 +57,10 @@ class DrawdownCircuitBreaker:
                 self.last_level = s.get('last_level', 'normal')
             except Exception:
                 pass
+        # 【2026-12-10 修复】重启回填：halted 持久化后 executor.halt_open 也要恢复，
+        # 否则进程重启后到下一次 check() 之间「停止开仓」实际失效。
+        if self.halted and self.executor is not None:
+            self.executor.halt_open = True
 
     def _save_state(self) -> None:
         if not self.state_json:
@@ -84,7 +88,14 @@ class DrawdownCircuitBreaker:
     def classify(self, equity: float) -> Dict[str, Any]:
         """更新峰值并分级（不动作）。"""
         if equity <= 0:
-            return {'level': 'normal', 'drawdown': 0.0}
+            # 【2026-12-10 修复】权益非正（现金耗尽/数据异常）不应返回 normal——
+            # 旧逻辑会让归零权益走「回撤修复」分支解除熔断。安全语义：
+            # 有峰值基准则等价满回撤（halt）；无基准则状态不可知。
+            if self.peak > 0:
+                return {'level': 'halt', 'drawdown': 1.0,
+                        'equity': equity, 'peak': self.peak}
+            return {'level': 'unknown', 'drawdown': 0.0,
+                    'equity': equity, 'peak': 0.0}
         if equity > self.peak:
             self.peak = equity
         dd = (self.peak - equity) / self.peak if self.peak > 0 else 0.0

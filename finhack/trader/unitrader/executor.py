@@ -255,9 +255,10 @@ class ReconcileExecutor:
             oc.outcome = 'TIMEOUT_FOUND'
             self._classify(oc, found)
             return oc
-        # 查单能力不可用（非 HTTP 通道）
+        # 查单能力不可用（非 HTTP 通道）或查单失败——保留真实原因，勿覆盖
         oc.outcome = 'TIMEOUT_SUSPECT'
-        oc.note = '通道无查单能力（人工接管）'
+        if not oc.note:
+            oc.note = '通道无查单能力（人工接管）'
         return oc
 
     def _classify(self, oc: OrderOutcome, last: Dict[str, Any]) -> None:
@@ -270,14 +271,22 @@ class ReconcileExecutor:
             oc.filled_volume = oc.volume
         elif st in ('REJECTED', 'EXPIRED', 'NOT_FOUND'):
             oc.outcome = 'REJECTED' if not oc.outcome == 'TIMEOUT_FOUND' else oc.outcome
-        elif st in ('CANCELLED', 'PARTIALLY_FILLED', 'NEW', 'UNKNOWN',
-                    'PENDING_NEW', ''):
-            # 部分成交/未成交超时 → 撤单锁量
+        elif st in ('CANCELLED', 'PARTIALLY_FILLED', 'NEW', 'PENDING_NEW'):
+            # 在场可撤单（已知状态）→ 撤单锁量。撤单失败必须显式结局：
+            # 静默按成功归档会让残量继续成交而账实漂移（2026-12-10 修复）。
+            cancel_ok = False
+            cancel_err = None
             if oc.order_id:
                 try:
-                    self.channel.cancel_order(oc.order_id)
-                except Exception:
-                    pass
+                    cancel_ok = bool(self.channel.cancel_order(oc.order_id))
+                except Exception as e:                     # noqa: BLE001
+                    cancel_err = e
+            if oc.order_id and not cancel_ok:
+                oc.outcome = 'CANCEL_FAILED'
+                oc.note = (f'超时撤单失败（残量可能继续成交，人工接管）'
+                           f'{"：" + str(cancel_err) if cancel_err else "（通道返回未成功）"}'
+                           + (f'，已成交 {oc.filled_volume}/{oc.volume}' if oc.filled_volume > 0 else ''))
+                return
             if oc.filled_volume > 0:
                 if oc.outcome != 'TIMEOUT_FOUND':
                     oc.outcome = 'PARTIAL'
@@ -286,6 +295,12 @@ class ReconcileExecutor:
                 if oc.outcome != 'TIMEOUT_FOUND':
                     oc.outcome = 'CANCELLED'
                 oc.note = f'超时撤单，零成交（status={st}）'
+        elif st in ('UNKNOWN', ''):
+            # 状态不可知（查单失败兑底/盲窗）→ 不撤单不归档，人工接管。
+            # 旧逻辑把 UNKNOWN 也当在场单撤掉——撤单本身可能失败且结局失真。
+            oc.outcome = 'TIMEOUT_SUSPECT'
+            oc.note = f'超时时状态不可知（status={st!r}），不撤单，人工接管'
+            return
         else:
             oc.outcome = oc.outcome if oc.outcome == 'TIMEOUT_FOUND' else st
 

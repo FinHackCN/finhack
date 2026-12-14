@@ -6,6 +6,7 @@ from functools import partial
 
 import ast
 import contextlib
+import threading
 import time
 import datetime
 import builtins
@@ -44,18 +45,28 @@ class FormulaEvalError(Exception):
 #     fwd()/entry/exit 锚合法，labelEngine 自有命名空间求值。
 # alphaEngine.calc 的 _domain='label' 仅供旧标签路径（labels.py 'mv' 既有公式）
 # 保留一个版本周期的旁路；因子生产链 computeAlpha/_process_alpha_df 无旁路参数。
-_CURRENT_DOMAIN = ['factor']   # 进程级当前域（multiprocessing worker 各自独立）
+# 当前语法域（factor/label）按**线程**隔离（2026-12-12 leak-guard-fix：原为进程级列表，dashboard
+# 多线程下 label 域求值期间并发的 factor 求值会读到 label 域→运行期守卫被绕过）。
+# mp.Pool worker（fork/spawn）默认 factor 域：fork 继承的是建池线程的域状态——computeAlphaBatch
+# 在主线程默认 factor 域下建池；**禁止在 label 域 with 块内建进程池**（见 _domain_scope 注释）。
+_DOMAIN_TLS = threading.local()
+
+
+def _current_domain():
+    """当前线程的语法域（未设置=factor）。守卫与 _domain_scope 统一经此读写。"""
+    return getattr(_DOMAIN_TLS, 'domain', 'factor')
 
 
 @contextlib.contextmanager
 def _domain_scope(domain='factor'):
-    """临时切换公式求值语法域（factor/label），退出恢复。"""
-    old = _CURRENT_DOMAIN[0]
-    _CURRENT_DOMAIN[0] = domain
+    """临时切换**当前线程**的公式求值语法域（factor/label），退出恢复。
+    注意：域是线程局部量——不要在本 with 块内创建进程池（worker 继承的域状态不可控）。"""
+    old = _current_domain()
+    _DOMAIN_TLS.domain = domain
     try:
         yield
     finally:
-        _CURRENT_DOMAIN[0] = old
+        _DOMAIN_TLS.domain = old
 
 
 _FUTURE_REF_MSG = ("防泄漏语法隔离[M4-1]: 负向引用（shift/delay 负数期、fwd()）仅 label 域合法，"
@@ -63,18 +74,23 @@ _FUTURE_REF_MSG = ("防泄漏语法隔离[M4-1]: 负向引用（shift/delay 负�
 
 
 def _assert_factor_domain(formula):
-    """因子域静态扫描：fwd() 调用与 shift/delay 负常数参数一律拒绝。
+    """因子域静态扫描：fwd() 调用与 shift/delay/delta 负常数参数一律拒绝。
 
-    动态负数（窗口是表达式算出来的）由 delay() 运行期守卫兜底。"""
+    动态负数（窗口是表达式算出来的）由 delay()/delta() 运行期守卫兜底。
+    2026-12-12 leak-guard-fix：原实现直接 ast.parse 含 `$` 占位符的公式——`$` 非法标识符
+    必 SyntaxError → 直接 return，负期扫描从未对生产公式生效（实证 shift($close,-1) 放行）。
+    修法：扫描前把 `$` 替换为合法标识符前缀（只改扫描副本，不影响返回给求值的公式）；
+    扫描名单加入 delta（其实现直接 groupby.diff 不经 delay 守卫——运行期另加同款守卫）。"""
+    formula = str(formula)
     if re.search(r'\bfwd\s*\(', formula):
-        raise FormulaEvalError(_FUTURE_REF_MSG + f" [fwd 非因子域算子]: {str(formula)[:120]}")
+        raise FormulaEvalError(_FUTURE_REF_MSG + f" [fwd 非因子域算子]: {formula[:120]}")
     try:
-        tree = ast.parse(formula)
+        tree = ast.parse(re.sub(r'\$', '_S_', formula))   # $close → _S_close（合法 Name，调用结构不变）
     except SyntaxError:
         return   # 语法坏的交给后续 eval 原样报错
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                and node.func.id in ('shift', 'delay') and len(node.args) >= 2:
+                and node.func.id in ('shift', 'delay', 'delta') and len(node.args) >= 2:
             a = node.args[1]
             neg = (isinstance(a, ast.UnaryOp) and isinstance(a.op, ast.USub)
                    and isinstance(a.operand, ast.Constant)
@@ -83,7 +99,7 @@ def _assert_factor_domain(formula):
                           and isinstance(a.value, (int, float)) and a.value < 0)
             if neg:
                 raise FormulaEvalError(
-                    _FUTURE_REF_MSG + f" [shift/delay 负数期]: {str(formula)[:120]}")
+                    _FUTURE_REF_MSG + f" [shift/delay/delta 负数期]: {formula[:120]}")
 
 
 class RewriteNode(ast.NodeTransformer):
@@ -304,6 +320,10 @@ def delta(df, period=1):
     if type(df)==type(()):
         df=df[0]
     period=int(period)   # alpha101 存在 delta(x, 1.06) 类小数窗口(表达式算出)，pandas diff 要求 int
+    # 【M4-1 防泄漏·2026-12-12 补守卫】delta 直接 groupby.diff 不经 delay——此前负期畅通无阻
+    # （实证 delta($close,-1) 第 0 行用到明日价）。与 delay 同款：因子域负期拒绝，label 域放行。
+    if period < 0 and _current_domain() != 'label':
+        raise FormulaEvalError(_FUTURE_REF_MSG + f" [delta 运行期负期 {period}]")
     df=df.groupby('code').diff(period)
     if len(df.index.names)==3:
         df=df.droplevel(1)
@@ -430,7 +450,7 @@ def delay(df, period=1):
         _p = int(period)
     except (TypeError, ValueError):
         _p = 1
-    if _p < 0 and _CURRENT_DOMAIN[0] != 'label':
+    if _p < 0 and _current_domain() != 'label':
         raise FormulaEvalError(_FUTURE_REF_MSG + f" [delay 运行期负期 {period}]")
     df=df.groupby('code').shift(period)
     if len(df.index.names)==3:
