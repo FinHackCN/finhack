@@ -1,5 +1,11 @@
 from trader.miniqmt.dictobj import DictObj
 
+try:
+    from finhack.library.market_context import benchmark_code as _bc
+    _default_benchmark = _bc('cn_stock')          # 【B93】模板原来写死 '000001'，与 MARKET_CONFIG / dashboard 的 000300.SH 不一致
+except Exception:                                  # QMT 机上没有 finhack 包时退回 MARKET_CONFIG 的 cn_stock 值
+    _default_benchmark = '000300.SH'
+
 
 g=DictObj({
     'preds':None
@@ -17,7 +23,7 @@ context_attr= {
                 'model_id':'',
                 'start_time':'',
                 'end_time':'',
-                'benchmark':'000001',
+                'benchmark':_default_benchmark,   # 缺省与 MARKET_CONFIG 一致（cn_stock=000300.SH），运行时由 args 注入
                 'log_type':'',
                 'record_type':'',
                 'strategy':'',

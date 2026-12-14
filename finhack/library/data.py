@@ -2799,28 +2799,35 @@ class DataInterface:
         logger.info("数据接口已关闭")
 
 
-# 全局数据接口实例
-_data_interface = None
+# 全局数据接口实例：按「解析后的项目路径」分键（【走查 B18 2026-12-14】原来是单个全局实例——同进程里
+# get_data_interface(项目A) 之后再 get_data_interface(项目B) 返回的还是 A 的实例，dashboard / 多项目脚本读到别的项目的数据）
+_data_interfaces: Dict[str, DataInterface] = {}
+
+
+def _resolve_interface_key(project_path) -> str:
+    if project_path is None:
+        try:
+            from runtime.constant import BASE_DIR
+            project_path = BASE_DIR
+        except ImportError:
+            raise ValueError("未指定project_path且无法从runtime获取BASE_DIR")
+    return os.path.realpath(os.path.abspath(str(project_path)))
+
 
 def get_data_interface(project_path: str = None, cache_config: Dict[str, Any] = None) -> DataInterface:
-    """获取数据接口单例"""
-    global _data_interface
-    
-    if _data_interface is None:
-        if project_path is None:
-            try:
-                from runtime.constant import BASE_DIR
-                project_path = BASE_DIR
-            except ImportError:
-                raise ValueError("未指定project_path且无法从runtime获取BASE_DIR")
-        
-        _data_interface = DataInterface(project_path, cache_config)
-    
-    return _data_interface
+    """获取数据接口：每个项目路径一个实例（同一项目多次调用拿到同一个）"""
+    key = _resolve_interface_key(project_path)
+    di = _data_interfaces.get(key)
+    if di is None:
+        di = _data_interfaces[key] = DataInterface(key, cache_config)
+    return di
+
 
 def shutdown_data_interface():
-    """关闭数据接口"""
-    global _data_interface
-    if _data_interface is not None:
-        _data_interface.shutdown()
-        _data_interface = None
+    """关闭数据接口（全部项目实例）"""
+    for di in list(_data_interfaces.values()):
+        try:
+            di.shutdown()
+        except Exception as e:
+            logger.warning(f"关闭数据接口失败: {e}")
+    _data_interfaces.clear()

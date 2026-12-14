@@ -1100,6 +1100,25 @@ class TradeCenter:
                                f"{reason} 比例{ratio} ({side.value}/{otype.value})")
         return not rejected
 
+    def _log_insufficient_cash(self, time_str, order, message):
+        """【走查 B20 2026-12-14】资金不足是预期内拒单（由仓位与价格决定），不是系统错误：ERROR → WARNING，
+        同一 bar 内同（标的, 方向）只打一次、其余计数；bar 切换时把上一 bar 的去重计数汇总一条 INFO。
+        原来 cn_stock 2024Q1 一次回测 21,258 行日志里大量是这种重复 ERROR。"""
+        bar = str(time_str)
+        st = getattr(self, '_insufficient_log', None)
+        if st is None or st.get('bar') != bar:
+            if st and st.get('repeat'):
+                Log.logger.info(f"[{st['bar']}] 资金不足拒单：{len(st['seen'])} 种（标的×方向）已逐条记录，"
+                                f"另有 {st['repeat']} 次同类拒单未重复记录")
+            st = {'bar': bar, 'seen': set(), 'repeat': 0}
+            self._insufficient_log = st
+        key = (str(getattr(order, 'symbol', None)), str(getattr(order, 'side', None)))
+        if key in st['seen']:
+            st['repeat'] += 1
+            return
+        st['seen'].add(key)
+        Log.logger.warning(f"[{bar}] {message}")
+
     def try_match_orders_sync(self, market_data: Dict[str, Dict]):
         """撮合订单 - 同步版本，支持部分成交"""
         matched_orders = []
@@ -1403,8 +1422,9 @@ class TradeCenter:
                     self.account.unfreeze_cash(release_amount)
                     order._frozen_amount = frozen_amount - release_amount
                 elif self.account.cash_available < total_required:
-                    Log.logger.error(f"[{time_str}] 资金不足，成交被拒绝: {order.symbol} "
-                                   f"需要{total_required:.2f}元，可用{self.account.cash_available:.2f}元")
+                    self._log_insufficient_cash(time_str, order,
+                                                f"资金不足，成交被拒绝: {order.symbol} "
+                                                f"需要{total_required:.2f}元，可用{self.account.cash_available:.2f}元")
                     order.status = OrderStatus.REJECTED
                     order.rejected_reason = f"资金不足: 需要{total_required:.2f}, 可用{self.account.cash_available:.2f}"
                     if order.order_id in self.active_orders:
@@ -1433,8 +1453,9 @@ class TradeCenter:
                             self.account.unfreeze_cash(frozen_amount)
                             order._frozen_amount = 0
                         elif self.account.cash_available < total_required:
-                            Log.logger.error(f"[{time_str}] 资金不足，开空仓被拒绝: {order.symbol} "
-                                           f"需要保证金{total_required:.2f}元，可用{self.account.cash_available:.2f}元")
+                            self._log_insufficient_cash(time_str, order,
+                                                        f"资金不足，开空仓被拒绝: {order.symbol} "
+                                                        f"需要保证金{total_required:.2f}元，可用{self.account.cash_available:.2f}元")
                             order.status = OrderStatus.REJECTED
                             order.rejected_reason = f"资金不足: 开空仓需要{total_required:.2f}, 可用{self.account.cash_available:.2f}"
                             if order.order_id in self.active_orders:

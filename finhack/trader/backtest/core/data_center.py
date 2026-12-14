@@ -2464,10 +2464,20 @@ class DataCenter:
                     _today = _bt.date() if _bt is not None else None
                     if not hasattr(self, '_cache_heal_log'):
                         self._cache_heal_log = {}
-                    if self._cache_heal_log.get(cache_key) == _today:
+                    # 【走查 B26 2026-12-14】月末非交易日（query_end=月末 23:59:59 > 最后一个交易日）会让每个回测日
+                    # 都判一次「滞后」并重载——重载后 tmax 不变（那几天本来就没有数据），cn_stock 2024Q1 一次回测重载 37 次。
+                    # 按 cache_key 记下触发时的 (tmax 日期, query_end 日期)：下次遇到同样一对 = 重载没带来新数据 → 已核实，不再重载；
+                    # tmax 或 query_end 任一变化才允许再触发。
+                    _sig = (str(pd.Timestamp(_tmax).date()), str(pd.Timestamp(query_end).date()))
+                    if not hasattr(self, '_cache_heal_verified'):
+                        self._cache_heal_verified = {}
+                    if self._cache_heal_verified.get(cache_key) == _sig:
+                        pass   # 已核实：这个窗口尾部确实没有更多数据（非交易日 / 停牌），直接命中
+                    elif self._cache_heal_log.get(cache_key) == _today:
                         pass   # 今日已自愈，缓存已是当前可见最新，直接命中
                     else:
                         self._cache_heal_log[cache_key] = _today
+                        self._cache_heal_verified[cache_key] = _sig
                         logger.info(f"[缓存自愈] {cache_key} 快照滞后(tmax={_tmax} < "
                                     f"query_end~{query_end})，触发重载合并")
                         return None

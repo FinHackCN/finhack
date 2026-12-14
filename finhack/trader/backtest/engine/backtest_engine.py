@@ -2782,7 +2782,11 @@ class BacktestEngine:
                         use_cache=True
                     )
                 if benchmark_df is None or benchmark_df.empty:
-                    Log.logger.warning(f"无法获取基准数据: {benchmark}")
+                    # 【走查 B93 2026-12-14】基准行情没入库时说清楚后果与补法（原来一行 WARNING，绩效里基准 / 跟踪误差 /
+                    # 信息比率静默缺失）。cn 系基准是指数：要先 finhack factor init（或 collector 采指数日线）把它入库。
+                    Log.logger.warning(f"无法获取基准数据: {benchmark}（{benchmark_market} {start_date}~{end_date}）——"
+                                       f"本次绩效不算基准收益 / 跟踪误差 / 信息比率；要算请先把基准行情入库"
+                                       f"（指数基准：finhack collector run 采指数日线后 finhack factor init；或 trader run benchmark=<已入库代码>)")
                     return
 
             # 提取基准收盘价（处理 MultiIndex），同时记下每个收盘价的日期
