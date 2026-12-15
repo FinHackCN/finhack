@@ -300,21 +300,39 @@ def indicator_no_output_hint(market, freq, names, start_date, end_date):
         f"没有产出的指标（前 10 个）：{', '.join(names[:10])}")
 
 
+_ALPHA_EXC = re.compile(r'\b(NameError|SyntaxError|KeyError|TypeError|ValueError|FormulaEvalError|'
+                        r'ZeroDivisionError|AttributeError|IndexError|ImportError|ModuleNotFoundError)\b')
+
 def classify_alpha_error(err):
-    """公式失败的原因类别（给汇总用）。"""
+    """公式失败的原因类别（给汇总用）。
+
+    【B140 2026-12-15】运行期的报错是「公式求值失败 [名字] NameError: … | 公式: …」——异常类型不在开头，
+    原来只认「以异常类型名开头」：29 条恒失败公式被截成 29 个「公式求值失败 [某某] NameError」类别，
+    看不出原因。现在在整句里找异常类型；找不到的（空值、没见过的 status…）仍取冒号前的第一段。"""
     e = str(err or '')
-    if e.startswith('NameError'):
-        import re as _re
-        m = _re.search(r"name '(\w+)' is not defined", e)
-        return f"未实现算子/未知函数({m.group(1)})" if m else '未实现算子/未知函数'
-    if e.startswith('SyntaxError'):
-        return '公式语法错误'
+    if not e.strip():
+        return '未知'
+    if "'self' is not defined" in e or ('self' in e and 'not defined' in e):
+        return '公式里引用了 self'
     if 'identically-labeled' in e:
         return '带索引的 Series 直接比较（公式里要用 .values）'
-    if 'self' in e and 'not defined' in e:
-        return '公式里引用了 self'
-    if e.startswith('KeyError') or '必需的列' in e:
+    m = _ALPHA_EXC.search(e)
+    kind = m.group(1) if m else ''
+    if kind == 'NameError':
+        m2 = re.search(r"name '(\w+)' is not defined", e)
+        return f"未实现算子/未知函数({m2.group(1)})" if m2 else '未实现算子/未知函数'
+    if kind == 'SyntaxError':
+        return '公式语法错误'
+    if kind == 'FormulaEvalError' and 'sum(x, N)' in e:
+        return 'sum 单参（要写成 sum(x, N)）'
+    if kind == 'TypeError' and '实参与定义不符' in e:
+        return '算子参数与定义不符(TypeError)'
+    if kind == 'TypeError' and '窗口参数' in e:
+        return '窗口参数不是常数(TypeError)'
+    if kind == 'KeyError' or '必需的列' in e or '缺少字段' in e or '缺字段' in e:
         return '缺输入列'
+    if kind:
+        return kind
     return (e.split(':', 1)[0] or '未知').strip()[:40]
 
 

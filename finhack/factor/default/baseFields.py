@@ -46,20 +46,38 @@ def default_process_num(process_num='auto'):
     return max(1, int(process_num))
 
 
+def available_memory_gb(meminfo='/proc/meminfo'):
+    """可用内存（GB）。【B126 2026-12-15】原来在 posix 上取 os.sysconf('SC_AVPHYS_PAGES')——那是 MemFree，
+    不含可回收的页缓存：跑过一轮回测 / 读过一批 pkl 的机器 MemFree 只剩十几 GB、MemAvailable 有七八十 GB，
+    auto 被压到 1～2 个进程。现在：Linux 读 /proc/meminfo 的 MemAvailable；读不到（非 Linux）用 psutil；
+    都不行再退回 sysconf；都取不到返回 None（调用方不按内存封顶）。"""
+    try:
+        with open(meminfo) as fh:
+            for line in fh:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) / 2 ** 20        # kB → GiB
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2 ** 30
+    except Exception:
+        pass
+    try:
+        if os.name == 'posix' and hasattr(os, 'sysconf'):
+            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 2 ** 30
+    except Exception:
+        return None
+    return None
+
+
 def auto_process_num(per_proc_gb=2.0, cap=8):
     """factor run / factor alpha 的 process_num=auto 统一口径（【走查 B23 2026-12-14】）：
     default_process_num 给出 2～8，再按「可用内存 ÷ 每个进程预估占用」封顶，至少 1 个。
-    原来指标 / alpha 引擎各取「核数 - 1」（32 核 = 31 个进程、每个都装一份全市场帧），内存峰值无人约束。"""
+    原来指标 / alpha 引擎各取「核数 - 1」（32 核 = 31 个进程、每个都装一份全市场帧），内存峰值无人约束。
+    可用内存取 available_memory_gb（MemAvailable，见 B126）。"""
     n = default_process_num('auto')
-    avail_gb = None
-    try:
-        if os.name == 'posix' and hasattr(os, 'sysconf'):
-            avail_gb = os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 2 ** 30
-        else:
-            import psutil
-            avail_gb = psutil.virtual_memory().available / 2 ** 30
-    except Exception:
-        avail_gb = None
+    avail_gb = available_memory_gb()
     if avail_gb is not None:
         n = min(n, max(1, int(avail_gb // float(per_proc_gb))))
     return max(1, min(int(cap), n))

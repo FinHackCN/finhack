@@ -85,7 +85,8 @@ def _assert_factor_domain(formula):
     if re.search(r'\bfwd\s*\(', formula):
         raise FormulaEvalError(_FUTURE_REF_MSG + f" [fwd 非因子域算子]: {formula[:120]}")
     try:
-        tree = ast.parse(re.sub(r'\$', '_S_', formula))   # $close → _S_close（合法 Name，调用结构不变）
+        # 【B137】先 strip：行首空格在 exec 模式下是 unexpected indent，会被下面这个 except 吞掉、扫描静默失效
+        tree = ast.parse(re.sub(r'\$', '_S_', formula).strip())   # $close → _S_close（合法 Name，调用结构不变）
     except SyntaxError:
         return   # 语法坏的交给后续 eval 原样报错
     for node in ast.walk(tree):
@@ -104,15 +105,20 @@ def _assert_factor_domain(formula):
 
 class RewriteNode(ast.NodeTransformer):
     def visit_IfExp(self, node):
-        #xprint(ast.dump(node))
+        # `(条件 ? 真值 : 假值)` 被文本替换成 `条件 if 真值 else 假值`，解析出来 test=真值、body=条件，这里换回来
+        self.generic_visit(node)      # 嵌套的三元先转换（原来靠 ast.walk 的访问顺序才覆盖到）
         tmp=node.body
         node.body=node.test
-        node.test=tmp        
+        node.test=tmp
         test=ast.unparse(node.test)
         body=ast.unparse(node.body)
         orelse=ast.unparse(node.orelse)
-        newnode=ast.parse("where(%s,%s,%s)" % (test,body,orelse)).body[0]
+        # 【B137 2026-12-15】返回表达式节点（Call），不是语句节点：原来返回 .body[0]（Expr 语句）塞进了表达式树，
+        # ast.unparse 把语句当行首输出（带换行），ternary_trans 再把换行换成空格——产出的公式以空格开头、
+        # 中间夹着连续空格；下游 exec 模式的 ast.parse 报 unexpected indent 被吞掉，比较重写与负数期扫描都没生效。
+        newnode=ast.parse("where(%s,%s,%s)" % (test,body,orelse), mode='eval').body
         return newnode
+
 
 
 def ternary_trans(formula):
@@ -128,10 +134,10 @@ def ternary_trans(formula):
         formula = formula.replace(c, p)
     formula=formula.replace('?',' if ')
     formula=formula.replace(':',' else ')
-    tree=ast.parse(formula)
-    for node in ast.walk(tree):
-        ast.fix_missing_locations(RewriteNode().visit(node))
-    formula=ast.unparse(tree).replace('\n', ' ')
+    # 【B137】从根节点整体转换：子节点原地替换，输出不再带行首空格 / 换行
+    tree=RewriteNode().visit(ast.parse(formula, mode='eval'))
+    ast.fix_missing_locations(tree)
+    formula=ast.unparse(tree)
     for p, c in _ph.items():
         formula = formula.replace(p, c)
     return formula
@@ -707,15 +713,34 @@ def np_sumif(arr,condition,window=10):
         result.append(x)
     return result
 
+def _sumif_condition(condition, group, name):
+    """取 group 这一段行对应的条件值（与 group.index 同序的 float 数组，缺失 / NaN 记 0）。"""
+    if isinstance(condition, pd.Series) and isinstance(condition.index, pd.MultiIndex) \
+            and 'code' in (condition.index.names or []):
+        return np.nan_to_num(condition.reindex(group.index).to_numpy(dtype=float), nan=0.0)
+    try:                                   # 兼容按 code 单级索引传入的写法
+        vals = condition.loc[name].values
+    except Exception as e:
+        raise FormulaEvalError(
+            f"sumif 的条件无法与数据对齐（条件索引 {getattr(condition, 'index', None)}，"
+            f"应为 (time, code) 两级索引）: {type(e).__name__}: {e}") from e
+    return np.nan_to_num(np.asarray(vals, dtype=float), nan=0.0)
+
 def sumif(df,window,condition):
+    """WorldQuant sumif(x, N, cond)：按 code 滚动 N 期，只累加 cond 为真的位置。
+
+    【B138 2026-12-15】cond 是和 x 同标签的 (time, code) 两级索引 Series（公式里写 `$close<delay($close,1)`，
+    比较重写后行序还可能与 x 不同）。原来按 code 取 `condition.loc[name]`——第一级是 time，必 KeyError
+    （alpha191_144 / 190 每晚失败）。改成按 group 的行标签对齐。"""
     window=int(window)
     grouped=df.groupby('code')
     ts_all=[]
     for name,group in grouped:
+        cond=_sumif_condition(condition, group, name)
         if len(group)<window:
-            ts_array=np_sumif(np.nan_to_num(group.values),condition.loc[name].values,len(group))
+            ts_array=np_sumif(np.nan_to_num(group.values),cond,len(group))
         else:
-            ts_array=np_sumif(np.nan_to_num(group.values),condition.loc[name].values,window)
+            ts_array=np_sumif(np.nan_to_num(group.values),cond,window)
     
         ts_series=group
         ts_series.values[:] = ts_array
@@ -877,6 +902,84 @@ def _eval_formula(formula, df):
     return eval(formula, _EVAL_GLOBALS, ns)
 
 
+# 引擎明确拒绝的调用形态（与算子实现里运行期抛的同一句话）：能在加载数据前判出来
+_STATIC_REJECT = {
+    'sum': "sum(x, N) 必须带滚动窗口 N（WorldQuant 滚动 N 期和语义）；单参 sum 不受支持",
+}
+
+def _preflight_formula(formula):
+    """加载数据之前的公式静态预检（B132）：只看公式文本，不读任何数据。
+
+    能判定的是「无论数据长什么样都算不出来」的公式：
+      - 语法错误（SyntaxError）；
+      - 公式里引用了算子表之外的名字（NameError）：没实现的算子（indneutralize 等）、拼错 / 没加 $ 的字段；
+      - 算子的实参个数 / 关键字与定义不符（TypeError）；
+      - sum(x) 单参（引擎明确拒绝的用法）。
+    判不了的（要看数据：字段缺失、窗口里的值非法、比较索引不对齐等）照旧进加载与求值——
+    运行期能算出来的调用，签名一定绑得上，所以这里不会误杀。
+    返回 None（通过）或错误说明字符串（以异常类型名开头，与运行期报错的写法一致，便于 summarize_alpha 归类）。
+    formula 应已 _prep_formula 预处理（$tr 等已展开、比较已改写）。"""
+    formula = str(formula)
+    src = formula
+    for col in sorted(alphaEngine.get_col_list(formula), key=len, reverse=True):
+        src = src.replace(col, "df['%s']" % col[1:])
+    try:
+        tree = ast.parse(src.strip(), mode='eval')      # 与 eval() 同口径：eval 模式、先去掉首尾空白
+    except SyntaxError as e:
+        return f"SyntaxError: {e.msg}（公式第 {e.lineno} 行第 {e.offset} 列附近）"
+    if re.search(r'\b(lambda|for)\b', src):
+        return None          # 含 lambda / 推导式：其中的名字是局部绑定的，名字检查不做（保守放行）
+    unknown = sorted({n.id for n in ast.walk(tree)
+                      if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                      and n.id != 'df' and n.id not in _OPERATOR_NS})
+    if unknown:
+        return (f"NameError: name '{unknown[0]}' is not defined（未定义的名字：{', '.join(unknown)}"
+                f"——引擎没有这个算子，或字段没写成 $字段名）")
+    bad = []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _OPERATOR_NS):
+            continue
+        fname = n.func.id
+        kws = [k.arg for k in n.keywords if k.arg]
+        if fname in _STATIC_REJECT and len(n.args) == 1 and not kws:
+            bad.append(f"FormulaEvalError: {_STATIC_REJECT[fname]}")
+            continue
+        try:
+            # 用实参的 AST 节点做绑定：只检查个数 / 关键字名，下面按参数名取回窗口实参的节点
+            bound = _inspect.signature(_OPERATOR_NS[fname]).bind(*n.args, **{k.arg: k.value for k in n.keywords if k.arg})
+        except TypeError as e:
+            bad.append(f"TypeError: 算子 {fname} 的实参与定义不符：{e}")
+            continue
+        # 窗口参数必须是常数：各算子都直接 int(window)，写成表达式算出来的 Series 一定 TypeError（alpha191_064 每晚白耗 113 秒）
+        for pname in _WINDOW_PARAMS.get(fname, ()):
+            node = bound.arguments.get(pname)
+            nodes = node if isinstance(node, list) else [node]      # *args 形参绑成列表
+            if any(isinstance(x, ast.AST) and not _is_const_number(x) for x in nodes):
+                bad.append(f"TypeError: 算子 {fname} 的窗口参数 {pname} 必须是常数（如 5 或 2+3），现在是会算出序列的表达式")
+    return '；'.join(bad) if bad else None
+
+
+_WINDOW_PARAMS = {name: ('window',) for name in (
+    'ts_sum', 'mean', 'tsmin', 'tsmax', 'ts_min', 'ts_max', 'stddev', 'std', 'tsrank', 'ts_rank', 'ts_argmax',
+    'ts_argmin', 'decaylinear', 'wma', 'lowday', 'highday', 'sumif', 'prod', 'product', 'coviance', 'covariance',
+    'corr', 'correlation', 'regbeta')}
+_WINDOW_PARAMS.update({name: ('period',) for name in ('delta', 'delay', 'shift')})
+_WINDOW_PARAMS.update({'sum': ('y',), 'sma': ('n', 'm'), 'smean': ('n', 'm'), 'count': ('n',), 'sequence': ('n',)})
+_CONST_NODES = (ast.Expression, ast.Constant, ast.UnaryOp, ast.unaryop, ast.BinOp, ast.operator, ast.Load)   # operator / unaryop 是各运算符节点的基类
+
+
+def _is_const_number(node):
+    """这个实参是不是「只由数字字面量和算术运算组成」的常数表达式（5、2+3、-1、3.6）。"""
+    for sub in ast.walk(ast.Expression(body=node)):
+        if not isinstance(sub, _CONST_NODES):
+            return False
+    try:
+        return isinstance(eval(compile(ast.Expression(node), '<window>', 'eval'), {'__builtins__': {}}, {}),
+                          (int, float))
+    except Exception:  # noqa: BLE001 —— 除零等：也不是能用的窗口
+        return False
+
+
 
 class alphaEngine():   
 
@@ -1004,6 +1107,19 @@ class alphaEngine():
             time_ranges = factorManager.timeSplit(start_date, end_date, freq)
             Log.logger.info(f"时间范围拆分为 {len(time_ranges)} 个区间: {time_ranges}")
 
+            # 【B132 2026-12-15】加载数据之前的静态预检：生产公式清单里 29 条恒失败公式（没实现的算子 indneutralize /
+            # cap / self、语法笔误……）原来每晚都先把全年全市场的依赖数据加载完，才在求值那一步失败（12-15 夜合计
+            # 1509 CPU 秒）。只看公式文本就能判死的（SyntaxError / NameError / 实参与定义不符 / sum 单参）到这里直接返回
+            # status=error，不进区间循环、不加载数据；要看数据的失败照旧进加载与求值。
+            _prep = alphaEngine._prep_formula(formula)
+            _why = _preflight_formula(_prep)
+            if _why:
+                computation_time = time.time() - t1
+                Log.logger.error(f"Alpha因子 {alpha_name} 公式静态检查未通过（没有加载数据，耗时 {computation_time:.2f} 秒）: {_why} | 公式: {str(original_formula)[:200]}")
+                return {"name": alpha_name, "status": "error", "result": pd.DataFrame(),
+                        "error": f"公式静态检查未通过（未加载数据）: {_why}"}
+            _prep_cols = alphaEngine.get_col_list(_prep)     # 含 $tr / $dtm 等展开后的真实依赖字段
+
             all_results = []  # 收集各时间区间的计算结果，用于跨区间合并
             skipped_ranges = 0   # 【B131】「已存在 / 已不旧于依赖字段」而跳过的区间数：这是没事可做，不是失败
 
@@ -1032,7 +1148,7 @@ class alphaEngine():
                         skipped_ranges += 1
                         continue
                 elif (not factorManager.skipDisabled()
-                      and factorManager.factorFilesUpToDate([alpha_name], [s.replace('$', '', 1) for s in col_list],
+                      and factorManager.factorFilesUpToDate([alpha_name], [s.replace('$', '', 1) for s in _prep_cols],
                                                             market, freq, range_start, range_end, code_list=code_list)):
                     Log.logger.info(f"时间区间 {range_start} - {range_end} 的Alpha因子 {alpha_name} 已不旧于依赖字段，跳过计算")
                     skipped_ranges += 1
@@ -1046,8 +1162,7 @@ class alphaEngine():
                 Log.logger.info(f"开始加载Alpha依赖数据 - 字段: {[s.replace('$', '', 1) for s in col_list]}")
                 # 统一 freq 感知加载：loadFactorsAuto 内部按 freq 自动 chunk(1m)/全量(1d)。
                 # 1d/1m 都走 _process_alpha_df（去重→列替换→eval→结果处理→存盘），消除双路径。
-                _prep = alphaEngine._prep_formula(formula)
-                _prep_cols = alphaEngine.get_col_list(_prep)
+                # （_prep / _prep_cols 已在区间循环之前算好——静态预检要先于任何数据加载，B132）
                 for _chunk_df in factorManager.loadFactorsAuto(
                             matrix_list=[s.replace('$', '', 1) for s in _prep_cols],
                             code_list=code_list, market=market, freq=freq,
@@ -1395,13 +1510,20 @@ class alphaEngine():
                 return pd.Series()
         formula = alphaEngine._prep_formula(formula, _domain=_domain)
         col_list = alphaEngine.get_col_list(formula)
+        # 【B132】加载数据之前先做静态预检（label 域有自己的算子命名空间，不在这里判名字）
+        if _domain == 'factor':
+            _why = _preflight_formula(formula)
+            if _why:
+                Log.logger.error(f"calc 公式静态检查未通过（没有加载数据）[{name}]: {_why} | 公式: {str(formula)[:200]}")
+                raise FormulaEvalError(f"公式静态检查未通过（未加载数据）: {_why}")
         if df is None or df.empty:
             df = alphaEngine.get_df(formula=formula, code_list=code_list, market=market, freq=freq,
                                     start_date=start_date, end_date=end_date)
         if df is None or df.empty:
             Log.logger.warning(f"calc 无输入数据，返回空 Series: {str(formula)[:80]}")
             return pd.Series()
-        for col in col_list:
+        # 【B139】长名先替换：$close_x 必须先于 $close 换成 df['close_x']，否则被吃成 df['close']_x（语法错误）
+        for col in sorted(col_list, key=len, reverse=True):
             clean = col[1:]
             if clean not in df.columns:
                 raise FormulaEvalError(
@@ -1456,7 +1578,7 @@ class alphaEngine():
             pass
         try:
             cols = alphaEngine.get_col_list(formula)
-            for col in cols:
+            for col in sorted(cols, key=len, reverse=True):   # 【B139】长名先替换，$close 不吃 $close_x
                 clean = col[1:]
                 if clean not in df.columns:
                     Log.logger.warning(f"{alpha_name} 缺字段 {clean}，跳过该区间（可字段: {list(df.columns)[:20]}）")
