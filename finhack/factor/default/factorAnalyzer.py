@@ -162,6 +162,10 @@ class factorAnalyzer():
             hashstr = f"{factor_name}-{days}-{source}-{market}-{freq}-{start_date}:{end_date}#{formula}"
             md5 = hashlib.md5(hashstr.encode('utf-8')).hexdigest()
 
+            if table:
+                # 【B146】框架表缺失（自建 MySQL 没导表结构）时先按 database/finhack_structure.sql 补建，再查重 / 写入
+                from finhack.library.schema import ensure_structure_tables
+                ensure_structure_tables(only=[table])
             has = _db_select(f"select * from {table} where hash='{md5}'", 'finhack') if table else pd.DataFrame()
             if (has is not None) and (not has.empty) and (not replace):
                 return True

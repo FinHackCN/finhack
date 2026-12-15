@@ -292,12 +292,19 @@ class TestRun:
         assert ok and c.stats['done'] == 2
         assert not os.path.exists(c.calendar_path('cn_stock'))
 
-    def test_list_failure_stops_before_any_kline(self, tmp_path):
+    def test_list_failure_stops_before_any_kline(self, tmp_path, capsys):
+        """【B143】列表接口失败：原来 RuntimeError 一路冒到命令行（整条 traceback + 退出码 1）；
+        现在说明原因与怎么办、aborted=True（退出码 3）、不请求任何行情、不写任何文件。"""
         ak = FakeAk()
-        ak.stock_info_a_code_name = lambda: (_ for _ in ()).throw(RuntimeError('list down'))
-        with pytest.raises(RuntimeError):
-            _run(tmp_path, ak)
-        assert ak.hist_calls == []
+        ak.stock_info_a_code_name = lambda: (_ for _ in ()).throw(ConnectionError('szse TLS EOF'))
+        c, ok, built = _run(tmp_path, ak)
+        assert ok is False and c.aborted and '股票列表获取失败' in c.abort_reason and 'ConnectionError' in c.abort_reason
+        assert ak.hist_calls == [] and ak.n_cal == 0 and built == []
+        assert not os.path.exists(_kpath(tmp_path, '600519'))
+        err = capsys.readouterr().err
+        assert '一只都采不了' in err and 'Traceback' not in err and 'cn_stock_list.csv' in err
+        from finhack.core.loader.collector_loader import CollectorLoader
+        assert CollectorLoader.exit_code(ok, c) == 3
 
 
 # ---------------------------------------------------------------------------

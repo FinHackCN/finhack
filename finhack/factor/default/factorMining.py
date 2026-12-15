@@ -149,11 +149,64 @@ class factorMining():
 
     # ============ 遗传编程挖掘（gplearn）============
     @staticmethod
+    def _gplearn_sklearn_compat():
+        """gplearn 0.4.2 × scikit-learn ≥ 1.6 的 tags 协议兼容（【B155 2026-12-15】）。
+
+        gplearn 的 SymbolicTransformer / Classifier 还在用旧的 `_more_tags`，而 BaseSymbolic 把 BaseEstimator 放在
+        TransformerMixin 等混入之前——sklearn 1.6 取 tags 时走到 `TransformerMixin.__sklearn_tags__` 的
+        `super().__sklearn_tags__()`，MRO 里再没有实现者 → AttributeError，`fit` 第一步 `_validate_data` 就崩
+        （scikit-learn#30479 同一类问题）。scikit-learn 1.7 起旧接口整个移除，更会崩。
+        这里给三个估计器类各补一个不依赖 super() 的 `__sklearn_tags__`，并删掉旧的 `_more_tags`（只影响
+        sklearn 自带的 check_estimator，不影响训练）。返回是否打了补丁。
+        """
+        try:
+            import sklearn
+            import gplearn.genetic as G
+            from sklearn.utils import Tags, TargetTags, ClassifierTags, RegressorTags, TransformerTags
+            from sklearn.utils._tags import default_tags
+        except Exception:
+            return False
+        major, minor = (int(x) for x in sklearn.__version__.split('.')[:2])
+        if (major, minor) < (1, 6):
+            return False
+        patched = []
+        for cls, kind in ((G.SymbolicRegressor, 'regressor'), (G.SymbolicClassifier, 'classifier'),
+                          (G.SymbolicTransformer, 'transformer')):
+            if getattr(cls, '_finhack_tags_patched', False):
+                continue
+
+            def _mk(kind):
+                def __sklearn_tags__(self):
+                    tags = default_tags(self)
+                    if kind == 'classifier':
+                        tags.estimator_type = 'classifier'
+                        tags.classifier_tags = ClassifierTags()
+                        tags.target_tags.required = True
+                    elif kind == 'regressor':
+                        tags.estimator_type = 'regressor'
+                        tags.regressor_tags = RegressorTags()
+                        tags.target_tags.required = True
+                    else:
+                        tags.transformer_tags = TransformerTags()
+                    return tags
+                return __sklearn_tags__
+
+            cls.__sklearn_tags__ = _mk(kind)
+            if '_more_tags' in vars(cls):
+                delattr(cls, '_more_tags')
+            cls._finhack_tags_patched = True
+            patched.append(cls.__name__)
+        if patched:
+            Log.logger.info(f"gplearn × scikit-learn {sklearn.__version__} tags 兼容补丁已应用：{patched}")
+        return True
+
+    @staticmethod
     def gplearn(train, label, df_tmp, df_check, source='gplearn',
                 market='cn_stock', freq='1d', start_date='', end_date=''):
         if not _HAS_GPLEARN:
             Log.logger.error("gplearn 未安装，无法运行因子挖掘")
             return
+        factorMining._gplearn_sklearn_compat()          # 【B155】
 
         init_function = ['add', 'sub', 'mul', 'div', 'sqrt', 'abs', 'sin', 'cos', 'tan']
 

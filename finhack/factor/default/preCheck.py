@@ -48,6 +48,8 @@ class preCheck():
 
     
     def checkIndicatorsChange():
+        from finhack.library.schema import ensure_structure_tables
+        ensure_structure_tables(only=['factors_list'])          # 【B146】自建 MySQL 没导表结构时先补建，下面的查重 / 写入才不会 1146
         print("检测因子函数变动---Start---")
         check_list=[]
         all_factors=factorManager.getIndicatorsList()
@@ -265,6 +267,8 @@ class preCheck():
     #compute_type ds=1,da=2,es=3,ea=4
     #error_type ok=1,nan=2,inf=3,0=4,false=5
     def getFactorCheckType(factor_name, indicators, func_name, code, return_fileds):
+        from finhack.library.schema import ensure_structure_tables
+        ensure_structure_tables(only=['factors_list'])          # 【B146】
         old_md5=DB.select_to_df('select md5 from factors_list where BINARY factor_name="%s"' % (factor_name),'finhack')
         now=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(time.time()))
         hashstr="%s%s%s%s%s" % (factor_name,indicators,func_name,code,",".join(return_fileds))

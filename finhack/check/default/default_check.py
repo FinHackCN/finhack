@@ -318,6 +318,49 @@ class DefaultCheck:
         print("  检查完成!")
         print("="*100)
 
+    @staticmethod
+    def _new_market_stats() -> dict:
+        """一个市场的统计结构（发现于 kline 目录或文件模式补建的都用它）。"""
+        return {
+        'database': {'tables': 0, 'records': 0, 'size_mb': 0, 'tables_detail': []},
+        'files': {
+            'parquet': {
+                '1d': {'files': 0, 'size_mb': 0},
+                '1m': {'files': 0, 'size_mb': 0},
+                'total': {'files': 0, 'size_mb': 0}
+            },
+            'csv_timebased': {
+                '1d': {'files': 0, 'size_mb': 0},
+                '1m': {'files': 0, 'size_mb': 0},
+                'total': {'files': 0, 'size_mb': 0}
+            },
+            'csv_codebased': {
+                '1d': {'files': 0, 'size_mb': 0},
+                '1m': {'files': 0, 'size_mb': 0},
+                'total': {'files': 0, 'size_mb': 0}
+            },
+            'pkl': {
+                '1d': {'files': 0, 'size_mb': 0},
+                '1m': {'files': 0, 'size_mb': 0},
+                'total': {'files': 0, 'size_mb': 0}
+            }
+        },
+        'cache': {
+            '1d': {'files': 0, 'size_mb': 0, 'last_update': None},
+            '1m': {'files': 0, 'size_mb': 0, 'last_update': None},
+            'total': {'files': 0, 'size_mb': 0}
+        },
+        'factors': {
+            '1d': {'files': 0, 'size_mb': 0},
+            '1m': {'files': 0, 'size_mb': 0},
+            'total': {'files': 0, 'size_mb': 0}
+        },
+        'health': {
+            'score': 100,
+            'issues': []
+        }
+                }
+
     def _check_file_data(self):
         """检查各类文件数据 - 自动检测所有目录中的市场"""
         kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
@@ -342,45 +385,7 @@ class DefaultCheck:
         # 为发现的市场初始化统计结构
         for market in discovered_markets:
             if market not in self.market_stats:
-                self.market_stats[market] = {
-                    'database': {'tables': 0, 'records': 0, 'size_mb': 0, 'tables_detail': []},
-                    'files': {
-                        'parquet': {
-                            '1d': {'files': 0, 'size_mb': 0},
-                            '1m': {'files': 0, 'size_mb': 0},
-                            'total': {'files': 0, 'size_mb': 0}
-                        },
-                        'csv_timebased': {
-                            '1d': {'files': 0, 'size_mb': 0},
-                            '1m': {'files': 0, 'size_mb': 0},
-                            'total': {'files': 0, 'size_mb': 0}
-                        },
-                        'csv_codebased': {
-                            '1d': {'files': 0, 'size_mb': 0},
-                            '1m': {'files': 0, 'size_mb': 0},
-                            'total': {'files': 0, 'size_mb': 0}
-                        },
-                        'pkl': {
-                            '1d': {'files': 0, 'size_mb': 0},
-                            '1m': {'files': 0, 'size_mb': 0},
-                            'total': {'files': 0, 'size_mb': 0}
-                        }
-                    },
-                    'cache': {
-                        '1d': {'files': 0, 'size_mb': 0, 'last_update': None},
-                        '1m': {'files': 0, 'size_mb': 0, 'last_update': None},
-                        'total': {'files': 0, 'size_mb': 0}
-                    },
-                    'factors': {
-                        '1d': {'files': 0, 'size_mb': 0},
-                        '1m': {'files': 0, 'size_mb': 0},
-                        'total': {'files': 0, 'size_mb': 0}
-                    },
-                    'health': {
-                        'score': 100,
-                        'issues': []
-                    }
-                }
+                self.market_stats[market] = self._new_market_stats()
 
         print(f"  发现 {len(discovered_markets)} 个市场: {', '.join(sorted(discovered_markets))}")
 
@@ -578,6 +583,98 @@ class DefaultCheck:
             if len(stats['files']['other']['total']['details']) < 100:
                 stats['files']['other']['total']['details'].append(file_info)
 
+    # ================================================================
+    # 文件模式（【B144 2026-12-15】）：采集库不存在 / 没有表，但 data/market/kline/ 下有行情文件
+    # （免费源 akshare 默认 output=files 就是这种项目）。原来报一条「[错误] 数据库不存在」、
+    # 对比矩阵全是「-」、健康分 67——用户以为数据有问题。现在按文件口径填同一张矩阵。
+    # ================================================================
+    @staticmethod
+    def _file_mode_market_stats(kline_dir: str) -> dict:
+        """{market: {'years', 'codes', 'records', 'min_date', 'max_date', 'freqs': {freq: ...}}}（codebased csv）。
+
+        记录数是估算：每个年份目录抽样至多 3 个 csv 数行数 × 该年文件数；起止日取最老年份任一文件的首行 / 最新年份任一文件的末行。
+        """
+        out = {}
+        root = os.path.join(str(kline_dir), 'codebased')
+        if not os.path.isdir(root):
+            return out
+        for market in sorted(os.listdir(root)):
+            mp = os.path.join(root, market)
+            if not os.path.isdir(mp) or market.startswith('_') or market.startswith('.'):
+                continue
+            agg = {'years': set(), 'codes': set(), 'records': 0, 'min_date': None, 'max_date': None, 'freqs': {}}
+            for freq in sorted(os.listdir(mp)):
+                fp = os.path.join(mp, freq)
+                if not os.path.isdir(fp) or not freq.startswith(('x', '1')):
+                    continue
+                years = sorted(d for d in os.listdir(fp) if d.isdigit() and os.path.isdir(os.path.join(fp, d)))
+                if not years:
+                    continue
+                f_agg = {'years': len(years), 'codes': set(), 'records': 0}
+                for y in years:
+                    yd = os.path.join(fp, y)
+                    files = [f for f in os.listdir(yd) if f.endswith('.csv')]
+                    if not files:
+                        continue
+                    agg['years'].add(y)
+                    for f in files:
+                        agg['codes'].add(f.rsplit('.', 1)[0])
+                        f_agg['codes'].add(f.rsplit('.', 1)[0])
+                    sample = files[:3]
+                    lines = 0
+                    for f in sample:
+                        try:
+                            with open(os.path.join(yd, f), 'rb') as fh:
+                                lines += sum(1 for _ in fh)
+                        except Exception:
+                            pass
+                    avg = lines / len(sample) if sample else 0
+                    f_agg['records'] += int(avg * len(files))
+                agg['records'] += f_agg['records']
+                agg['freqs'][freq] = {'years': f_agg['years'], 'codes': len(f_agg['codes']), 'records': f_agg['records']}
+                first, last = years[0], years[-1]
+                for yy, which in ((first, 'min_date'), (last, 'max_date')):
+                    try:
+                        cand = sorted(f for f in os.listdir(os.path.join(fp, yy)) if f.endswith('.csv'))
+                        if not cand:
+                            continue
+                        p = os.path.join(fp, yy, cand[0])
+                        with open(p, 'rb') as fh:
+                            data = fh.read().splitlines()
+                        data = [d for d in data if d[:1].isdigit()]        # 跳过表头
+                        if data:
+                            val = data[0 if which == 'min_date' else -1].split(b',')[0].decode()
+                            val = val.replace('-', '')[:8]
+                            cur = agg[which]
+                            if which == 'min_date' and (cur is None or val < cur):
+                                agg[which] = val
+                            if which == 'max_date' and (cur is None or val > cur):
+                                agg[which] = val
+                    except Exception:
+                        pass
+            if agg['years']:
+                out[market] = {'years': len(agg['years']), 'codes': len(agg['codes']), 'records': agg['records'],
+                               'min_date': agg['min_date'], 'max_date': agg['max_date'], 'freqs': agg['freqs']}
+        return out
+
+    def _apply_file_mode_stats(self):
+        """采集库不可用：用文件口径填 market_stats[market]['database']（tables = 年仂数，records = 估算行数）。"""
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        fm = self._file_mode_market_stats(kline_dir)
+        self.report['data']['file_mode'] = fm
+        if not fm:
+            print("  [信息] 采集库不存在，data/market/kline/ 下也没有行情文件：先采集行情（finhack collector run --vendor=akshare limit=50）")
+            return
+        for market, s in fm.items():
+            ms = self.market_stats.setdefault(market, self._new_market_stats())   # 体检先查库后扫目录：这里可能是首次建条目
+            db = ms.setdefault('database', {'tables': 0, 'records': 0, 'size_mb': 0, 'tables_detail': []})
+            if db.get('records'):
+                continue                                             # 采集库有数据时以库为准
+            db.update({'tables': s['years'], 'records': s['records'], 'min_date': s['min_date'], 'max_date': s['max_date'],
+                       'file_mode': True})
+            print(f"  [信息] {market}: 行情文件口径 {s['codes']} 只 × {s['years']} 年，约 {s['records']:,} 行，"
+                  f"{s['min_date'] or '-'} ~ {s['max_date'] or '-'}（文件模式，无采集库）")
+
     def _check_database(self):
         """检查数据库数据"""
         db_report = {
@@ -619,9 +716,12 @@ class DefaultCheck:
                 db_report['path'] = db_path
 
                 if not os.path.exists(db_path):
-                    print(f"  [错误] 数据库不存在: {db_path}")
+                    # 【B144】采集库不存在 ≠ 数据有问题：免费源默认落文件（output=files），按文件口径统计
                     db_report['status'] = 'not_found'
+                    db_report['mode'] = 'files'
                     self.report['data'] = db_report
+                    print(f"  [信息] 采集库不存在（{db_path}）：项目按文件模式取行情，数据统计按 data/market/kline/ 的行情文件")
+                    self._apply_file_mode_stats()
                     return
 
                 size_bytes = os.path.getsize(db_path)
@@ -652,9 +752,11 @@ class DefaultCheck:
                         db_path = os.path.join(BASE_DIR, db_path)
                     db_report['path'] = db_path
                     if not db_path or not os.path.exists(db_path):
-                        print(f"  [错误] 数据库不存在: {db_path}")
-                        db_report['status'] = 'not_found'
+                        db_report['status'] = 'not_found'                   # 【B144】同上：按文件口径统计
+                        db_report['mode'] = 'files'
                         self.report['data'] = db_report
+                        print(f"  [信息] 采集库不存在（{db_path}）：项目按文件模式取行情，数据统计按 data/market/kline/ 的行情文件")
+                        self._apply_file_mode_stats()
                         return
                     size_bytes = os.path.getsize(db_path)
                     db_report['size_mb'] = round(size_bytes / (1024 * 1024), 2)
@@ -675,6 +777,11 @@ class DefaultCheck:
             tables = self._get_all_tables('tushare')
             db_report['statistics']['total_tables'] = len(tables)
             print(f"  发现 {len(tables)} 个数据表\n")
+            if not tables:
+                # 【B144】库在但是空的（还没采过库）：同样按文件口径补矩阵，不让对比表全是「-」
+                db_report['mode'] = 'files'
+                self.report['data'] = db_report
+                self._apply_file_mode_stats()
 
             # 检查每个表
             for i, table_name in enumerate(tables):
@@ -1857,15 +1964,36 @@ class DefaultCheck:
 
     def _check_data_coverage(self):
         """检查数据覆盖率"""
-        # 检查股票列表覆盖
+        # 检查股票列表覆盖（采集库里有这张表才查：文件模式的项目没有它，原来恒报「仅 0 只」）
         try:
-            result = DB.select_one("SELECT COUNT(*) as cnt FROM astock_basic", 'tushare')
-            stock_count = result.get('cnt', 0) if result else 0
-            if stock_count < 4000:
-                self._add_anomaly('warning', 'coverage', 'astock_basic',
-                                f"股票列表仅 {stock_count} 只，可能不完整", {'count': stock_count})
+            if DB.table_exists('astock_basic', 'tushare'):
+                result = DB.select_one("SELECT COUNT(*) as cnt FROM astock_basic", 'tushare')
+                stock_count = result.get('cnt', 0) if result else 0
+                if stock_count < 4000:
+                    self._add_anomaly('warning', 'coverage', 'astock_basic',
+                                    f"股票列表仅 {stock_count} 只，可能不完整", {'count': stock_count})
         except Exception:
             pass
+        # 【B144 2026-12-15】文件模式（没有采集库）：按 data/market/reference/<market>/<market>_list.csv 数行数，
+        # 原来这里恒报「股票列表仅 0 只」。列表比全市场小是用户有意为之（limit=50 / 只拷了部分），只记 info。
+        if (self.report.get('data') or {}).get('mode') == 'files':
+            try:
+                ref_dir = os.path.join(DATA_DIR, 'market', 'reference')
+                total = 0
+                if os.path.isdir(ref_dir):
+                    for mk in sorted(os.listdir(ref_dir)):
+                        lp = os.path.join(ref_dir, mk, f'{mk}_list.csv')
+                        if not os.path.isfile(lp):
+                            continue
+                        with open(lp, 'rb') as fh:
+                            n = max(0, sum(1 for _ in fh) - 1)
+                        total += n
+                        print(f"    {mk}: 股票列表文件 {n} 只（文件模式，无采集库）")
+                if 0 < total < 4000:
+                    self._add_anomaly('info', 'coverage', 'market_list_files',
+                                      f"行情列表文件共 {total} 只（全市场约 5,400 只；只采了部分标的是正常的）", {'count': total})
+            except Exception:
+                pass
 
     def _check_data_consistency(self):
         """检查数据一致性"""
@@ -2013,9 +2141,10 @@ class DefaultCheck:
         print("─" * len(header))
 
         # 数据行定义
+        _file_mode = (self.report.get('data') or {}).get('mode') == 'files'     # 【B144】文件模式：矩阵按行情文件口径，标签写明
         rows = [
-            ('数据库表数', '个', 'db_tables', 'database'),
-            ('数据记录数', '万', 'db_records', 'database', 10000),
+            ('行情年目录数' if _file_mode else '数据库表数', '个', 'db_tables', 'database'),
+            ('行情记录数(估)' if _file_mode else '数据记录数', '万', 'db_records', 'database', 10000),
             ('数据起始日', '-', 'min_date', 'database'),
             ('数据结束日', '-', 'max_date', 'database'),
             ('数据新鲜度', '天', 'freshness', 'database'),
@@ -2286,9 +2415,10 @@ class DefaultCheck:
         rows = []
 
         # 定义行配置
+        _file_mode = (self.report.get('data') or {}).get('mode') == 'files'     # 【B144】
         row_configs = [
-            ('数据库表数', '个', 'db_tables', 'database'),
-            ('数据记录数', '万', 'db_records', 'database', 10000),
+            ('行情年目录数' if _file_mode else '数据库表数', '个', 'db_tables', 'database'),
+            ('行情记录数(估)' if _file_mode else '数据记录数', '万', 'db_records', 'database', 10000),
             ('因子缓存数', '个', 'cache_files', 'cache'),
             ('缓存大小', 'MB', 'cache_size', 'cache'),
             ('因子文件数', '个', 'factor_files', 'factors'),

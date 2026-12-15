@@ -156,6 +156,28 @@ def _process_worker(code):
     return build_base_fields(di, code, market, freq, start_date, end_date)
 
 
+def _codes_without_klines(market_data_dir, market, freq, codes):
+    """返回 codes 里在 codebased/{market}/{freq}/ 任一年份目录都没有行情文件的标的。
+
+    目录不存在（timebased 布局 / 还没采过行情）或一个文件都没有时返回 []——不过滤，让原来的「取不到行情」报错路径照常走。
+    """
+    import os as _os
+    kb = _os.path.join(str(market_data_dir), 'kline', 'codebased', str(market), str(freq))
+    if not _os.path.isdir(kb):
+        return []
+    have = set()
+    for year in _os.listdir(kb):
+        yd = _os.path.join(kb, year)
+        if not (year.isdigit() and _os.path.isdir(yd)):
+            continue
+        for f in _os.listdir(yd):
+            if f.endswith(('.csv', '.parquet')):
+                have.add(f.rsplit('.', 1)[0])
+    if not have:
+        return []
+    return [c for c in codes if c not in have]
+
+
 def init_base_fields(market, freq='1d', start_date=None, end_date=None, code_list=None,
                      process_num='auto', project_path=None, log=print):
     """把一个市场（或指定标的）的行情转成基础字段 pkl。
@@ -184,6 +206,16 @@ def init_base_fields(market, freq='1d', start_date=None, end_date=None, code_lis
             return {'ok': 0, 'empty': 0, 'err': 0, 'rows': 0, 'seconds': 0.0, 'errors': [],
                     'codes': 0, 'processes': 0}
         codes = lst['code'].tolist()
+        # 【B145 2026-12-15】股票列表是全市场的、但只有部分标的有行情文件时（`collector run --vendor=akshare limit=50`
+        # 之后直接 factor init），没行情的 5,000 多只会逐只逐年地「读取…失败: No such file」，两万多行噪音、白占进程。
+        # 现在先按「任一年份目录里有该标的的行情文件」过滤，结束时一句汇总。一个文件都没有时不过滤（保留原来的报错路径）。
+        missing = _codes_without_klines(di0.market_data_dir, market, freq, codes)
+        if missing and len(missing) < len(codes):
+            drop = set(missing)
+            codes = [c for c in codes if c not in drop]
+            log(f"[factor init] 股票列表 {len(codes) + len(missing)} 只，其中 {len(missing)} 只在 "
+                f"data/market/kline/codebased/{market}/{freq}/ 下没有任何行情文件，已跳过 "
+                f"（要算它们先把行情采 / 拷进来）")
 
     nproc = default_process_num(process_num)
     log(f"[factor init] project={project_path}")

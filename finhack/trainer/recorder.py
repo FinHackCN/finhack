@@ -64,6 +64,11 @@ def ensure_tables():
     """幂等建表/加列。返回 {'altered': [...]}（本次实际执行的 DDL）。"""
     altered = []
     try:
+        # 【B146 2026-12-15】auto_train 等框架表来自 database/finhack_structure.sql——自建 MySQL 没导表结构时
+        # 原来下面的 ALTER / INSERT 全部 1146、训练记录静默丢失。先把缺的表按同一份 SQL 补上。
+        from finhack.library.schema import ensure_structure_tables
+        res = ensure_structure_tables()
+        altered += [f'create {t}' for t in res.get('created', [])]
         if not _table_exists('train_runs'):
             DB.exec("""
                 CREATE TABLE IF NOT EXISTS train_runs (

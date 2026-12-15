@@ -24,7 +24,8 @@ class CollectorLoader(BaseLoader):
         stats = getattr(collector, 'stats', None)
         has_stats = isinstance(stats, dict)
         if getattr(collector, 'aborted', False):
-            print('【finhack】采集中止：连续失败触发熔断，后面的标的没有采（重跑会从断点续抓）。退出码 3', file=sys.stderr)
+            reason = getattr(collector, 'abort_reason', '') or '连续失败触发熔断，后面的标的没有采（重跑会从断点续抓）'
+            print(f'【finhack】采集中止：{reason}。退出码 3', file=sys.stderr)
             return 3
         if has_stats:
             failed = int(stats.get('failed', 0) or 0)

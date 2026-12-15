@@ -279,14 +279,15 @@ class factorAnalyzer():
             if table:
                 # 【M4-2】列存在性幂等保障（SHOW COLUMNS 先查，避免每日跑批 ALTER 重复列 ERROR 刷屏）
                 try:
-                    _cols_df = _db_select(f"SHOW COLUMNS FROM `finhack`.`{table}`", 'finhack')
+                    # 【B153 2026-12-15】SQL 不再写死库名 `finhack`：表名不带库前缀，按 db.conf 里该连接的 db 解析（原 `finhack`.`表` 在 db≠finhack 的项目里把记录写进了别的库）
+                    _cols_df = _db_select(f"SHOW COLUMNS FROM `{table}`", 'finhack')
                     _cols = set(_cols_df['Field']) if _cols_df is not None and not _cols_df.empty else set()
                 except Exception:
                     _cols = {'coverage', 'turnover'}   # 查失败时不再 ALTER（保守：两列均已在本轮确认存在）
                 for _col, _ddl in (('coverage', "`coverage` DOUBLE DEFAULT NULL COMMENT '非缺失占比[M4-2]'"),
                                    ('turnover', "`turnover` DOUBLE DEFAULT NULL COMMENT 'lag-1 rank自相关[M4-2]'")):
                     if _col not in _cols:
-                        _db_exec(f"ALTER TABLE `finhack`.`{table}` ADD COLUMN {_ddl}", 'finhack')
+                        _db_exec(f"ALTER TABLE `{table}` ADD COLUMN {_ddl}", 'finhack')
                 # nan→NULL 归一：MySQL 不认 Python nan 字面量（Unknown column 'nan'——
                 # 既有 bug：IR=nan 因子 INSERT 必败走 parquet fallback）
                 def _num(x):
@@ -295,9 +296,9 @@ class factorAnalyzer():
                     except (TypeError, ValueError):
                         return str(x)
                 if (has is not None) and (not has.empty) and replace:
-                    _db_exec(f"DELETE FROM `finhack`.`{table}` WHERE `hash`='{md5}'", 'finhack')
+                    _db_exec(f"DELETE FROM `{table}` WHERE `hash`='{md5}'", 'finhack')
                 insert_sql = (
-                    f"INSERT INTO `finhack`.`{table}`(`factor_name`,`days`,`source`,`start_date`,"
+                    f"INSERT INTO `{table}`(`factor_name`,`days`,`source`,`start_date`,"
                     f"`end_date`,`formula`,`IC`,`IR`,`Sharpe`,`score`,`hash`,`market`,`freq`,"
                     f"`coverage`,`turnover`) VALUES ("
                     f"'{row['factor_name']}','{row['days']}','{row['source']}','{row['start_date']}',"
@@ -863,21 +864,24 @@ class factorAnalyzer():
     # ===================== alphalens 全景（行业按市场分发） =====================
     @staticmethod
     def alphalens(factor_name='alpha', df=pd.DataFrame(), market='cn_stock', freq='1d',
-                  code_list=[], notebook=False):
+                  code_list=[], notebook=False, start_date=None, end_date=None):
+        """alphalens 全景。start_date / end_date（YYYYMMDD）只用于「没传 df、自己加载」的分支，
+        【B147 2026-12-15】原来不收日期 → 全量加载；None = 不限（原行为）。"""
         try:
             import alphalens as al
-            from alphalens.utils import get_clean_factor_and_forward_returns
+            from alphalens.utils import get_clean_factor_and_forward_returns, MaxLossExceededError
         except Exception as e:
             Log.logger.warning(f"alphalens 未安装，跳过: {e}")
             return
 
+        load_kw = dict(start_date=start_date, end_date=end_date) if (start_date or end_date) else {}
         if df is None or df.empty:
             df = factorManager.loadFactors(
                 matrix_list=['close', factor_name], code_list=code_list,
-                market=market, freq=freq)
+                market=market, freq=freq, **load_kw)
         else:
             base = factorManager.loadFactors(matrix_list=['close'], code_list=code_list,
-                                             market=market, freq=freq)
+                                             market=market, freq=freq, **load_kw)
             base[factor_name] = df
             df = base
         if df is None or df.empty:
@@ -887,6 +891,15 @@ class factorAnalyzer():
         df = df.reset_index()
         t_col, c_col = ('time', 'code') if 'time' in df.columns else ('trade_date', 'ts_code')
         df[t_col] = pd.to_datetime(df[t_col])
+        # 【B147 2026-12-15】与 analys() 同口径：时间戳归一到「日」并去掉时区，同 code 同日按 first() 合并——
+        # TA-Lib 指标存盘用 00:00、OHLCV 用 09:30（带时区），不归一的话价格表的日期与因子表的日期对不上，
+        # alphalens 分箱阶段会丢掉几乎全部样本（实测 2023～2025 的 alpha101_001：binning 丢 97.7% → MaxLossExceededError）。
+        _t = df[t_col]
+        if getattr(_t.dt, 'tz', None) is not None:
+            df[t_col] = _t.dt.tz_localize(None).dt.normalize()
+        else:
+            df[t_col] = _t.dt.normalize()
+        df = df.groupby([c_col, t_col], as_index=False).first()
 
         groupby = None
         if industry_mode(market) == 'astock':
@@ -897,19 +910,46 @@ class factorAnalyzer():
                 df['industry'] = df[c_col].map(ind).fillna('其他')
                 df[factor_name] = df.groupby([t_col, 'industry'])[factor_name].transform(
                     lambda x: zscore(x) if len(x) > 1 else x)
-                groupby = df['industry']
             except Exception as e:
                 Log.logger.warning(f"行业中性化跳过({market}): {e}")
-                groupby = None
+                df.drop(columns=['industry'], errors='ignore', inplace=True)
 
         df = df.dropna(subset=[factor_name]).set_index([t_col, c_col])
         prices = df['close'].unstack()
         factor = df[factor_name]
+        if 'industry' in df.columns:
+            groupby = df['industry']                      # 与 factor 同一 MultiIndex（alphalens 要求对齐）
 
         kwargs = dict(factor=factor, prices=prices, periods=(1, 5, 10))
         if groupby is not None:
             kwargs['groupby'] = groupby
-        factor_data = get_clean_factor_and_forward_returns(**kwargs)
+        # 【B147 2026-12-15】样本大量丢弃（区间里没数据 / 因子值整段相同 / 价格缺失）时 alphalens 抛
+        # MaxLossExceededError——原来一路冒到命令行变成整条 traceback + 退出码 1。改为说明原因后返回 False；
+        # 前面的 IC / IR / Sharpe 已经算完入库，不受影响。
+        try:
+            factor_data = get_clean_factor_and_forward_returns(**kwargs)
+        except MaxLossExceededError as e:
+            # 常见诱因：排名类因子（rank(...) − 0.5 这类）每天大量取值并列，pd.qcut 报「Bin edges must be unique」，
+            # alphalens 把这一天的分箱整段置 NaN（实测 alpha101_001 每日并列约 95% → 分箱阶段丢 97.7%）。
+            # 等宽分箱（pd.cut）不怕并列：先降级重试一次，分箱口径与默认的等频分箱不同，日志里写明。
+            tie_ratio = float((1 - factor.groupby(level=0).nunique() / factor.groupby(level=0).size()).mean())
+            fallback_kw = dict(kwargs)
+            fallback_kw.pop('quantiles', None)
+            fallback_kw.update(quantiles=None, bins=5)
+            try:
+                factor_data = get_clean_factor_and_forward_returns(**fallback_kw)
+                Log.logger.warning(
+                    f"alphalens 全景({factor_name}) 默认等频分箱失败（{e}）：因子每日并列取值约 {tie_ratio:.0%}，"
+                    f"已改用等宽 5 档分箱重试成功——分档口径与等频分箱不同，解读分层收益时注意。")
+                print(f"alphalens 全景：等频分箱失败（{e}）——因子每日并列取值约 {tie_ratio:.0%}，已改用等宽 5 档分箱。")
+            except MaxLossExceededError as e2:
+                Log.logger.warning(
+                    f"alphalens 全景跳过({factor_name}): {e2} "
+                    f"——区间 {start_date or '不限'}~{end_date or '不限'} 内可用的 (因子值, 价格) 样本太少："
+                    f"检查 start_date/end_date 是否落在有数据的年份、因子是否整段为 NaN 或常数。IC/IR/Sharpe 不受影响。")
+                print(f"alphalens 全景跳过：{e2}\n（区间 {start_date or '不限'}~{end_date or '不限'} 内可用样本太少；"
+                      f"IC / IR / Sharpe 已算完，不受影响）")
+                return False
 
         mean_return_by_qt, _ = al.performance.mean_return_by_quantile(factor_data)
         ic_by_day = al.performance.factor_information_coefficient(factor_data)

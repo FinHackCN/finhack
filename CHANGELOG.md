@@ -14,8 +14,8 @@
 ## v18-docs-fixes — 2026-12-15（快照于 `versions/v18-docs-fixes-20261215/`）
 
 开源文档全面重写（README + `docs/` 14 篇，素材在 `docs/assets/`：18 张 2x 截图、2 个 GIF，全部来自一份可复现的演示项目），
-顺带修掉重写过程中实测坐实的 9 处缺陷。每处都有「修前红 → 修后绿」的测试（`tests/test_v18_*.py`，共 32 例），
-HEAD 89d495b 的干净导出上这些测试全红。
+顺带修掉重写过程中实测坐实的 14 处缺陷（其中 5 处是用户看过登记清单后裁决「能修就修」的）。每处都有「修前红 → 修后绿」的测试
+（`tests/test_v18_*.py` 7 个文件 + `tests/test_v18b_open_items.py`，共 42 例），HEAD 89d495b 的干净导出上这些测试全红。
 **基线:** 89d495b 干净导出三版本 1259 passed ×3；本轮最终 tip 见下方「验证」。
 
 **改了什么（按影响从大到小）：**
@@ -52,11 +52,26 @@ HEAD 89d495b 的干净导出上这些测试全红。
 `模型训练.md`、`回测与策略.md`、`模拟盘与实盘.md`、`架构与扩展.md`、`常见问题.md`、`docs/README.md`；删除过时的
 `回测引擎.md`（空文件）、`加载流程.md`、`加载流程-全.md`、`数据获取.md`、`因子计算.md`；`数据库与存储.md` 补自建 MySQL 导表结构。
 
-**已知未修（文档里写明）：** B143 akshare 取列表网络失败未捕获；B144 `finhack check` 不统计文件口径；B145 `factor init` 对无行情标的刷错；
-B146 没导表结构时 trainer 静默；B155 gplearn 0.4.2 与 scikit-learn 1.6.1 不兼容。
+10. **B143 akshare 取股票列表失败**（`collector/akshare/akshare_collector.py`、`core/loader/collector_loader.py`）：原来异常一路冒到命令行（整条 traceback +
+    退出码 1）。现在说明原因与怎么办（网络 / 代理 / 限流，可手工提供列表文件）、`aborted` → 退出码 3、不请求任何行情、不写任何文件；
+    Loader 的中止提示改为打印采集器给的 `abort_reason`。
+11. **B144 `finhack check` 文件口径**（`check/default/default_check.py`）：采集库不存在 / 没有表时不再报「数据库不存在」，按 `data/market/kline/` 的行情文件
+    填同一张对比矩阵（年目录数、抽样估算的记录数、起止日；标签写成「行情年目录数 / 行情记录数(估)」），股票列表按 `reference/<market>/<market>_list.csv`
+    数（只记 info）；「股票列表仅 0 只」只在采集库里真有 astock_basic 表时才查。演示项目：67 分 → 100 分。顺手把市场统计结构抽成 `_new_market_stats()`
+    （体检先查库后扫目录，文件模式补建的条目要用完整结构）。
+12. **B145 `factor init` 跳过无行情标的**（`factor/default/baseFields.py`）：按股票列表取标的时先按「任一年份目录有该标的的行情文件」过滤，一句汇总
+    （演示项目全市场列表 5929 只 → 5829 只跳过，日志 28,039 行 → 7 行）；一个文件都没有时不过滤，保留原来的「先采集」报错路径。
+13. **B146 框架表自愈**（新 `finhack/library/schema.py`；`trainer/recorder.py`、`factorAnalyzer.analys`、`preCheck` 接入）：用到 auto_train / backtest /
+    factors_analysis / factors_list / factors_mining / rqalpha 之前，缺的表按 `database/finhack_structure.sql` 自动补建（只执行 CREATE TABLE，
+    dump 里的 DROP / SET 不碰；MySQL 不可达不记缓存、下次再试）。空库上 `trainer run` 实测：6 张表自动建好、训练记录入库、0 条 1146。
+14. **B155 gplearn × scikit-learn ≥ 1.6**（`factor/default/factorMining.py::_gplearn_sklearn_compat`）：gplearn 0.4.2 的 SymbolicTransformer / Classifier 还用旧的
+    `_more_tags`，且 BaseEstimator 排在 TransformerMixin 之前 → sklearn 1.6 取 tags 时 super() 没有实现者，`fit` 第一步就崩。入口处给三个估计器类补
+    不依赖 super() 的 `__sklearn_tags__`、删掉 `_more_tags`（只影响 sklearn 的 check_estimator）。不动依赖版本。
 
-**验证:** 见 PROGRESS / 报告（三版本全量、演示项目端到端：factor init → alpha101 → trainer → ma_cross / ml_topn / buyhold 回测 →
-三条模拟盘 → dashboard 18 页截图）。
+**仍未修（文档里写明）：** alpha101 里依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 不给 `stock25` / `stock300` 会 AttributeError；`reconcile` / `count` 只看采集库。
+
+**验证:** 三版本全量 1296 passed ×3（1259 + 37）；演示项目端到端：factor init → alpha101 → trainer → ma_cross / ml_topn / buyhold 回测 →
+三条模拟盘 → dashboard 18 页截图；空库 trainer run（B146）、全市场列表 factor init（B145）、文件模式 finhack check（B144）各实测一遍。
 
 **怎么回滚:** `versions/v18-docs-fixes-20261215/` 里每个 `.before` 拷回原路径（文件名把 `_` 换回 `/`），删除新增的策略 / 测试 / docs，
 重启 dashboard。B148 单独回滚会让「读 context 的策略」回到不卖出状态，不建议单独回。

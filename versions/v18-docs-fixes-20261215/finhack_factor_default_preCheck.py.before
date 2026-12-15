@@ -98,7 +98,8 @@ class preCheck():
                                     hashstr="%s%s%s%s%s" % (factor_name,indicators,function_name,code,",".join(return_fileds))
                                     md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
                                     if old_md5.empty:
-                                        insertsql="INSERT INTO `finhack`.`factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
+                                        # 【B153 2026-12-15】SQL 不再写死库名 `finhack`：表名不带库前缀，按 db.conf 里该连接的 db 解析（原 `finhack`.`表` 在 db≠finhack 的项目里把记录写进了别的库）
+                                        insertsql="INSERT INTO `factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
                                         VALUES ('%s', '%s', '%s', '%s', '%s', '%s')"  % (factor_name,indicators,function_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5)
                                         print(insertsql)
                                         DB.exec(insertsql,'finhack')
@@ -270,7 +271,7 @@ class preCheck():
         md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
         #新增
         if old_md5.empty:
-            insertsql="INSERT INTO `finhack`.`factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
+            insertsql="INSERT INTO `factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
             VALUES ('%s', '%s', '%s', '%s', '%s', '%s')"  % (factor_name,indicators,func_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5)
             print(insertsql)
             DB.exec(insertsql,'finhack')

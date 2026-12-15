@@ -48,6 +48,7 @@ import glob
 import logging
 import os
 import re
+import sys
 import time
 from typing import List, Optional, Sequence, Tuple
 
@@ -190,12 +191,27 @@ class AkshareCollector(BaseCollector):
         self._adj_parts: List[pd.DataFrame] = []                  # 复权因子先攒着，收尾一次性写（避免并发读改写同一文件）
         self._warned_head_gap = False
         self.aborted = False                                       # 连续失败熔断中止时置 True（B89：退出码 3）
+        self.abort_reason = ''                                     # 中止原因（CollectorLoader.exit_code 原样打印；B143）
         self.stats = {'done': 0, 'empty': 0, 'skipped': 0, 'failed': 0, 'adj_rows': 0, 'db_rows': 0}
 
     # ------------------------------------------------------------------ 入口
     def run(self) -> bool:
         self._guard_existing_data()
-        codes = self.collect_list()
+        try:
+            codes = self.collect_list()
+        except Exception as e:
+            # 【B143 2026-12-15】取不到股票列表 = 一只都采不了。原来异常一路冒到命令行变成整条 traceback + 退出码 1，
+            # 与 README「缺东西时命令会直说」不符（单只行情失败反而是 warning + 计数 + 熔断）。现在：说明原因与怎么办，
+            # aborted=True → 退出码 3；本次没有写入任何行情（列表文件是 write_list 原子写，失败不会留下半截）。
+            self.aborted = True
+            self.abort_reason = (
+                f'股票列表获取失败（{type(e).__name__}: {str(e)[:160]}）——一只都采不了，本次没有写入任何行情。'
+                f'常见原因：网络 / 代理不通（出口代理可能只放行了部分域名）、东财 / 深交所接口限流或改版。'
+                f'稍后重跑即可（断点续采）；也可以手工把股票列表放到 {self.list_path(MARKET)}'
+                f'（列：code,name,region,exchange,market,type,category,list_date,delist_date，格式见 docs/数据源接入规范.md）')
+            logger.error(self.abort_reason)
+            print(f'【finhack】{self.abort_reason}', file=sys.stderr)
+            return False
         self.collect_calendar()
         if self.limit:
             codes = codes[:self.limit]
@@ -215,6 +231,7 @@ class AkshareCollector(BaseCollector):
             if streak >= self.max_consecutive_failures:
                 logger.error('连续 %d 只失败，中止（已完成的保留，重跑会从断点续抓）', streak)
                 self.aborted = True                             # 【B89】命令退出码 3 的依据（CollectorLoader.exit_code）
+                self.abort_reason = '连续失败触发熔断，后面的标的没有采（重跑会从断点续抓）'
                 break
             if i % 100 == 0 or i == len(codes):
                 logger.info('进度 %d/%d  %s', i, len(codes), dict(self.stats))
