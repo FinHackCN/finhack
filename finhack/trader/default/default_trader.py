@@ -3,6 +3,7 @@ import runtime.global_var as global_var
 from finhack.core.loader.class_loader import ClassLoader
 
 import os
+import sys
 import importlib
 import finhack.library.log as Log
 from .calendar import Calendar
@@ -88,16 +89,53 @@ class DefaultTrader:
 
 
     
+    def __init__(self, args=None):
+        # 【B157 2026-12-15】加载器按 klass(args) 实例化；原来没有 __init__ → `finhack trader show` 直接 TypeError
+        self.args = args if args is not None else type('_NoArgs', (), {})()
+
     def show(self):
-        # 查询数据库中存储的数据
-        if context:
-            context=DefaultTrader.get(self.args.id)
-            print("数据已从数据库查询并还原到 context 变量中。")
-            Performance.show_chart(context)
-            Performance.show_table(context)
-            context.trade.strategy_code="..."
-        else:
-            print("未找到与当前实例ID相匹配的数据记录。")
+        """【B157 2026-12-15】finhack trader show --id=<instance_id>：打印一份已落盘回测（data/backtest/<id>.pkl）的绩效摘要与最近成交。
+
+        原来 show 走旧的 MySQL + 弹图路径（依赖已下线的 JQ 式 context），且类无法被加载器实例化。
+        """
+        iid = str(getattr(self.args, 'id', '') or '').strip()
+        bdir = globals().get('BACKTEST_DIR') or os.path.join(str(globals().get('DATA_DIR', '')), 'backtest')
+        if not iid:
+            print('用法: finhack trader show --id=<instance_id>\n'
+                  '（instance_id 见 finhack trader run 结束时打印的「回测结果已保存: …/<instance_id>.pkl」，或在 Web 界面「回测中心」列表里复制）')
+            sys.exit(2)
+        path = os.path.join(bdir, f'{iid}.pkl')
+        if not os.path.exists(path):
+            recent = sorted(f[:-4] for f in os.listdir(bdir) if f.endswith('.pkl'))[-5:] if os.path.isdir(bdir) else []
+            print(f'未找到回测结果: {path}' + (f'\n最近的回测: {recent}' if recent else
+                  '\n（data/backtest/ 下还没有回测结果，先跑 finhack trader run --vendor=backtest …）'))
+            sys.exit(2)
+        import pandas as pd
+        d = pd.read_pickle(path)
+        hist = d.get('daily_history') or []
+        trades = d.get('trades') or []
+        perf = d.get('performance') or {}
+        cash = float(d.get('cash') or (hist[0].get('total_assets') if hist else 0) or 0)
+        last = float(hist[-1].get('total_assets')) if hist else cash
+        ret = (last / cash - 1.0) if cash else 0.0
+        print('=' * 72)
+        print(f"回测 {d.get('instance_id')}")
+        print(f"市场 / 策略 / 频率: {d.get('market')} / {d.get('strategy')} / {d.get('freq')}"
+              f"    区间: {d.get('start_date')} ~ {d.get('end_date')}    创建: {d.get('create_time')}")
+        print(f"初始资金: {cash:,.2f}    期末权益: {last:,.2f}    总收益: {ret * 100:+.2f}%    交易日: {len(hist)}    成交: {len(trades)} 笔")
+        for k, v in (perf.get('indicators') or {}).items():
+            if isinstance(v, (int, float)):
+                print(f"  {k:<18} {v:.4f}")
+        print(f"  {'win_ratio':<18} {perf.get('win_ratio', float('nan')):.4f}    trade_num {perf.get('trade_num')}")
+        for k, v in (perf.get('benchmark') or {}).items():
+            if isinstance(v, (int, float)):
+                print(f"  benchmark.{k:<9} {v:.4f}")
+        if trades:
+            print('最近 5 笔成交:')
+            for t in trades[-5:]:
+                print(f"  {t.get('trade_time')}  {t.get('side'):<4} {t.get('symbol')}  {float(t.get('volume', 0)):>10.0f} 股 @ {float(t.get('price', 0)):.3f}"
+                      f"  手续费 {float(t.get('commission', 0) or 0):.2f}")
+        print(f"完整图表与 quantstats 报告：finhack server run 后在 Web 界面「回测中心」点开本条；文件 {path}")
     
 
         
@@ -244,7 +282,8 @@ class DefaultTrader:
                 features_list=model['features']
                 train=model['algorithm']+"_"+model['loss']
 
-        sql="INSERT INTO `finhack`.`backtest`(`instance_id`,`features_list`, `train`, `model`, `strategy`, `start_date`, `end_date`, `init_cash`, `params`, `history`, `returns`, `logs`, `total_value`, `alpha`, `beta`, `annual_return`, `cagr`, `annual_volatility`, `info_ratio`, `downside_risk`, `R2`, `sharpe`, `sortino`, `calmar`, `omega`, `max_down`, `SQN`,filter,win,server,trade_num,runtime,starttime,endtime,benchReturns,roto,benchmark,strategy_code) VALUES ( '%s','%s', '%s', '%s', '%s', '%s', '%s', %s, '%s', '%s', '%s', '%s', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,'%s',%s,'%s',%s,'%s','%s','%s','%s','%s','%s','%s')" % \
+        # 【B153 2026-12-15】SQL 不再写死库名 `finhack`：表名不带库前缀，按 db.conf 里该连接的 db 解析（原 `finhack`.`表` 在 db≠finhack 的项目里把记录写进了别的库）
+        sql="INSERT INTO `backtest`(`instance_id`,`features_list`, `train`, `model`, `strategy`, `start_date`, `end_date`, `init_cash`, `params`, `history`, `returns`, `logs`, `total_value`, `alpha`, `beta`, `annual_return`, `cagr`, `annual_volatility`, `info_ratio`, `downside_risk`, `R2`, `sharpe`, `sortino`, `calmar`, `omega`, `max_down`, `SQN`,filter,win,server,trade_num,runtime,starttime,endtime,benchReturns,roto,benchmark,strategy_code) VALUES ( '%s','%s', '%s', '%s', '%s', '%s', '%s', %s, '%s', '%s', '%s', '%s', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,'%s',%s,'%s',%s,'%s','%s','%s','%s','%s','%s','%s')" % \
         (context.id,  \
         features_list,  \
         train,  \

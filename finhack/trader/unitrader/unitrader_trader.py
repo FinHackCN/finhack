@@ -26,7 +26,7 @@ class UnitraderTrader:
         self.result = None
 
     def run(self):
-        from finhack.trader.vendor_common.base import VendorContext
+        from finhack.trader.vendor_common.base import VendorContext, strategy_config_from_args as _strategy_config_from_args
         from finhack.trader.unitrader.channels import get_channel
         from finhack.trader.unitrader.host import UnitraderHost
 
@@ -115,11 +115,20 @@ class UnitraderTrader:
         if strat_cls is None:
             raise RuntimeError(f"策略模块无 __strategy__ 导出: {strategy_path}")
 
-        probe = strat_cls(config={})
+        # 【B150/B151 2026-12-15】策略 config 与回测引擎同源：params='{json}' + 命令行 key=value（后者覆盖前者）。
+        # 原来固定传 config={}（probe.config 多半不存在），命令行给的 top_n / universe / hold_days 到不了策略。
+        strategy_config = _strategy_config_from_args(self.args)
+        ctx.strategy_config = dict(strategy_config)
+        ctx.extra = dict(getattr(ctx, 'extra', None) or {})
+        for k in ('model_id', 'universe', 'benchmark'):
+            v = getattr(self.args, k, None)
+            if v not in (None, ''):
+                ctx.extra[k] = v
+        probe = strat_cls(config=strategy_config)
         universe = getattr(probe, 'universe', None)
         if universe:
             host._ensure_klines(universe)
-        host.load_strategy(strat_cls, strategy_config=getattr(probe, 'config', {}) or {})
+        host.load_strategy(strat_cls, strategy_config=strategy_config)
 
         res = host.run()
         self.result = res

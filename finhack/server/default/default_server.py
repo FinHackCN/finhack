@@ -162,9 +162,10 @@ class DefaultServer:
             # where=' where 1=1 and created_at > (NOW() - INTERVAL 1 DAY)'
             # if strategy:
             #     where=where+f" and strategy='{strategy}'"
-            #     bt_list=DB.select_to_list(f"SELECT id, instance_id, features_list, train, model, strategy, start_date, end_date, init_cash, params, total_value, alpha, beta, annual_return, cagr, annual_volatility, info_ratio, downside_risk, R2, sharpe, sortino, calmar, omega, max_down, SQN, created_at, filter, win, server, trade_num, runtime, starttime, endtime,  roto, simulate, benchmark, strategy_code FROM `finhack`.`backtest` {where} order by sharpe desc LIMIT 100",'finhack')
+            # 【B153 2026-12-15】SQL 不再写死库名 finhack：表名不带库前缀，按 db.conf 里该连接的 db 解析（原来带库前缀的表名在 db≠finhack 的项目里把记录写进了别的库）
+            #     bt_list=DB.select_to_list(f"SELECT id, instance_id, features_list, train, model, strategy, start_date, end_date, init_cash, params, total_value, alpha, beta, annual_return, cagr, annual_volatility, info_ratio, downside_risk, R2, sharpe, sortino, calmar, omega, max_down, SQN, created_at, filter, win, server, trade_num, runtime, starttime, endtime,  roto, simulate, benchmark, strategy_code FROM `backtest` {where} order by sharpe desc LIMIT 100",'finhack')
             # else:
-            #     bt_list=DB.select_to_list(f"SELECT id, instance_id, features_list, train, model, strategy, start_date, end_date, init_cash, params, total_value, alpha, beta, annual_return, cagr, annual_volatility, info_ratio, downside_risk, R2, sharpe, sortino, calmar, omega, max_down, SQN, created_at, filter, win, server, trade_num, runtime, starttime, endtime,  roto, simulate, benchmark, strategy_code FROM `finhack`.`backtest` {where} order by sharpe desc LIMIT 100",'finhack')   
+            #     bt_list=DB.select_to_list(f"SELECT id, instance_id, features_list, train, model, strategy, start_date, end_date, init_cash, params, total_value, alpha, beta, annual_return, cagr, annual_volatility, info_ratio, downside_risk, R2, sharpe, sortino, calmar, omega, max_down, SQN, created_at, filter, win, server, trade_num, runtime, starttime, endtime,  roto, simulate, benchmark, strategy_code FROM `backtest` {where} order by sharpe desc LIMIT 100",'finhack')   
             
 
             sql=""
@@ -175,7 +176,7 @@ class DefaultServer:
             else:
                 sql="""SELECT 
             id, a.instance_id, features_list, train, model, strategy, a.start_date, a.end_date, init_cash, params, a.total_value, a.alpha, a.beta, annual_return, cagr, annual_volatility, info_ratio, a.downside_risk, R2, a.sharpe,b.sharpe as sharpe2, a.sortino, calmar, omega, max_down, SQN, created_at, filter, win, server, trade_num, runtime, starttime, endtime,  roto, simulate, a.benchmark, strategy_code 
-            FROM `finhack`.`backtest` a
+            FROM `backtest` a
             RIGHT JOIN rqalpha b on a.instance_id =b.instance_id
             ORDER BY b.sharpe desc limit 100"""
 

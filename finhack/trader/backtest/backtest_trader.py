@@ -308,6 +308,19 @@ class BacktestTrader:
                 params = json.loads(self.args.params)
             except:
                 pass
+        # 【B151 2026-12-15】命令行 key=value 同时作为策略参数（覆盖 params 里的同名键）：
+        # README 承诺「finhack trader run ... top_n=10 universe=… 可以直接覆盖 config 里的参数」，原来裸 key=value 到不了策略。
+        # 与 unitrader 同一来源（vendor_common.base.strategy_config_from_args）。
+        try:
+            from finhack.trader.vendor_common.base import strategy_config_from_args
+            merged = strategy_config_from_args(self.args)
+            if isinstance(params, dict):
+                merged = {**params, **merged}
+            if merged != params:
+                Log.logger.info(f"[参数] 策略 config（params + 命令行）: {merged}")
+            params = merged
+        except Exception as _e:
+            Log.logger.debug(f"合并策略 config 失败，沿用 params: {_e}")
         
         self.context = {
             'id': context_id,

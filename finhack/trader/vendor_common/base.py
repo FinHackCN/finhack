@@ -29,6 +29,31 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checka
 import pandas as pd
 
 # ============================================================
+# 策略 config：回测引擎与各 vendor 同源（【B151 2026-12-15】）
+# ============================================================
+
+def strategy_config_from_args(args: Any) -> Dict[str, Any]:
+    """策略构造时拿到的 config：`params='{json}'` 打底，命令行 key=value（args._cmdline_args）覆盖。
+
+    README 承诺「finhack trader run ... top_n=10 universe=… 可以直接覆盖 config 里的参数」——
+    修前只有 params 的 JSON 进 config，裸 key=value 到不了策略（回测引擎），unitrader 更是固定传 {}。
+    命令行的值都是字符串（'10' / '600036.SH,000001.SZ'），策略按需 int() / split(',')。
+    """
+    cfg: Dict[str, Any] = {}
+    raw = getattr(args, 'params', None)
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            if isinstance(parsed, dict):
+                cfg.update(parsed)
+        except Exception:
+            pass
+    cli = getattr(args, '_cmdline_args', None) or {}
+    cfg.update({k: v for k, v in cli.items() if k != 'params'})
+    return cfg
+
+
+# ============================================================
 # VendorContext：标准化回测上下文（从 CLI args 提取）
 # ============================================================
 

@@ -2152,7 +2152,11 @@ def data_coverage():
     from finhack.library import market_context as m
     from finhack.factor.default.factorManager import factorManager
     from finhack.library.data import get_data_interface
-    from runtime.constant import KLINE_DIR
+    from runtime.constant import DATA_DIR as _DATA_DIR_B152
+    try:
+        from runtime.constant import KLINE_DIR
+    except ImportError:                                   # 【B152 2026-12-15】此前的项目模板 constant.conf 没有 KLINE_DIR → 新项目 dashboard 接口 500
+        KLINE_DIR = os.path.join(_DATA_DIR_B152, 'market', 'kline')
     now = time.time()
     if _DATA_COVERAGE_CACHE['data'] is not None and now - _DATA_COVERAGE_CACHE['ts'] < _DATA_COVERAGE_TTL:
         return jsonify(_DATA_COVERAGE_CACHE['data'])
@@ -2358,7 +2362,11 @@ def _supply_prev_trading(date, calendar, back=1):
 
 def _supply_scan(market, freq, src, months=2):
     """近 N 月日目录内该源文件的最新落盘：{last_date,size_kb,mtime,today}。"""
-    from runtime.constant import KLINE_DIR
+    from runtime.constant import DATA_DIR as _DATA_DIR_B152
+    try:
+        from runtime.constant import KLINE_DIR
+    except ImportError:                                   # 【B152 2026-12-15】此前的项目模板 constant.conf 没有 KLINE_DIR → 新项目 dashboard 接口 500
+        KLINE_DIR = os.path.join(_DATA_DIR_B152, 'market', 'kline')
     today = time.strftime('%Y%m%d')
     base = os.path.join(KLINE_DIR, 'timebased', market, freq)
     best = None

@@ -11,6 +11,58 @@
 
 ---
 
+## v18-docs-fixes — 2026-12-15（快照于 `versions/v18-docs-fixes-20261215/`）
+
+开源文档全面重写（README + `docs/` 14 篇，素材在 `docs/assets/`：18 张 2x 截图、2 个 GIF，全部来自一份可复现的演示项目），
+顺带修掉重写过程中实测坐实的 9 处缺陷。每处都有「修前红 → 修后绿」的测试（`tests/test_v18_*.py`，共 32 例），
+HEAD 89d495b 的干净导出上这些测试全红。
+**基线:** 89d495b 干净导出三版本 1259 passed ×3；本轮最终 tip 见下方「验证」。
+
+**改了什么（按影响从大到小）：**
+1. **B148 回测 context 实时状态**（`finhack/trader/backtest/engine/backtest_engine.py`）：`_process_event_sync` 每个事件分发前
+   `_sync_context_state()` 把撮合中心的账户 / 持仓写回 `context['account']` / `context['positions']`。原来 `positions` 从不存在、
+   `account` 恒为初始资金——按 README 写的策略从不卖出、每次调仓按 100 万下单再被「资金不足」拒掉（ma_cross 实测 0 笔卖出、
+   3,919 次拒单，净值曲线其实是「首日买入后一直持有」）。**行为变化：读 context 的策略结果变（这才是策略本意）；不读 context
+   的策略逐笔不变。** 判定：`tests/test_v18_context_state_sync.py`。
+2. **B150 模拟盘宿主与回测同构**（`finhack/trader/unitrader/host.py`、`unitrader_trader.py`）：`_fh_context` 补 settings / account /
+   positions；`get_quotes` 以 code 为索引、按 fields 裁列；策略 config 走 `strategy_config_from_args`。原来 context 只有
+   `{current_dt, g}`、策略 config 固定 `{}`——README 式策略在模拟盘每天 KeyError、0 委托、rc=0。判定：`tests/test_v18_strategy_config_and_paper_context.py`。
+3. **B151 命令行参数进策略 config**（`finhack/trader/vendor_common/base.py::strategy_config_from_args`，回测与 unitrader 共用）：
+   `params='{json}'` 打底 + 命令行 key=value 覆盖。README 承诺的「top_n=10 universe=… 直接覆盖 config」此前不成立。
+4. **B153 SQL 不写死库名**（`factorAnalyzer.py` / `default_trader.py` / `preCheck.py` / `default_server.py` 共 8 处）：
+   `INSERT INTO \`finhack\`.\`表\`` → 不带库前缀，按 db.conf 的默认库解析。原来 db≠finhack 的项目里因子分析 / 回测记录写进别的库。
+   生产 db=finhack，行为不变。判定：`tests/test_v18_no_hardcoded_schema.py`。
+5. **B147 factor analys 透传日期 + alphalens 兜底**（`default_factor.py`、`factorAnalyzer.py`）：`analys` / `analys_all` 不再丢掉
+   start_date / end_date（缺省近三年）；`alphalens()` 收日期、时间戳归一到日（原来 OHLCV 09:30 与因子 00:00 对不上）、
+   排名类因子并列导致等频分箱失败时自动改等宽 5 档；MaxLossExceededError 不再冒成 traceback + rc=1。判定：`tests/test_v18_factor_analys_dates.py`。
+6. **B152 模板常量补 KLINE_DIR / STRATEGIES_DIR**（`widgets/templates/empty_project/data/config/constant.conf`）+ dashboard 三处导入兜底：
+   新项目 `/api/data_coverage` 等 500。判定：`tests/test_v18_template_constants.py`（模板必须定义代码 import 的每个常量名）。
+7. **B154 模拟盘 get_quotes 未来函数**（`host.py`）：没有持仓的标的原来取整段行情最后一根（回测结束日价格），改为当前时间
+   当日及之前的最后一根；buyhold 买满在模拟盘从「委托全拒」变成正常成交。测试并入 B150 文件。
+8. **B157 `finhack trader show`**（`trader/default/default_trader.py`）：补 `__init__(args)`（原来加载器实例化直接 TypeError），
+   `show()` 改为读 `data/backtest/<id>.pkl` 打印绩效摘要与最近成交。判定：`tests/test_v18_trader_show.py`。
+9. **B156 策略中心单位**（`widgets/dashboard/dashboard.html`）：vendor / paper 行的 total_return 是百分数，与 native（小数）同列显示
+   时大 100 倍（−12.54% 显示成 −1254%）。判定：`tests/test_v18_dashboard_hub_units.py`。
+
+**模板新增：** `strategies/cn_stock/ma_cross.py`（均线交叉）、`ml_topn.py`（按模型预测选股，README 示例改写为可运行版本——原示例
+第一行 import 就失败）；`buyhold.py` 改为默认按资金买满（留 2% 手续费余量），不再「100 股 → 净值一条直线」；
+`args.conf [trader]` 补策略参数说明。
+
+**文档：** README 重写；新增 `docs/安装.md`、`快速开始.md`、`命令行参考.md`、`Web界面.md`、`数据采集.md`、`因子.md`、
+`模型训练.md`、`回测与策略.md`、`模拟盘与实盘.md`、`架构与扩展.md`、`常见问题.md`、`docs/README.md`；删除过时的
+`回测引擎.md`（空文件）、`加载流程.md`、`加载流程-全.md`、`数据获取.md`、`因子计算.md`；`数据库与存储.md` 补自建 MySQL 导表结构。
+
+**已知未修（文档里写明）：** B143 akshare 取列表网络失败未捕获；B144 `finhack check` 不统计文件口径；B145 `factor init` 对无行情标的刷错；
+B146 没导表结构时 trainer 静默；B155 gplearn 0.4.2 与 scikit-learn 1.6.1 不兼容。
+
+**验证:** 见 PROGRESS / 报告（三版本全量、演示项目端到端：factor init → alpha101 → trainer → ma_cross / ml_topn / buyhold 回测 →
+三条模拟盘 → dashboard 18 页截图）。
+
+**怎么回滚:** `versions/v18-docs-fixes-20261215/` 里每个 `.before` 拷回原路径（文件名把 `_` 换回 `/`），删除新增的策略 / 测试 / docs，
+重启 dashboard。B148 单独回滚会让「读 context 的策略」回到不卖出状态，不建议单独回。
+
+---
+
 ## audit-v2-fix — 2026-12-12（快照于 `versions/audit-v2-fix-20261212/`）
 
 回测引擎审计 v2 修复（审计报告 `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/01-10月26日-02-53/artifacts/backtest-engine-audit-v2.md`，

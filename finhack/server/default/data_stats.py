@@ -159,7 +159,12 @@ def compute_data_stats():
     """全量统计。du --max-depth=1 拿子目录大小，find 扫最新年目录取同步时间，
     find 流式聚合文件类型；并行 → ~25-30s（瓶颈是最慢的树）。返回 dict。"""
     from concurrent.futures import ThreadPoolExecutor
-    from runtime.constant import DATA_DIR, KLINE_DIR
+    from runtime.constant import DATA_DIR
+    from runtime.constant import DATA_DIR as _DATA_DIR_B152
+    try:
+        from runtime.constant import KLINE_DIR
+    except ImportError:                                   # 【B152 2026-12-15】此前的项目模板 constant.conf 没有 KLINE_DIR → 新项目 dashboard 接口 500
+        KLINE_DIR = os.path.join(_DATA_DIR_B152, 'market', 'kline')
     from finhack.library import market_context as mctx
     from finhack.factor.default.factorManager import factorManager
     from finhack.library.data import get_data_interface

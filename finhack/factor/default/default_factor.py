@@ -73,23 +73,42 @@ class DefaultFactor:
         if not factor.empty:
             print(factor.describe())
 
+    def _analys_dates(self):
+        """factor analys / analys_all 的分析区间。
+
+        【B147 2026-12-15】原来两个动作都不把 start_date / end_date 传给 factorAnalyzer.analys，
+        命令行与 args.conf 给的日期被丢掉，恒用函数默认的 2010～2020（新项目的数据大多不在这段，
+        alphalens 还会因样本大量丢弃直接抛异常、退出码 1）。现在：没给 = 近三年（end_date='now'），
+        与 factor show（B17）同一口径；给了就原样透传。
+        """
+        import datetime as _dt
+        start_date = str(getattr(self.args, 'start_date', '') or
+                         (_dt.date.today() - _dt.timedelta(days=3 * 365)).strftime('%Y%m%d'))
+        end_date = str(getattr(self.args, 'end_date', '') or 'now')
+        return start_date, end_date
+
     def analys(self):
         market = getattr(self.args, 'market', 'cn_stock')
         freq = getattr(self.args, 'freq', '1d')
         factor_name = self.args.factor
         stock300 = self.args.stock300.split(',') if getattr(self.args, 'stock300', '') else []
+        start_date, end_date = self._analys_dates()
         factorAnalyzer.analys(factor_name=factor_name, source='default', replace=True,
-                              code_list=stock300, market=market, freq=freq)
-        factorAnalyzer.alphalens(factor_name=factor_name, market=market, freq=freq, code_list=stock300)
+                              code_list=stock300, market=market, freq=freq,
+                              start_date=start_date, end_date=end_date)
+        factorAnalyzer.alphalens(factor_name=factor_name, market=market, freq=freq, code_list=stock300,
+                                 start_date=start_date, end_date=end_date)
 
     def analys_all(self):
         market = getattr(self.args, 'market', 'cn_stock')
         freq = getattr(self.args, 'freq', '1d')
         factor_list = factorManager.list_factors(market=market, freq=freq)
         stock300 = self.args.stock300.split(',') if getattr(self.args, 'stock300', '') else []
+        start_date, end_date = self._analys_dates()
         for factor in factor_list:
             factorAnalyzer.analys(factor_name=factor, source='default', replace=False,
-                                  code_list=stock300, market=market, freq=freq, ignore_error=True)
+                                  code_list=stock300, market=market, freq=freq, ignore_error=True,
+                                  start_date=start_date, end_date=end_date)
 
     def mining(self):
         method = self.args.method

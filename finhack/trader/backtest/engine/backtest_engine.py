@@ -1126,6 +1126,44 @@ class BacktestEngine:
             traceback.print_exc()
             return []
     
+    def _sync_context_state(self):
+        """【B148】context['account'] / context['positions'] ← 撮合中心的实时状态（每个事件分发前调一次）。
+
+        positions 的形态：{code: {volume, available_volume, cost_price / avg_price, last_price / last_close,
+        market_value / total_value, unrealized_pnl, side}}（尘埃持仓不列）。只改这两个键，
+        引擎自身不读它们（撮合 / 盯市仍直接走 trade_center），不影响既有回测结果。
+        """
+        tc = getattr(self, 'trade_center', None)
+        if tc is None or not self.context:
+            return
+        acct = getattr(tc, 'account', None)
+        if acct is not None:
+            ctx_acc = self.context.setdefault('account', {})
+            for k in ('total_assets', 'cash_available', 'cash_frozen', 'market_value',
+                      'pnl_unrealized', 'pnl_realized', 'pnl_funding', 'margin_used', 'margin_free'):
+                v = getattr(acct, k, None)
+                if v is not None:
+                    ctx_acc[k] = v
+        positions = {}
+        for sym, p in (getattr(tc, 'positions', None) or {}).items():
+            vol = float(getattr(p, 'volume', 0) or 0)
+            if vol <= 1e-4:
+                continue
+            side = getattr(p, 'position_side', None)
+            cost = float(getattr(p, 'cost_price', 0) or 0)
+            last = float(getattr(p, 'last_price', 0) or 0)
+            mv = float(getattr(p, 'market_value', 0) or 0)
+            positions[sym] = {
+                'volume': vol,
+                'available_volume': float(getattr(p, 'available_volume', 0) or 0),
+                'cost_price': cost, 'avg_price': cost,
+                'last_price': last, 'last_close': last,
+                'market_value': mv, 'total_value': mv,
+                'unrealized_pnl': float(getattr(p, 'unrealized_pnl', 0) or 0),
+                'side': getattr(side, 'value', side),
+            }
+        self.context['positions'] = positions
+
     def _process_event_sync(self, event: BaseEvent, strategy=None):
         """处理单个事件 - 同步版本"""
         if strategy is None:
@@ -1136,6 +1174,10 @@ class BacktestEngine:
         # 更新当前时间
         self.context['current_dt'] = event_time
         self._sync_backtest_date(event_time.date())
+        # 【B148 2026-12-15】把账户 / 持仓的实时状态写回 context：原来 context['account'] 自初始化后
+        # 恒为初始资金、context['positions'] 从不存在（恒空）——按 README 写的策略（读
+        # context['positions'] / context['account']['cash_available']）会从不卖出、每次调仓都下买不成的单。
+        self._sync_context_state()
 
         # 添加调试日志
         if event.event_type == EventTypeEnum.TRY_MATCH:

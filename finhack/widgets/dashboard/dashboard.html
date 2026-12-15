@@ -4246,7 +4246,7 @@ const hubRuns=computed(()=>{
   if(!hub.data)return[];
   const rows=[];
   for(const b of (hub.data.native?.items||[]))rows.push({kind:'native',engine:(!b.vendor||b.vendor==='backtest')?'native':b.vendor,ts:b.mtime||0,market:b.market,range:[b.start_date,b.end_date],ret:b.total_return,sharpe:b.sharpe,dd:b.max_drawdown,trades:b.trade_num,id:b.instance_id});
-  for(const v of (hub.data.vendors||[])){const s=v.summary||{},c=v.ctx||{};rows.push({kind:'vendor',engine:v.vendor,ts:v.mtime||0,market:c.market,range:[c.start_time,c.end_time],ret:s.total_return??null,sharpe:s.sharpe??null,dd:s.max_drawdown??null,trades:s.trades_count??null,prefix:v.prefix});}
+  for(const v of (hub.data.vendors||[])){const s=v.summary||{},c=v.ctx||{};rows.push({kind:'vendor',engine:v.vendor,ts:v.mtime||0,market:c.market,range:[c.start_time,c.end_time],ret:s.total_return!=null?s.total_return/100:null, /* 【B156】VendorResult.summary.total_return 是百分数，native/paper 是小数 */sharpe:s.sharpe??null,dd:s.max_drawdown??null,trades:s.trades_count??null,prefix:v.prefix});}
   for(const p of (hub.data.paper||[])){const c=p.ctx||{};rows.push({kind:'paper',engine:'paper',ts:(Date.parse(p.created_at||'')/1000)||0,market:c.market,range:[c.start_time,c.end_time],ret:(p.ret_pct!=null?p.ret_pct/100:null),sharpe:null,dd:null,trades:(p.counts&&p.counts.fills)||null,run_id:p.run_id,recon_count:p.recon_count||0});}
   rows.sort((a,b)=>(b.ts||0)-(a.ts||0));
   return rows;

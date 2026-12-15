@@ -235,7 +235,44 @@ class UnitraderHost:
     # 策略 API（23 面子集，语义同 backtest_trader）
     # ================================================================
     def _fh_context(self):
-        return {'current_dt': self._current_dt, 'g': self._g}
+        """策略回调收到的 context。
+
+        【B150 2026-12-15】与回测引擎（backtest_engine._sync_context_state）同构：除 current_dt / g 外补
+        settings / account / positions。原来只有 {current_dt, g}——按 README 写的策略（读
+        context['settings'] / ['account'] / ['positions']）在模拟盘里每天 KeyError、0 委托、退出码 0。
+        """
+        ctx = {'current_dt': self._current_dt, 'g': self._g}
+        try:
+            c = self.ctx
+            settings = {'market': getattr(c, 'market', 'cn_stock'), 'freq': getattr(c, 'freq', '1d'),
+                        'strategy': getattr(c, 'strategy_name', ''),
+                        'start_time': getattr(c, 'start_time', ''), 'end_time': getattr(c, 'end_time', '')}
+            settings.update({k: v for k, v in (getattr(c, 'strategy_config', None) or {}).items() if v is not None})
+            for k in ('model_id', 'universe', 'benchmark', 'account_type'):
+                v = (getattr(c, 'extra', None) or {}).get(k, getattr(c, k, None))
+                if v not in (None, ''):
+                    settings[k] = v
+            ctx['settings'] = settings
+            ch = self.channel
+            if ch is not None and hasattr(ch, 'get_account'):
+                acct = ch.get_account() or {}
+                ctx['account'] = {'cash_available': acct.get('available', acct.get('cash', 0.0)),
+                                  'cash': acct.get('cash', 0.0),
+                                  'total_assets': acct.get('total', 0.0),
+                                  'market_value': acct.get('market_value', 0.0)}
+                positions = {}
+                for p in ch.get_positions() or []:
+                    sym, vol = p.get('symbol'), float(p.get('volume') or 0)
+                    if not sym or vol <= 1e-4:
+                        continue
+                    cost, last = float(p.get('cost_price') or 0), float(p.get('last_price') or 0)
+                    positions[sym] = {'volume': vol, 'available_volume': float(p.get('available') or 0),
+                                      'cost_price': cost, 'avg_price': cost, 'last_price': last, 'last_close': last,
+                                      'market_value': vol * last, 'total_value': vol * last, 'side': 'long'}
+                ctx['positions'] = positions
+        except Exception as e:
+            print(f"[ut-host] 组装策略 context 失败: {e}", flush=True)
+        return ctx
 
     # 调度
     def run_daily(self, func, time="09:30", **kw):
@@ -281,15 +318,29 @@ class UnitraderHost:
             if pos and pos.get('last_price'):
                 acct_px = pos['last_price']
             if acct_px is None and self._klines is not None:
+                # 【B154 2026-12-15】原来取 iloc[-1]（整段行情的最后一根 = 回测结束日的价格，未来函数）：
+                # 没有持仓的标的在回放中拿到的「现价」是几天/几个月后的收盘价，按它算的买入股数在当日撮合时
+                # 「资金不足」被拒（buyhold 买满实测：委托 REJECTED、全程 0 成交）。改为「当日及之前的最后一根」。
                 try:
                     sub = self._klines.xs(base, level='code')
                     if not sub.empty:
-                        acct_px = float(sub['close'].iloc[-1])
+                        asof = pd.Timestamp(time or self._current_dt)
+                        cutoff = asof.normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
+                        sub = sub[sub.index <= cutoff]
+                        if not sub.empty:
+                            acct_px = float(sub['close'].iloc[-1])
                 except KeyError:
                     pass
             if acct_px:
                 rows.append({'code': base, 'close': acct_px})
-        return pd.DataFrame(rows) if rows else pd.DataFrame()
+        # 【B150】与回测引擎的 get_quotes 同构：index=code、列=fields（原来 RangeIndex，策略按 quotes.loc[code] 取价会 KeyError）
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows).set_index('code')
+        if fields:
+            keep = [f for f in fields if f in df.columns]
+            df = df[keep] if keep else df
+        return df
 
     def get_current_price(self, context, code, time=None, **kw):
         # 策略面签名（backtest_trader/backtrader host 同款）：首参 context
