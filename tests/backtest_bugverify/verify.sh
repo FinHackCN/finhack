@@ -85,7 +85,7 @@ step "ma_cross 确定性基线"
 MA_RET=$(grep -a "回测绩效 - 总收益" "$LOGDIR/ma_cross.log" | tail -1 | grep -oE "\-?[0-9.]+%" | head -1)
 MA_KEY=$(grep -oE "夏普比率: -?[0-9.]+, 最大回撤: -?[0-9.]+%, 盈利日占比: [0-9.]+%, 交易次数: [0-9]+" "$LOGDIR/ma_cross.log" | tail -1)
 MA_PNL=$(grep -oE "净盈亏 -?[0-9,.]+ 元" "$LOGDIR/ma_cross.log" | tail -1 | grep -oE "\-?[0-9,.]+" | tr -d ',')
-echo "ma_cross: 总收益 $MA_RET | $MA_KEY（净盈亏 $MA_PNL 元）"
+echo "ma_cross: 总收益 $MA_RET | ${MA_KEY}（净盈亏 $MA_PNL 元）"
 # 基线重锚（2026-10-27，DataCenter 标的覆盖校验修复）：旧基线 -1.68%/18笔 中
 # 600036 回买延迟至 04-16——月缓存 tmax 滞后（自愈去抖）导致信号拖后两周的错误
 # 行为。修复后数据视角新鲜（04-01 可见 03-31，探针实证），600036 回买 04-02，
@@ -97,8 +97,8 @@ awk -v p="$MA_PNL" 'BEGIN { d=p-(-41540.74); if (d<0) d=-d; if (d>1.0) exit 1 }'
 
 echo
 if [ $FAIL -eq 0 ]; then
-  echo "✅ ALL GREEN （日志: $LOGDIR）"
+  echo "✅ ALL GREEN （日志: ${LOGDIR}）"
 else
-  echo "❌ REGRESSION DETECTED（日志: $LOGDIR）"
+  echo "❌ REGRESSION DETECTED（日志: ${LOGDIR}）"
 fi
 exit $FAIL

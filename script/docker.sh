@@ -125,7 +125,7 @@ then
         -d redis:latest redis-server --appendonly yes --requirepass $REDIS_PASSWORD
 
     echo "容器已创建并正在运行。"
-    echo "MySQL: 127.0.0.1:$MYSQL_PORT（root / $MYSQL_ROOT_PASSWORD）  Redis: 127.0.0.1:$REDIS_PORT（口令 $REDIS_PASSWORD）"
+    echo "MySQL: 127.0.0.1:${MYSQL_PORT}（root / ${MYSQL_ROOT_PASSWORD}）  Redis: 127.0.0.1:${REDIS_PORT}（口令 ${REDIS_PASSWORD}）"
     echo "新项目 data/config/db.conf 的默认值与上面一致，无需修改。接下来：finhack project create -p <项目路径>"
 
 else

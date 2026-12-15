@@ -122,3 +122,24 @@ def test_readme_documents_the_ci():
     assert '.github/workflows/ci.yml' in text
     assert 'actions/workflows/ci.yml' in text
     assert '观察项' in text, 'README 里要写明 macOS / Windows 的全量测试目前是观察项'
+
+
+def test_no_unbraced_variable_right_before_multibyte():
+    """B134 根因（2026-12-15，macOS runner 上重放 + xtrace 实证）：macOS 自带 bash 3.2 取变量名时，把紧跟其后的
+    多字节字符的首字节也算进名字（依赖 locale 的 isalnum）。`$rc（应为 2）` 在 set -u 下报 unbound variable、退出码 1
+    （CI #10 / #11 的 macOS 冒烟就是这样死的）；没有 -u 时变量被悄悄展开成空串。
+    shell 脚本与 workflow 里 `$名字` 后面紧跟非 ASCII 字符（中文、全角标点、emoji……）一律写成 `${名字}`。"""
+    import glob
+    import re
+    pat = re.compile(r'\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]')
+    files = sorted({WF} | {f for f in glob.glob(os.path.join(ROOT, '**', '*.sh'), recursive=True)
+                           if not any(part in ('.git', 'versions', 'work', '.pytest_cache', '__pycache__') for part in f.split(os.sep))})
+    assert len(files) >= 3, files
+    bad = []
+    for f in files:
+        with open(f, encoding='utf-8') as fh:
+            for i, line in enumerate(fh, 1):
+                if not line.lstrip().startswith('#') and pat.search(line):
+                    bad.append('%s:%d  %s' % (os.path.relpath(f, ROOT), i, line.strip()[:70]))
+    assert not bad, '`$变量` 后面紧跟非 ASCII 字符——bash 3.2（macOS 自带）会把变量名取错，改写成 ${变量}：\n' + '\n'.join(bad)
+

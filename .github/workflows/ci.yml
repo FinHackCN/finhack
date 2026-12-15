@@ -105,7 +105,7 @@ jobs:
           python -m pip install --upgrade pip 2>&1 | tee "$RUNNER_TEMP/ci_1_pip_upgrade.log"
           rc=$?
           set -e
-          if [ "$rc" -ne 0 ]; then echo "::warning title=pip 自升级失败（不影响后续安装）::rc=$rc，详见本步日志"; fi
+          if [ "$rc" -ne 0 ]; then echo "::warning title=pip 自升级失败（不影响后续安装）::rc=${rc}，详见本步日志"; fi
           python -m pip install -e ".[dev]" 2>&1 | tee "$RUNNER_TEMP/ci_2_install.log"
       - name: macOS 上 lightgbm 依赖系统库 libomp（README「安装」的 macOS 说明）
         if: runner.os == 'macOS'
@@ -135,8 +135,10 @@ jobs:
           if [ "$(grep -c '^rc=' "$LOG")" -ne 3 ] || grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
           # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
           # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
-          # 【12-15 CI #11】macOS 自带的 bash 3.2 上，这条命令之后脚本就没了下文（日志里没有 rc 行、步骤退出码 1；ubuntu / Windows 正常）。
-          # 所以不靠 shell 的 $?：用 Python 包装进程起它，把子进程的真实退出码另写进 ci_5_rc.txt；包装进程自己的退出码也记一行。
+          # 【12-15 CI #11】macOS 自带 bash 3.2 上这一步曾以退出码 1 终止、没有 rc 行。根因（macOS runner 上重放 + xtrace 实证）：
+          # 原脚本的 `echo "factor run rc=$rc（应为 2）"`——bash 3.2 取变量名时把紧跟其后的全角括号首字节也算进名字
+          # （依赖 locale 的 isalnum），set -u 下报 unbound variable。与 python / -e 语义无关；`$变量` 后面紧跟非 ASCII 一律写 ${变量}
+          # （tests/test_ci_workflow.py 有守卫）。这里保留 Python 包装进程：子进程的真实退出码另写进 ci_5_rc.txt，不靠 shell 的 $?。
           cd "$RUNNER_TEMP/smoke_project"
           echo "== factor run（空项目，应为退出码 2）" >> "$LOG"
           wrc=0
