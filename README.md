@@ -310,16 +310,16 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 - **技术指标的值和以前（TA-Lib 0.6.x）或别的软件对不上**：库从 0.6 升到 0.8 后有五处是算法层面变了，不是算错——`MFI` 的取值、`MAXINDEX` / `MININDEX` / `MINMAXINDEX` 在窗口里最高 / 最低价出现多次时取后出现的那一次（以前取先出现的）、`STOCHRSI` 在 RSI 一段恒定（%K 分母为 0）的那一根给 0（以前给 100）、全平输入上的 `RSI` 给 50（以前给 0）；其余指标只有浮点末位差（相对量级 1e-10 以内）。`APO` / `PPO` 在模板里显式用 SMA，库默认值变成 EMA 不影响它。另外：行情里的缺失值（NaN / ±inf）会让指标变成坏值——输入里一旦有 NaN，`RSI` 从那一根起恒为 50、`ADX` 冻结在最后一个值、`CMO` / `STOCHRSI` 恒为 0（看起来像正常值，其实不是），`EMA` / `MACD` / `MFI` 之后全是 NaN（0.6.x 则是 RSI / ADX / CMO / BETA / CORREL / MFI 从那一根起全是 NaN）。所以时序指标按**缺失率**处理：输出区间内、本指标用到的输入列缺失的 bar 不超过 30% 时，把缺失的 bar 剔除后照常计算、照常入库（那几根不落值，日志 INFO）；超过 30% 时告警（WARNING，逐只 + 一组一条汇总）并拒绝入库——这只股票这组指标不算、不写文件，同组其它股票照常。门槛可用环境变量 `FINHACK_INDICATOR_NAN_RATE_MAX` 改（0～1，默认 0.30）。横截面（cs）与整帧对齐（mix）两类指标不在此规则内。
 - **`pip install` 提示 Python 版本不符**：见上面「环境要求」——3.10 及以下、3.14 都不支持，`setup.py` 写死了范围。
 - **训练后 `score(IC)=0.0000 (0 个交易日)`**：标的太少（截面不足 10 只的交易日不计分），见上面「十分钟跑通全流程」。
-- **训练记录没进 MySQL / dashboard 的模型管理是空的**：MySQL 里没有表结构——`bash script/docker.sh` 建的容器会自动导；自建的 MySQL 要手动 `mysql … < database/finhack_structure.sql`。
+- **训练记录没进 MySQL / dashboard 的模型管理是空的**：MySQL 里没有表结构。框架表（auto_train / backtest / factors_analysis / …）缺失时训练 / 因子分析会按 `database/finhack_structure.sql` 自动补建（日志里「框架库缺表 … 已自动建好」）；仍为空多半是连错了库（看 `db.conf` 的 `[finhack]`）。
 - **采集报 `Push2RateLimitError`**：东方财富限流了本机 IP，等几分钟再跑（断点续采，不会重抓）。
 - **采集报「目标项目已有 N 只 … 的数据，默认拒绝」**：防覆盖护栏。第一次采集在写完列表后中断、行情文件一个都没有时也会触发，确认要覆盖加 `overwrite=true`。
 - **日志里出现 `DuckDB 库文件 … 正被另一个进程（PID …）打开`**：只有把采集库配成 DuckDB 才会看到——另一个进程正在用这个库（DuckDB 同一时间只允许一个进程打开）。等它结束，或把 `db.conf` 里 `[tushare]` 改回 `type=sqlite`。
-- **`factor init` 刷出成千上万行「读取…失败: No such file」**：股票列表是全市场的，但只有部分标的有行情文件（比如 `limit=50` 之后）；有行情的标的照常算完，没行情的只是逐条报错。想清爽一点：`codes=` 指定要算的标的，或把 `data/market/reference/cn_stock/cn_stock_list.csv` 裁成有行情的那部分。
-- **`finhack check` 的表格全是「-」、还报「数据库不存在」**：`check` 目前只统计采集库（tushare.sqlite）里的数据；用免费源默认落文件（`data/market/kline/`）的项目里这些指标是空的，健康分不代表文件数据有问题（已知问题，在 TODO 里）。
+- **`factor init` 提示「其中 N 只 … 没有任何行情文件，已跳过」**：股票列表是全市场的，但只有部分标的有行情文件（比如 `limit=50` 之后）——这是正常的，有行情的标的照常算完；要算别的标的先把它们的行情采 / 拷进来。
+- **`finhack check` 的矩阵标签是「行情年目录数 / 行情记录数(估)」**：说明项目没有采集库（免费源默认落文件），体检按 `data/market/kline/` 的行情文件统计（记录数是抽样估算），不是数据有问题。
 - **MySQL 不可达**：命令会明确报错并说明怎么办，不再静默回退到内存库（确需旧行为：`FINHACK_DB_FALLBACK_SQLITE=1`）。
 - **想固定用文件缓存**：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
 - **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079 多了一个右括号）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
-- **`factor mining --method=gplearn` 报 `'super' object has no attribute '__sklearn_tags__'`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6.1 不兼容，遗传规划挖掘当前不可用（已知问题，在 TODO 里）；GPT / Kimi 两条路需要自己的 API key。
+- **`factor mining --method=gplearn`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁（日志「tags 兼容补丁已应用」）；`stock25` / `stock300` 必须给；GPT / Kimi 两条路需要自己的 API key。
 
 ## 更新、回滚、参与开发
 
@@ -330,7 +330,6 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 ## TODO List
 
 - alpha101 中依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 的 gplearn 路径（与 scikit-learn 1.6 的兼容）
-- `finhack check` 增加文件口径的行情统计（免费源默认落文件的项目目前看不到数据量）
 - 期货、外汇、美股、数字货币的数据、回测与实盘（数据接入规范已就绪，行情源待补）
 - Windows / macOS 的真机实测与 POSIX 依赖清理
 - Python 3.14（等依赖的预编译 wheel 齐了放开 `setup.py` 的上限）
