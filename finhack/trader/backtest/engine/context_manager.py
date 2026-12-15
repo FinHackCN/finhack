@@ -151,7 +151,7 @@ class ContextManager:
         g = DictObj()
 
         # 2026-10-30 修复（硬编码审计 P0-1）：benchmark 默认接 MARKET_CONFIG 按市场
-        # 取值（cn=000300.SH / hk=HSI / us=SPX / crypto=BTC / 其余 skip）——原双硬编码
+        # 取值（cn=000300.SH / hk=HSI / us=SPX / crypto=BTCUSDT / 其余 skip）——原双硬编码
         # 默认 '000001.SH'（L160）与 '000300.XSHG'（L169）不一致且无市场感知，
         # us_stock 回测基准实跑成上证指数（跨市场污染实证：us 日志 benchmark=
         # 000001.SH 基准收益 +6.14%=2020Q4 A股涨幅）。显式传入值最优先。

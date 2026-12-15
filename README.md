@@ -181,7 +181,7 @@ __strategy__ = MlTopNStrategy
 
 - **先小范围试**。`limit=50`（采集）、`codes=600036.SH,000001.SZ`（`factor init` / `factor run`，只算这两只）、`start_date` / `end_date`（圈一小段日期）——参数都可以直接跟在命令后面，写法 `key=value`、`--key=value`、`--key value` 三种等价，优先级高于配置文件。
 - **训练用的标的太少时，IC 会显示 `0 个交易日`**。评分只对「同一天截面不少于 10 只」的交易日计算，两三只标的试跑出不来分数是正常的，模型和预测都已经生成（换成几十只标的就有分数）。
-- **基准**：命令行与 dashboard 的默认基准都取 `MARKET_CONFIG`（cn_stock 是 `000300.SH`，其它市场见 `finhack/library/market_context.py`）；要换就在 `data/config/args.conf` 的 `[trader]` 写 `benchmark=<代码>`，或在 dashboard 的回测页里选。基准行情没入库时绩效里不算基准收益 / 跟踪误差 / 信息比率（日志会说）。
+- **基准**：命令行与 dashboard 的默认基准都取 `MARKET_CONFIG`（cn_stock 是 `000300.SH`，其它市场见 `finhack/library/market_context.py`；加密市场是 `BTCUSDT`，采了现货 / 永续行情就能算。港股 / 美股默认写的 `HSI` / `SPX` 目前没有对应的指数行情可采，回测按「基准行情没入库」处理——要算基准得自己把指数日线采进来再指定代码）；要换就在 `data/config/args.conf` 的 `[trader]` 写 `benchmark=<代码>`，或在 dashboard 的回测页里选。基准行情没入库时绩效里不算基准收益 / 跟踪误差 / 信息比率（日志会说）。
 - **缺东西时命令会直说**。缺前置数据（比如没跑 `factor init` 就 `trainer run`）、缺服务（MySQL / Redis 没起），命令会打印「缺什么、怎么办」并非零退出，不会静默产出空结果。
 - 采集器第二次写同一天的数据时是「先删当天、再追加」；删没执行就不写这一天（不会出现同一天两份）。
 

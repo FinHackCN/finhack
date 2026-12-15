@@ -97,6 +97,9 @@ MARKET_CONFIG: Dict[str, dict] = {
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
         'daily_close_time': '16:00',
+        # 【B125 2026-12-15】港股 / 美股默认写 HSI / SPX 只是「名义基准」：框架目前没有港股 / 美股指数的采集器
+        # （也没有 hk_index / us_index 行情目录），回测会提示「无法获取基准数据」并跳过基准 / 跟踪误差 / 信息比率。
+        # 加密市场的默认基准写成可取行情的代码 BTCUSDT（现货 / 永续库里常见的交易对），采了行情就能算。
         'benchmark': 'HSI', 'industry': 'skip', 'adapter': 'HKStockMarketAdapter',
     },
     # —— 美股 ——
@@ -124,7 +127,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
         'daily_close_time': '23:59:59',
-        'benchmark': 'BTC', 'industry': 'skip', 'adapter': 'GlobalCryptoSpotMarketAdapter',
+        'benchmark': 'BTCUSDT', 'industry': 'skip', 'adapter': 'GlobalCryptoSpotMarketAdapter',
     },
     # —— 加密永续合约 ——
     'global_cryptoswap': {
@@ -136,7 +139,7 @@ MARKET_CONFIG: Dict[str, dict] = {
         'funding': {'mode': 'fixed', 'rate': 0.0001, 'interval_hours': 8},
         'has_delivery': False, 'tick_size_source': 'none',
         'daily_close_time': '23:59:59',
-        'benchmark': 'BTC', 'industry': 'skip', 'adapter': 'GlobalCryptoSwapMarketAdapter',
+        'benchmark': 'BTCUSDT', 'industry': 'skip', 'adapter': 'GlobalCryptoSwapMarketAdapter',
     },
 }
 

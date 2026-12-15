@@ -348,3 +348,22 @@ class TestAvailableMemory:
         assert B.auto_process_num() == B.auto_process_num(per_proc_gb=10 ** -9)
         f.write_text('MemFree:         14336000 kB\nMemAvailable:   3000000 kB\n', encoding='utf-8')
         assert B.auto_process_num() == 1                                # 真的只剩 3 GiB：至少 1 个
+
+# ---------------------------------------------------------------- B125
+class TestDefaultBenchmark:
+    def test_crypto_default_benchmark_is_a_tradable_pair_code(self):
+        from finhack.library.market_context import benchmark_code
+        assert benchmark_code('global_cryptospot') == 'BTCUSDT'
+        assert benchmark_code('global_cryptoswap') == 'BTCUSDT'
+
+    def test_engine_resolves_crypto_default_without_explicit_market(self):
+        """不传 benchmark_market 时，默认基准要能推断回加密市场（原来 BTC 推断到了、但库里没有叫 BTC 的交易对）。"""
+        from finhack.library.market_context import benchmark_code
+        from finhack.trader.backtest.engine.backtest_engine import BacktestEngine as E
+        eng = E.__new__(E)
+        eng.context = {'settings': {'market': 'global_cryptoswap'}}
+        assert eng._infer_benchmark_market(benchmark_code('global_cryptoswap')) == 'global_cryptospot'
+        # 指数代码带后缀的仍按后缀走 hk_index / us_index；A 股不变
+        eng.context = {'settings': {'market': 'hk_stock'}}
+        assert eng._infer_benchmark_market('HSI.HK') == 'hk_index'
+        assert eng._infer_benchmark_market('000300.SH') == 'cn_index'
