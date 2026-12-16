@@ -857,10 +857,8 @@ class tsAStockFinance:
                 return False
 
             # 替换表
-            table_to_use = DB.replace_table(table, f"{table}_tmp", db)
-
-            # 创建索引
-            tsSHelper.setIndex(table_to_use, db)
+            if not tsSHelper.replaceTable(table, db):
+                return False
 
             Log.logger.info(f"disclosure_date: 数据同步完成，共 {total_records} 条记录")
             return True

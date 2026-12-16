@@ -44,6 +44,80 @@ from runtime.constant import *
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------------------------- 行情文件「在但读不出来」
+# 【v20 B174 2026-12-16】codebased 的年份 CSV / 整年 parquet 分片 / timebased 的日文件存在但读不出来（损坏、
+# 权限、列数不对）时，原来只打一条 WARNING 就跳过，返回缺了这段的残缺行情——回测、因子计算照常进行，
+# 结果里看不出少了一段。现在按策略处理（底层三种都支持）：
+#   error  （默认）抛 UserFacingError：命令行退出码 4，消息写明是哪个文件、怎么修；年份 CSV 坏时先试从
+#          整年 parquet 分片把这段补回来（按年核对），补上了照常跑、补不上才报错
+#   warn   记 ERROR 点名文件，继续用残缺数据；命令结束前把本次读到的坏文件汇总打一遍
+#   skip   保持原来的行为：一条 WARNING，静默跳过
+# 策略来源：环境变量 FINHACK_KLINE_CORRUPT_POLICY > 项目 data/config/core.conf 的 [kline] corrupt_policy > error
+from finhack.library.user_error import UserFacingError
+
+_KLINE_CORRUPT_POLICIES = ('error', 'warn', 'skip')
+_corrupt_klines = {}                       # 本进程读到过的坏文件：路径 -> {reason, where, action}
+_corrupt_klines_lock = threading.Lock()
+_BADROWS_WARNED = set()                    # 提示过「有坏行」的年份 CSV（每文件每进程一次）
+_BADROWS_WARNED_LOCK = threading.Lock()
+
+
+def kline_corrupt_policy() -> str:
+    """行情文件读不出来时怎么办：error（默认）/ warn / skip。"""
+    v = (os.environ.get('FINHACK_KLINE_CORRUPT_POLICY') or '').strip().lower()
+    if not v:
+        try:
+            from finhack.library.config import Config
+            v = str((Config.get_config('core', 'kline') or {}).get('corrupt_policy', '') or '').strip().lower()
+        except Exception:
+            v = ''
+    return v if v in _KLINE_CORRUPT_POLICIES else 'error'
+
+
+def note_corrupt_kline(path, reason, where, action):
+    """登记一个读不出来的行情文件；同一路径只留一条（action 以最后一次为准）。"""
+    with _corrupt_klines_lock:
+        _corrupt_klines[path] = {'reason': reason, 'where': where, 'action': action}
+
+
+def pop_corrupt_klines() -> list:
+    """取走本进程至今读到过的坏行情文件 [{path, reason, where, action}]（命令结束时汇总用）。"""
+    with _corrupt_klines_lock:
+        out = [dict(path=p, **v) for p, v in _corrupt_klines.items()]
+        _corrupt_klines.clear()
+    return out
+
+
+_CORRUPT_ACTIONS = {'healed': '已从整年 parquet 分片把这段补回',
+                    'degraded': '按 corrupt_policy=warn 带着缺口继续', 'skipped': '按 corrupt_policy=skip 跳过'}
+
+
+def corrupt_klines_summary() -> str:
+    """给用户看的汇总；没有坏文件返回空串。"""
+    items = pop_corrupt_klines()
+    if not items:
+        return ''
+    lines = [f"本次运行读到 {len(items)} 个读不出来的行情文件（没有把坏文件当数据来用）："]
+    for it in items[:20]:
+        lines.append(f"  - {it['path']}（{it['reason']}）—— {_CORRUPT_ACTIONS.get(it['action'], it['action'])}")
+    if len(items) > 20:
+        lines.append(f"  …另有 {len(items) - 20} 个")
+    lines.append("修好这些文件（重新采集对应标的这段时间的行情，或从备份恢复）之后再跑，结果才是完整的。")
+    return '\n'.join(lines)
+
+
+def kline_corrupt_message(entries) -> str:
+    """UserFacingError 的消息：哪些文件、为什么、怎么办。entries: [{path, reason}]。"""
+    lines = [f"行情文件读不出来（{len(entries)} 个），不能当作「没有这段数据」继续算："]
+    for it in entries[:20]:
+        lines.append(f"  - {it['path']}（{it['reason']}）")
+    if len(entries) > 20:
+        lines.append(f"  …另有 {len(entries) - 20} 个")
+    lines.append("重新采集对应标的这段时间的行情（finhack collector run -h 看参数），或把文件从备份恢复后再跑。")
+    lines.append("确实要带着残缺数据跑：data/config/core.conf 里加 [kline] corrupt_policy=warn（继续，结束时列出坏文件）"
+                 "或 skip（静默跳过），也可用环境变量 FINHACK_KLINE_CORRUPT_POLICY 临时指定。")
+    return '\n'.join(lines)
+
 # 提高递归上限：pandas 的 dtype 推断(is_float_dtype 等)内部带递归，在回测引擎较深的事件
 # 调用栈下，对个别空/畸形数据查询会触发 RecursionError(maximum recursion depth exceeded)，
 # 导致 get_klines 卡死。提高到 6000 给 pandas 留足栈空间（Python 默认 1000，6000 仍安全）。
@@ -548,6 +622,8 @@ class DataInterface:
             except Exception:
                 pass
             return pd.DataFrame()
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.error(f"获取K线数据失败: {e}")
             import traceback
@@ -682,6 +758,8 @@ class DataInterface:
                         else:
                             filtered_data = month_data[month_data.index.get_level_values(1).isin(codes)]
                         all_data.append(filtered_data)
+                except UserFacingError:
+                    raise
                 except Exception as e:
                     logger.error(f"加载月份数据失败: {e}")
             
@@ -693,6 +771,8 @@ class DataInterface:
             else:
                 return pd.DataFrame()
                 
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.error(f"加载timebased K线数据失败: {e}")
             return pd.DataFrame()
@@ -909,10 +989,16 @@ class DataInterface:
 
                 if os.path.exists(file_path):
                     files_found += 1
-                    if codes is not None:
-                        df = self._read_tb_file_codes(file_path, codes)
-                    else:
-                        df = self._get_tb_file_df(file_path)  # 整表读+按文件缓存(滑窗查询复用)
+                    try:
+                        if codes is not None:
+                            df = self._read_tb_file_codes(file_path, codes)
+                        else:
+                            df = self._get_tb_file_df(file_path)  # 整表读+按文件缓存(滑窗查询复用)
+                    except Exception as _te:
+                        # 【v20 B174】日文件在、但读不出来：原来整月的加载在这里被外层 except 吞成空 DataFrame
+                        self._kline_unreadable(file_path, f"{type(_te).__name__}: {str(_te)[:160]}", 'timebased',
+                                               skip_log=f"加载 {file_path} 失败: {_te}")
+                        continue
 
                     if df is not None and not df.empty:
                         # 选择需要的字段
@@ -936,6 +1022,8 @@ class DataInterface:
                 logger.debug(f"[LoadMonth] {year}-{month:02d} 没有加载到任何数据")
                 return pd.DataFrame()
 
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.error(f"加载月份 {year}-{month:02d} 数据失败: {e}")
             return pd.DataFrame()
@@ -989,6 +1077,7 @@ class DataInterface:
             
             # 收集结果
             all_data = []
+            corrupt = []        # 【v20 B174】读不出来的年份文件 [{code, year, path, reason}]（只有 error 策略会抛上来）
             for code, future in futures:
                 try:
                     klines = future.result()
@@ -996,9 +1085,19 @@ class DataInterface:
                         # 设置股票代码
                         klines['code'] = code
                         all_data.append(klines)
+                except UserFacingError as _ue:
+                    corrupt.append(getattr(_ue, 'kline_corrupt', None)
+                                   or {'code': code, 'path': '?', 'reason': str(_ue)[:160]})
                 except Exception as e:
                     logger.warning(f"获取{code}的K线数据失败: {e}")
                     continue
+
+            # 【v20 B174】年份 CSV 读不出来的标的先从整年 parquet 分片补（完整源）；补不上的才报错
+            _healed = self._heal_corrupt_csv_from_parquet(market, freq, start_dt, end_dt, fields, corrupt)
+            if _healed is not None:
+                _hc = set(_healed['code'].unique())
+                all_data = [d for d in all_data if d['code'].iloc[0] not in _hc]
+                all_data.append(_healed)
 
             if all_data:
                 result = pd.concat(all_data, ignore_index=True)
@@ -1028,10 +1127,14 @@ class DataInterface:
                     if fb is not None and not fb.empty:
                         logger.info(f"[CodeBased] CSV 无数据/不在区间, 兜底从 flat parquet 读 {len(fb)} 条 (market={market})")
                         return fb
+                except UserFacingError:
+                    raise
                 except Exception as fe:
                     logger.warning(f"[CodeBased] parquet 兜底读取失败: {fe}")
             return pd.DataFrame()
 
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.error(f"加载codebased K线数据失败: {e}")
             return pd.DataFrame()
@@ -1141,9 +1244,14 @@ class DataInterface:
                         all_data.append(df)
 
                     except Exception as e:
-                        logger.warning(f"[Parquet] [{year}] 读取失败: {e}")
+                        # 【v20 B174】整年分片在、但读不出来：原来 WARNING 后跳过——这一年对全市场都没了。
+                        # error 策略下在这里就报错（分片挪走后重跑会改用逐标的 CSV）
+                        self._kline_unreadable(parquet_file, f"{type(e).__name__}: {str(e)[:160]}", 'parquet',
+                                               skip_log=f"[Parquet] [{year}] 读取失败: {e}")
                         continue
 
+                except UserFacingError:
+                    raise
                 except Exception as e:
                     logger.warning(f"加载 {year}.parquet 失败: {e}")
                     continue
@@ -1186,6 +1294,8 @@ class DataInterface:
             logger.debug(f"[Parquet] 加载成功: {len(df)} 条数据, {len(codes)} 个代码")
             return df
 
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.warning(f"Parquet缓存加载失败: {e}, 将回退到CSV加载")
             import traceback
@@ -1305,6 +1415,71 @@ class DataInterface:
             pass
         return None
 
+    def _kline_unreadable(self, path, reason, where, code=None, year=None, skip_log=None):
+        """行情文件在、但读不出来：按 kline_corrupt_policy() 处理。
+
+        error  → 抛 UserFacingError（命令行退出码 4；消息写明是哪个文件、怎么修），异常对象上带
+                 kline_corrupt={path, reason, where, code, year}，供上层先试着从整年 parquet 分片补回来；
+        warn   → 记一条 ERROR 点名文件，带着缺口继续（命令结束前 corrupt_klines_summary() 汇总）；
+        skip   → 保持原来的行为：一条 WARNING（skip_log），静默跳过。
+        同一个文件每进程只打一遍日志（回测里同一个文件会被逐日反复读）。
+        """
+        policy = kline_corrupt_policy()
+        info = {'path': path, 'reason': reason, 'where': where, 'code': code, 'year': year}
+        if policy == 'error':
+            # 不进「结束时汇总」的登记：异常消息本身已经点名了这个文件
+            err = UserFacingError(kline_corrupt_message([info]))
+            err.kline_corrupt = info
+            raise err
+        with _corrupt_klines_lock:
+            first_time = path not in _corrupt_klines
+            _corrupt_klines[path] = {'reason': reason, 'where': where,
+                                     'action': 'degraded' if policy == 'warn' else 'skipped'}
+        if policy == 'warn':
+            if first_time:
+                logger.error(f"行情文件读不出来，按 corrupt_policy=warn 带着缺口继续：{path}（{reason}）")
+            return
+        if first_time:
+            logger.warning(skip_log or f"读取{path}失败: {reason}")
+
+    def _heal_corrupt_csv_from_parquet(self, market, freq, start_dt, end_dt, fields, corrupt):
+        """年份 CSV 读不出来的标的，改从整年 parquet 分片取（完整源）。
+
+        逐个核对「那一年」在分片里有没有这个标的的数据：补得上的换成 parquet 的数据（返回 time / code 为列的
+        DataFrame），补不上的抛 UserFacingError。只有 error 策略才会有 corrupt 传进来。
+        """
+        if not corrupt:
+            return None
+        codes_bad = sorted({str(c.get('code')) for c in corrupt if c.get('code')})
+        fb = None
+        if PARQUET_AVAILABLE and codes_bad:
+            try:
+                fb = self._try_load_parquet_cache(market, freq, start_dt, end_dt, codes_bad, fields)
+            except UserFacingError:
+                fb = None                # 分片也读不出来：按没补上处理（分片那一条已经登记）
+        still, healed = [], []
+        if fb is not None and not fb.empty:
+            _in_fb = set(fb.index.get_level_values('code'))
+        else:
+            _in_fb = set()
+        for c in corrupt:
+            ok = False
+            if c.get('code') in _in_fb:
+                _years = set(fb.xs(c['code'], level='code').index.get_level_values('time').year)
+                ok = c.get('year') is None or int(c['year']) in _years
+            (healed if ok else still).append(c)
+        for c in healed:
+            note_corrupt_kline(c['path'], c['reason'], 'csv', 'healed')
+        if healed:
+            logger.warning(f"{len(healed)} 个年份文件读不出来，已从整年 parquet 分片把这段补回："
+                           + '; '.join(c['path'] for c in healed))
+        if still:
+            err = UserFacingError(kline_corrupt_message(still))
+            err.kline_corrupt = still[0]            # 单个文件时带上明细；全部明细在 kline_corrupt_list
+            err.kline_corrupt_list = list(still)
+            raise err
+        return fb.reset_index()
+
     def _load_single_codebased_kline(self, market: str, symbol: str, freq: str,
                                     start_date: str, end_date: str, fields: List[str]) -> pd.DataFrame:
         """加载单个股票的codebased数据"""
@@ -1408,6 +1583,25 @@ class DataInterface:
                     year_data['time'] = year_data['time'].str.slice(0, 19)
                     year_data['time'] = pd.to_datetime(year_data['time'], errors='coerce',
                                                         format='%Y-%m-%d %H:%M:%S')
+                    # 【v20 B174】行被截断 / 坏行时 read_csv 不报错而是补 NaN：时间解析成 NaT 的行原来悄悄被
+                    # 下面的区间过滤丢掉；时间正常但 close 是 NaN 的行（写到一半被掐断的最后一行）原来会原样
+                    # 进入行情。两种都当坏行丢弃，每个文件每进程提示一次，不影响继续。
+                    _bad_rows = year_data['time'].isna() | pd.to_numeric(year_data['close'], errors='coerce').isna()
+                    _n_bad = int(_bad_rows.sum())
+                    if _n_bad:
+                        year_data = year_data[~_bad_rows]
+                        if year_data.empty:
+                            # 匹配到的行一行都解析不出：文件在，但读不出来（列数变多时 read_csv 不报错，而是把第一列
+                            # 当成索引、整体错位；或者时间格式变了）。按策略处理，不能当作「这一年没有数据」。
+                            self._kline_unreadable(symbol_file, f"{_n_bad} 行都解析不出（列数 / 时间格式不对？）首行："
+                                                                   f"{filtered_lines[0][:80]!r}", 'csv', code=symbol, year=year,
+                                                   skip_log=f"读取{symbol}的{year}年数据失败: {_n_bad} 行都解析不出")
+                            continue
+                        with _BADROWS_WARNED_LOCK:
+                            _first = symbol_file not in _BADROWS_WARNED
+                            _BADROWS_WARNED.add(symbol_file)
+                        if _first:
+                            logger.warning(f"{symbol_file} 有 {_n_bad} 行是坏的（时间解析不出 / 没有收盘价，多半是写到一半被掐断），已丢弃")
 
                     # 【期货多后缀】将code列统一为查询时的symbol，确保后续过滤能匹配
                     if market == 'cn_future' and actual_symbol != symbol:
@@ -1432,8 +1626,16 @@ class DataInterface:
                         year_data = year_data[available_fields]
                         all_data.append(year_data)
 
+                except UserFacingError:
+                    raise                       # 坏行判定那一步已经按策略处理过，不能再当成「读不出来」重新包一层
                 except Exception as e:
-                    logger.warning(f"读取{symbol}的{year}年数据失败: {e}")
+                    # 【v20 B174】文件在、但读不出来（损坏 / 权限 / 列数不对）：不再只是 WARNING + 跳过
+                    # （返回缺了这一年的残缺行情，回测 / 因子计算照常进行），按 kline_corrupt_policy() 处理
+                    if not os.path.exists(symbol_file):
+                        continue                       # 文件不存在是常态（没上市 / 没采到）
+                    self._kline_unreadable(symbol_file, f"{type(e).__name__}: {str(e)[:160]}", 'csv',
+                                           code=symbol, year=year,
+                                           skip_log=f"读取{symbol}的{year}年数据失败: {e}")
                     continue
             
             if all_data:
@@ -1449,6 +1651,8 @@ class DataInterface:
             else:
                 return pd.DataFrame()
 
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.error(f"加载{symbol}的codebased数据失败: {e}")
             return pd.DataFrame()
@@ -1703,6 +1907,8 @@ class DataInterface:
             else:
                 return pd.DataFrame()
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.error(f"获取行情数据失败: {e}")
             import traceback

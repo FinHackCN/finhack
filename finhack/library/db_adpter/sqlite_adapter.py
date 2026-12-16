@@ -731,68 +731,59 @@ class SQLiteAdapter(DbAdapter):
     @dbMonitor
     def replace_table(self, target_table: str, source_table: str) -> Tuple[bool, str]:
         """
-        替换表（将source_table替换为target_table）
-        专门处理SQLite的表替换逻辑
-        
+        替换表（将source_table替换为target_table）：原表改名为备份表 → 临时表改名为目标表 → 删备份表。
+
+        【v20 B175 2026-12-16】原来每一步的 exec_sql 失败都会被 dbMonitor 咽掉（只记 ERROR、返回 None），
+        这里的代码不看返回值，照样打「成功将临时表重命名为 …」并返回 True——其实目标表已经不在、临时表
+        也还在，本次采集等于没生效。现在每一步都看结果；失败返回 (False, 现在还在用的表名)。
+
         Args:
             target_table: 目标表名
-            source_table: 源表名
-            
+            source_table: 源表名（通常是临时表）
+
         Returns:
-            Tuple[bool, str]: (是否成功, 最终使用的表名)
+            Tuple[bool, str]: (是否成功, 最终使用的表名；一张表都不剩时为空串)
         """
         try:
-            # 检查源表是否存在
             if not self.table_exists(source_table):
-                Log.logger.error(f"源表 {source_table} 不存在")
-                return False, target_table
-            
-            # 检查目标表是否存在
+                Log.logger.error(f"源表 {source_table} 不存在，{target_table} 没有替换")
+                return False, target_table if self.table_exists(target_table) else ""
+
+            backup_table = f"{target_table}_old"
+            # 上次在两条改名之间断掉：目标表没了、原数据还在备份表里——先改回来，再按正常流程走
+            if not self.table_exists(target_table) and self.table_exists(backup_table):
+                if self.exec_sql(f"ALTER TABLE {backup_table} RENAME TO {target_table}") is True:
+                    Log.logger.warning(f"上次整表替换中断，已把 {backup_table} 改回 {target_table}")
+                else:
+                    Log.logger.error(f"{backup_table} 改不回 {target_table}（原数据还在 {backup_table} 里）")
+                    return False, backup_table
+
             target_exists = self.table_exists(target_table)
-            
-            # 备份目标表（如果存在）
             if target_exists:
-                backup_table = f"{target_table}_old"
-                try:
-                    # 先删除可能存在的旧备份表
-                    if self.table_exists(backup_table):
-                        self.exec_sql(f"DROP TABLE IF EXISTS {backup_table}")
-                    
-                    # 将目标表重命名为备份表
-                    self.exec_sql(f"ALTER TABLE {target_table} RENAME TO {backup_table}")
-                    Log.logger.info(f"成功将原表重命名为 {backup_table}")
-                except Exception as e:
-                    Log.logger.error(f"备份表失败: {str(e)}")
-                    return False, target_table
-            
-            try:
-                # 将源表重命名为目标表
-                self.exec_sql(f"ALTER TABLE {source_table} RENAME TO {target_table}")
-                Log.logger.info(f"成功将临时表重命名为 {target_table}")
-            except Exception as e:
-                # 如果重命名失败，尝试恢复原表（如果之前存在）
-                if target_exists:
-                    try:
-                        self.exec_sql(f"ALTER TABLE {backup_table} RENAME TO {target_table}")
-                        Log.logger.warning(f"源表重命名失败，已恢复原表: {str(e)}")
-                    except:
-                        Log.logger.error(f"源表重命名失败，且无法恢复原表: {str(e)}")
-                return False, source_table
-            
-            # 删除备份表
-            if target_exists:
-                try:
+                # 目标表在，备份表里只可能是过期的旧数据：先清掉上次留下的备份表
+                if self.table_exists(backup_table):
                     self.exec_sql(f"DROP TABLE IF EXISTS {backup_table}")
-                    Log.logger.info(f"成功删除旧表 {backup_table}")
-                except Exception as e:
-                    Log.logger.warning(f"删除备份表失败: {str(e)}")
-                    # 不影响主流程，继续执行
-            
+                if self.exec_sql(f"ALTER TABLE {target_table} RENAME TO {backup_table}") is not True:
+                    Log.logger.error(f"原表 {target_table} 改名备份失败，本次不替换（{target_table} 没有改动）")
+                    return False, target_table
+
+            if self.exec_sql(f"ALTER TABLE {source_table} RENAME TO {target_table}") is not True:
+                if not target_exists:
+                    return False, ""
+                if self.exec_sql(f"ALTER TABLE {backup_table} RENAME TO {target_table}") is True:
+                    Log.logger.warning(f"临时表 {source_table} 改名失败，已把原表从 {backup_table} 改回 {target_table}")
+                    return False, target_table
+                Log.logger.error(f"临时表改名失败，且 {backup_table} 改不回 {target_table}（原数据还在 {backup_table} 里）")
+                return False, backup_table
+
+            if target_exists:
+                if self.exec_sql(f"DROP TABLE IF EXISTS {backup_table}") is not True:
+                    Log.logger.warning(f"旧表 {backup_table} 没删掉（不影响使用，下次替换时会先清掉）")
             return True, target_table
         except Exception as e:
             Log.logger.error(f"替换表失败: {str(e)}")
-            return False, source_table
-    
+            return False, target_table if self.table_exists(target_table) else ""
+
     def get_table_columns(self, table_name: str) -> list:
         """获取表的列名列表"""
         try:

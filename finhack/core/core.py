@@ -178,6 +178,8 @@ PROJECT_NEXT_STEPS = """接下来：
   4. 行情 -> 基础字段入库: finhack factor init
   5. 计算因子: finhack factor run
   6. 回测: finhack trader run --vendor=backtest
+     策略放 strategies/{{市场}}/{{策略名}}.py（模板自带 buyhold / ma_cross / ml_topn）；
+     strategy/ 是旧版实盘宿主的目录，新项目不用管它（两个目录的区别见 strategy/README.md）
      之后: finhack trainer run（训练模型）→ finhack server run（Web 界面）
 更多命令: finhack -h"""
 
@@ -649,13 +651,28 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
             rc = method()
         except UserFacingError as e:
             print(f"【finhack】{e}", file=sys.stderr, flush=True)
+            self._kline_corrupt_summary()
             sys.exit(e.exit_code)
+        self._kline_corrupt_summary()
         # 【12-14 B89】run 动作返回非 0 的 int → 进程退出码（采集全部失败 / 熔断 = 3、校验未通过 = 4）；
         # bool 不算（True/False 是各动作自己的返回语义），非 run 动作的 int 也不算（它们各有各的语义）——
         # 需要退出码的其他动作由各自的加载器自己 sys.exit（如 CollectorLoader.fix）。
         # 【v19】库代码抛 UserFacingError（缺数据 / 缺服务 / 配置不对，消息写清怎么办）→ 原样打印、退出码 4、不出 traceback。
         if self.action == 'run' and isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
             sys.exit(rc)
+
+    @staticmethod
+    def _kline_corrupt_summary():
+        """【v20 B174】本次命令读到过读不出来的行情文件（已补回 / 带着缺口继续 / 跳过）→ 结束前汇总打一遍。
+        只在数据模块已经被加载过的命令里做（没碰行情的命令不去 import 它）。"""
+        if sys.modules.get('finhack.library.data') is None:
+            return
+        try:
+            summary = sys.modules['finhack.library.data'].corrupt_klines_summary()
+            if summary:
+                print(f"【finhack】{summary}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
     def _module_import_failed(self, e):
         """【v19】加载器 import 失败的分流：模块的供给侧不存在 → 列内置供给侧；第三方依赖没装 → 给 pip 命令。"""

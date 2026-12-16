@@ -446,12 +446,9 @@ class tsAStockIndex:
                             alert.send('astock_index_member','函数异常',str(info))
                             Log.logger.error(info)  
 
-        # 使用统一的replace_table方法替换表，该方法会检查表是否存在
-        table_to_use = DB.replace_table(table, table+"_tmp", db)
-        if table_to_use != table:
-            Log.logger.warning(f"表替换可能未完全成功，当前使用表: {table_to_use}")
-        tsSHelper.setIndex(table,db)
-    
+        if not tsSHelper.replaceTable(table, db):
+            return False
+
     # @tsMonitor
     # def daily_info(pro,db):
     #     engine=DB.get_db_engine(db)

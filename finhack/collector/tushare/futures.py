@@ -29,23 +29,9 @@ class tsFuntures:
             #data.to_sql(table+"_tmp", engine, index=False, if_exists='append', chunksize=5000)
             DB.safe_to_sql(data, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
         
-        # 使用通用的DB.replace_table方法
-        # DB.replace_table 会处理不同数据库的表替换逻辑，并返回最终使用的表名
-        table_to_use = DB.replace_table(target_table=table, source_table=f"{table}_tmp", connection=db)
+        if not tsSHelper.replaceTable(table, db):
+            return False
 
-        if table_to_use == table:
-            Log.logger.info(f"成功将临时表 {table}_tmp 替换为/更新到 {table}.")
-        elif table_to_use == f"{table}_tmp":
-            Log.logger.warning(f"表替换失败，将使用临时表 {table_to_use} 作为最终表.")
-        elif not table_to_use: 
-            Log.logger.error(f"表替换操作 {table} <= {table}_tmp 失败，未返回有效表名。")
-            table_to_use = f"{table}_tmp" # Fallback to temporary table
-            Log.logger.warning(f"回退使用临时表: {table_to_use}")
-        else: 
-            Log.logger.warning(f"表替换操作 {table} <= {table}_tmp 完成，最终表名为 {table_to_use} (可能为备份表或非预期状态).")
-        
-        tsSHelper.setIndex(table_to_use,db)
-            
     @tsMonitor    
     def trade_cal(pro,db):
         table='futures_trade_cal'
@@ -64,23 +50,8 @@ class tsFuntures:
             #data.to_sql(table+"_tmp", engine, index=False, if_exists='append', chunksize=5000)
             DB.safe_to_sql(data, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
         
-        # 使用通用的DB.replace_table方法
-        # DB.replace_table 会处理不同数据库的表替换逻辑，并返回最终使用的表名
-        table_to_use = DB.replace_table(target_table=table, source_table=f"{table}_tmp", connection=db)
-
-        if table_to_use == table:
-            Log.logger.info(f"成功将临时表 {table}_tmp 替换为/更新到 {table}.")
-        elif table_to_use == f"{table}_tmp":
-            Log.logger.warning(f"表替换失败，将使用临时表 {table_to_use} 作为最终表.")
-        elif not table_to_use: 
-            Log.logger.error(f"表替换操作 {table} <= {table}_tmp 失败，未返回有效表名。")
-            table_to_use = f"{table}_tmp" # Fallback to temporary table
-            Log.logger.warning(f"回退使用临时表: {table_to_use}")
-        else: 
-            Log.logger.warning(f"表替换操作 {table} <= {table}_tmp 完成，最终表名为 {table_to_use} (可能为备份表或非预期状态).")
-        
-        tsSHelper.setIndex(table_to_use,db)
-            
+        if not tsSHelper.replaceTable(table, db):
+            return False
 
     @tsMonitor    
     def fut_daily(pro,db):

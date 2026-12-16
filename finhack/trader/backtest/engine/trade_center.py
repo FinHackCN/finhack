@@ -28,6 +28,7 @@ from ..models.account import Account
 from ..models.position import Position
 from ..models.order import Order
 from ..models.trade import Trade
+from finhack.library.user_error import UserFacingError
 
 
 def _match_quote_symbols(quote_df: pd.DataFrame, symbols_list: List[str]) -> Dict[str, Dict]:
@@ -344,6 +345,8 @@ class TradeCenter:
                 if not is_valid and validation_price > 0:
                     Log.logger.warning(f"市场规则验证失败: {msg}")
                     return False
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception:
                 pass
 
@@ -576,6 +579,8 @@ class TradeCenter:
             time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
             Log.logger.info(f"[{time_str}] 下单成功: {symbol} {side.value} {order_type.value} 数量:{volume} 价格:{price_str} | 活跃订单数: {len(self.active_orders)}")
             return order_id
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             bt_time = self.context.get('current_dt')
             time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
@@ -621,6 +626,8 @@ class TradeCenter:
                     end_time=end_time.strftime('%Y-%m-%d %H:%M:%S'),
                     fields=['close', 'volume']  # 【修复】获取成交量数据
                 )
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as e:
                 # 【F2 修复 2026-12-12】撮合行情获取失败不再静默：原裸 `except: pass` →
                 # market_data 为空 → 本时点全部活跃订单不撮合且无任何日志（数据层任何
@@ -930,6 +937,8 @@ class TradeCenter:
                 for _fq in freqs:
                     try:
                         quote_df = self.data_center.get_quotes([symbol], _fq, current_time)
+                    except UserFacingError:
+                        raise   # 【v20 B174】行情文件读不出来：不能再往下算
                     except Exception:
                         continue
                     if quote_df is None or quote_df.empty:
@@ -951,6 +960,8 @@ class TradeCenter:
                     return float(position.cost_price)
 
             return 0.0
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.debug(f"获取{symbol}最新价格失败: {e}")
             return 0.0
@@ -1008,6 +1019,8 @@ class TradeCenter:
                     sub = sub.sort_index()
                     if 'close' in sub.columns and len(sub['close']) > 0:
                         prev_close = float(sub['close'].iloc[-1])
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.debug(f"[RULE_VER] 获取前收盘价失败: {symbol} {query_date} {e}")
         cache[key] = prev_close
@@ -2010,6 +2023,8 @@ class TradeCenter:
                     action_key = (symbol, str(ex_date), action_type)
                     self._processed_corporate_actions.add(action_key)
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"处理公司行为事件失败: {e}")
             import traceback

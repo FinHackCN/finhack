@@ -766,6 +766,8 @@ class PriceRelatedSlippage:
                 Log.logger.warning(f"无法获取股票 {code} 的价格数据 (时间: {time})")
                 return None
                 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"获取股票价格失败: {code} - {str(e)}")
             return None
@@ -1384,6 +1386,8 @@ class PriceRelatedSlippage:
                     return float(matched[code]['close'])
 
             return None
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"获取{code}价格失败: {e}")
             return None 

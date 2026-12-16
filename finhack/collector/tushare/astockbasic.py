@@ -115,14 +115,10 @@ class tsAStockBasic:
                 return False
                 
             # 使用统一的replace_table方法替换表
-            Log.logger.info(f"正在将临时表替换为正式表...")
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
-            
-            # 创建索引
-            Log.logger.info(f"正在为表 {table_to_use} 创建索引...")
-            tsSHelper.setIndex(table_to_use, db)
-            
-            Log.logger.info(f"股票基本信息获取完成，成功保存到表 {table_to_use}")
+            if not tsSHelper.replaceTable(table, db):
+                return False
+
+            Log.logger.info(f"股票基本信息获取完成，成功保存到表 {table}")
             return True
         except Exception as e:
             Log.logger.error(f"获取股票基本信息失败: {str(e)}")
@@ -209,14 +205,10 @@ class tsAStockBasic:
                 return False
                 
             # 使用统一的replace_table方法替换表
-            Log.logger.info(f"正在将临时表替换为正式表...")
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
-            
-            # 创建索引
-            Log.logger.info(f"正在为表 {table_to_use} 创建索引...")
-            tsSHelper.setIndex(table_to_use, db)
-            
-            Log.logger.info(f"沪深港通成分股获取完成，成功保存到表 {table_to_use}")
+            if not tsSHelper.replaceTable(table, db):
+                return False
+
+            Log.logger.info(f"沪深港通成分股获取完成，成功保存到表 {table}")
             return True
         except Exception as e:
             Log.logger.error(f"获取沪深港通成分股失败: {str(e)}")
@@ -280,14 +272,10 @@ class tsAStockBasic:
                 return False
                 
             # 使用统一的replace_table方法替换表
-            Log.logger.info(f"正在将临时表替换为正式表...")
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
-            
-            # 创建索引
-            Log.logger.info(f"正在为表 {table_to_use} 创建索引...")
-            tsSHelper.setIndex(table_to_use, db)
-            
-            Log.logger.info(f"上市公司基本信息获取完成，成功保存到表 {table_to_use}")
+            if not tsSHelper.replaceTable(table, db):
+                return False
+
+            Log.logger.info(f"上市公司基本信息获取完成，成功保存到表 {table}")
             return True
         except Exception as e:
             Log.logger.error(f"获取上市公司基本信息失败: {str(e)}")
@@ -403,11 +391,8 @@ class tsAStockBasic:
                 return False
 
             # 替换表
-            Log.logger.info(f"stk_managers: 正在将临时表替换为正式表...")
-            table_to_use = DB.replace_table(table, f"{table}_tmp", db)
-
-            # 创建索引
-            tsSHelper.setIndex(table_to_use, db)
+            if not tsSHelper.replaceTable(table, db):
+                return False
 
             Log.logger.info(f"stk_managers: 数据同步完成，共 {total_records} 条记录")
             return True
@@ -528,14 +513,10 @@ class tsAStockBasic:
                 return False
 
             # 使用统一的replace_table方法替换表
-            Log.logger.info(f"正在将临时表替换为正式表...")
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
+            if not tsSHelper.replaceTable(table, db):
+                return False
 
-            # 创建索引
-            Log.logger.info(f"正在为表 {table_to_use} 创建索引...")
-            tsSHelper.setIndex(table_to_use, db)
-
-            Log.logger.info(f"管理层薪酬和持股数据获取完成，成功保存到表 {table_to_use}，共{total_records}条记录")
+            Log.logger.info(f"管理层薪酬和持股数据获取完成，成功保存到表 {table}，共{total_records}条记录")
             return True
         except Exception as e:
             Log.logger.error(f"获取管理层薪酬和持股失败: {str(e)}")

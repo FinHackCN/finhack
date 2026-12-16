@@ -415,51 +415,54 @@ class MySQLAdapter(DbAdapter):
     @dbMonitor
     def replace_table(self, target_table: str, source_table: str) -> Tuple[bool, str]:
         """
-        替换表（将source_table替换为target_table）
-        专门处理MySQL的表替换逻辑
-        
+        替换表（将source_table替换为target_table）：一条 RENAME 同时把原表改成备份表、临时表改成目标表，
+        再删备份表。
+
+        【v20 B175 2026-12-16】原来分两条 RENAME，中间有一瞬间目标表不存在；而且每一步的 exec_sql 失败
+        都被 dbMonitor 咽掉（返回 None），代码不看返回值——最坏的情况是原表已经改成 _old、临时表没改过来，
+        接着把 _old 删掉并 return True：旧数据没了、新数据卡在临时表、日志写着成功。现在两个名字在一条
+        语句里一起改（要么都成、要么都不动），每一步都看结果；上次在中间断掉留下的 _old 先改回来。
+
         Args:
             target_table: 目标表名
             source_table: 源表名（通常是临时表）
-            
+
         Returns:
-            一个元组 (成功状态, 最终使用的表名)
+            一个元组 (是否成功, 现在还在用的表名；一张表都不剩时为空串)
         """
         try:
-            # 检查目标表是否存在
+            if not self.table_exists(source_table):
+                Log.logger.error(f"源表 {source_table} 不存在，{target_table} 没有替换")
+                return False, target_table if self.table_exists(target_table) else ""
+
+            backup_table = f"{target_table}_old"
+            # 上次在两条改名之间断掉：目标表没了、原数据还在 _old 里——先改回来
+            if not self.table_exists(target_table) and self.table_exists(backup_table):
+                if self.exec_sql(f"RENAME TABLE {backup_table} TO {target_table}") is True:
+                    Log.logger.warning(f"上次整表替换中断，已把 {backup_table} 改回 {target_table}")
+                else:
+                    Log.logger.error(f"{backup_table} 改不回 {target_table}（原数据还在 {backup_table} 里）")
+                    return False, backup_table
+
             if self.table_exists(target_table):
-                # 表存在，先备份原表
-                self.exec_sql(f"RENAME TABLE {target_table} TO {target_table}_old")
-                Log.logger.info(f"成功将原表重命名为 {target_table}_old")
-                
-            # 重命名临时表为目标表
-            self.exec_sql(f"RENAME TABLE {source_table} TO {target_table}")
-            Log.logger.info(f"成功将临时表重命名为 {target_table}")
-            
-            # 如果有备份表，则删除它
-            if self.table_exists(f"{target_table}_old"):
-                self.exec_sql(f"DROP TABLE IF EXISTS {target_table}_old")
-                Log.logger.info(f"成功删除旧表 {target_table}_old")
-                
+                # 目标表在，_old 里只可能是过期的旧数据：先清掉上次留下的，否则 RENAME 会因重名失败
+                if self.table_exists(backup_table):
+                    self.exec_sql(f"DROP TABLE IF EXISTS {backup_table}")
+                sql = f"RENAME TABLE {target_table} TO {backup_table}, {source_table} TO {target_table}"
+            else:
+                sql = f"RENAME TABLE {source_table} TO {target_table}"
+            if self.exec_sql(sql) is not True:
+                Log.logger.error(f"表替换没有执行成功：{target_table} 没有更新（临时表 {source_table} 原样保留）")
+                return False, target_table if self.table_exists(target_table) else ""
+
+            if self.table_exists(backup_table):
+                if self.exec_sql(f"DROP TABLE IF EXISTS {backup_table}") is not True:
+                    Log.logger.warning(f"旧表 {backup_table} 没删掉（不影响使用，下次替换时会先清掉）")
             return True, target_table
         except Exception as e:
             Log.logger.error(f"MySQL表替换失败: {str(e)}")
-            # 如果重命名失败，尝试使用临时表
-            if self.table_exists(source_table):
-                Log.logger.warning(f"无法完成表替换，将使用临时表 {source_table} 作为最终表")
-                return False, source_table
-            # 如果临时表也不存在，尝试恢复原表
-            elif self.table_exists(f"{target_table}_old"):
-                try:
-                    self.exec_sql(f"RENAME TABLE {target_table}_old TO {target_table}")
-                    Log.logger.warning(f"恢复原表 {target_table}")
-                    return False, target_table
-                except Exception as restore_e:
-                    Log.logger.error(f"恢复原表失败: {str(restore_e)}")
-                    return False, f"{target_table}_old"
-            else:
-                return False, ""  # 无可用表 
-    
+            return False, target_table if self.table_exists(target_table) else ""
+
     def get_table_columns(self, table_name: str) -> list:
         """
         获取表的列名列表

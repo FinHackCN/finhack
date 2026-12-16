@@ -510,49 +510,36 @@ class DuckDBAdapter(DbAdapter):
     @dbMonitor
     def replace_table(self, target_table: str, source_table: str) -> Tuple[bool, str]:
         """
-        替换表（将source_table替换为target_table）
-        专门处理DuckDB的表替换逻辑
-        
+        替换表（将source_table替换为target_table）：先删原表，再把临时表改成目标表的名字。
+
+        【v20 B175 2026-12-16】DuckDB 没有原子的改名。原来 exec_sql 失败被 dbMonitor 咽掉（返回 None）后
+        照样打「成功删除原表」，接着改名失败也返回 True——目标表没了、临时表还在，却报成功。现在删原表
+        没成功就不往下走（原表原样保留），改名失败返回 (False, 临时表名)。
+
         Args:
             target_table: 目标表名
             source_table: 源表名（通常是临时表）
-            
+
         Returns:
-            一个元组 (成功状态, 最终使用的表名)
+            一个元组 (是否成功, 现在还在用的表名；一张表都不剩时为空串)
         """
         try:
-            # 检查目标表是否存在
-            result = self.select_to_list(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{target_table}'")
-            if result:
-                # 表存在，先尝试删除原表
-                try:
-                    # 使用 CASCADE 选项删除表及其依赖
-                    self.exec_sql(f"DROP TABLE IF EXISTS {target_table} CASCADE")
-                    Log.logger.info(f"成功删除原表 {target_table}")
-                except Exception as e:
-                    Log.logger.error(f"删除原表失败: {str(e)}")
-                    # 尝试使用其他方式处理依赖关系
-                    try:
-                        # 查找依赖关系
-                        deps_query = f"SELECT * FROM duckdb_dependencies() WHERE dependency_name = '{target_table}'"
-                        deps = self.select_to_list(deps_query)
-                        if deps:
-                            Log.logger.info(f"表 {target_table} 存在依赖关系，尝试处理")
-                        
-                        # 再次尝试删除
-                        self.exec_sql(f"DROP TABLE IF EXISTS {target_table}")
-                    except Exception as inner_e:
-                        Log.logger.error(f"处理依赖关系失败: {str(inner_e)}")
-                        # 如果无法删除，备份原表
-                        self.exec_sql(f"ALTER TABLE {target_table} RENAME TO {target_table}_backup")
-                        Log.logger.info(f"已将原表重命名为 {target_table}_backup")
-            
-            # 重命名临时表
-            self.exec_sql(f"ALTER TABLE {source_table} RENAME TO {target_table}")
-            Log.logger.info(f"成功将临时表重命名为 {target_table}")
+            if not self.table_exists(source_table):
+                Log.logger.error(f"源表 {source_table} 不存在，{target_table} 没有替换")
+                return False, target_table if self.table_exists(target_table) else ""
+
+            if self.table_exists(target_table):
+                # 有视图 / 约束依赖时普通 DROP 会被拒，再试 CASCADE；都不行就停在这里，原表不动
+                dropped = (self.exec_sql(f"DROP TABLE IF EXISTS {target_table}") is True
+                           or self.exec_sql(f"DROP TABLE IF EXISTS {target_table} CASCADE") is True)
+                if not dropped:
+                    Log.logger.error(f"删除原表 {target_table} 失败，本次不替换（{source_table} 原样保留）")
+                    return False, target_table
+
+            if self.exec_sql(f"ALTER TABLE {source_table} RENAME TO {target_table}") is not True:
+                Log.logger.error(f"临时表 {source_table} 改名到 {target_table} 失败（{source_table} 原样保留）")
+                return False, source_table
             return True, target_table
         except Exception as e:
             Log.logger.error(f"DuckDB表替换失败: {str(e)}")
-            # 如果所有尝试都失败，使用临时表
-            Log.logger.warning(f"无法完成表替换，将使用临时表 {source_table} 作为最终表")
-            return False, source_table 
+            return False, target_table if self.table_exists(target_table) else ""

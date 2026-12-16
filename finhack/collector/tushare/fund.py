@@ -44,10 +44,9 @@ class tsFund:
                         data[col] = data[col].astype(str)
                 DB.safe_to_sql(data, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
             
-            # 使用统一的replace_table方法替换表
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
-            
-            tsSHelper.setIndex(table_to_use, db)
+            if not tsSHelper.replaceTable(table, db):
+                return False
+
             return True
         except Exception as e:
             Log.logger.error(f"获取基金基本信息失败: {str(e)}")
@@ -149,10 +148,9 @@ class tsFund:
                 Log.logger.error(f"fund_manager: 新数据量({total_records})远少于原数据量({old_count})，保留原表不变")
                 return False
 
-            # 使用统一的replace_table方法替换表
-            table_to_use = DB.replace_table(table, table+"_tmp", db)
+            if not tsSHelper.replaceTable(table, db):
+                return False
 
-            tsSHelper.setIndex(table_to_use, db)
             Log.logger.info(f"fund_manager: 数据同步完成，共{total_records}条记录")
             return True
         except Exception as e:

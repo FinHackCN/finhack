@@ -19,6 +19,7 @@ import psutil
 import talib
 
 from finhack.library.data import get_data_interface
+from finhack.library.user_error import UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -729,6 +730,8 @@ class DataCenter:
 
             return results
 
+        except UserFacingError:
+            raise                # 【v20 B174】行情文件读不出来（error 策略）：不能吞成「每只 0 行」继续回测
         except Exception as e:
             elapsed = time.time() - batch_start
             logger.error(f"[预加载批次] 失败 {batch}，耗时{elapsed:.2f}秒: {e}")
@@ -835,6 +838,8 @@ class DataCenter:
                         except Exception as e:
                             logger.warning(f"预加载 {year} 年日线数据失败: {e}")
 
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as e:
                 logger.error(f"加载 {year} 年数据失败: {e}")
                 import traceback
@@ -1568,6 +1573,8 @@ class DataCenter:
             
             logger.debug("数据预加载完成")
                 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.error(f"数据预加载失败: {e}")
             raise
@@ -1864,6 +1871,8 @@ class DataCenter:
             avail = [f for f in (fields or ['open', 'high', 'low', 'close', 'volume'])
                      if f in tail.columns]
             return tail[avail] if avail else tail
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.debug(f"[get_quotes] #13 get_klines 终级失败: {e}")
             return None
@@ -1969,6 +1978,8 @@ class DataCenter:
                                     self.kline_cache[kc_key] = loaded
                     except Exception as e:
                         logger.debug(f"[日级缓存] 回填kline_cache失败: {e}")
+            except UserFacingError:
+                raise
             except Exception as e:
                 logger.warning(f"[日级缓存] 加载失败: {e}")
 
@@ -2063,6 +2074,8 @@ class DataCenter:
                 start_date=day_start.strftime('%Y-%m-%d %H:%M:%S'),
                 end_date=day_end.strftime('%Y-%m-%d %H:%M:%S'),
                 fields=fields, adj_type=adj_type, use_cache=True)
+        except UserFacingError:
+            raise
         except Exception as e:
             logger.debug(f"[快照自愈] 重载当日bar失败（沿用缓存快照）: {e}")
             return None
@@ -2153,6 +2166,8 @@ class DataCenter:
             merged = pd.concat([klines_df, fresh[[c for c in want_cols if c in fresh.columns]]])
             merged = merged[~merged.index.duplicated(keep='first')].sort_index()
             return merged, merged.index.get_level_values('time')
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.debug(f"[快照自愈] 逐标的当日bar自愈跳过（不影响撮合）: {e}")
             return klines_df, klines_df.index.get_level_values('time')
@@ -2237,6 +2252,8 @@ class DataCenter:
 
             return quotes_df
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.debug(f"[get_quotes] 缓存查询失败，将回退到DataInterface: {e}")
             return None
@@ -2338,6 +2355,8 @@ class DataCenter:
                 )
                 # 加载后price_dict已构建，递归调用自身获取数据
                 return self.get_minute_prices(codes, market, freq, current_time, _loaded=True)
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception:
                 pass
 
@@ -3163,6 +3182,8 @@ class DataCenter:
                         logger.info(f"[get_klines] 盘前回退成功: 获取到{len(retry_filtered)}行历史K线")
                         _record_klines_perf()
                         return self._normalize_return_codes(retry_filtered, codes)
+                except UserFacingError:
+                    raise   # 【v20 B174】行情文件读不出来：不能再往下算
                 except Exception as e:
                     logger.debug(f"[get_klines] 盘前回退查询失败: {e}")
 
@@ -3190,6 +3211,8 @@ class DataCenter:
                         logger.info(f"[get_klines] 日线盘中回退: 取到 {len(retry_filtered)} 行已收盘的历史 K 线")
                         _record_klines_perf()
                         return self._normalize_return_codes(retry_filtered, codes)
+                except UserFacingError:
+                    raise   # 【v20 B174】行情文件读不出来：不能再往下算
                 except Exception as e:
                     logger.debug(f"[get_klines] 日线盘中回退查询失败: {e}")
 

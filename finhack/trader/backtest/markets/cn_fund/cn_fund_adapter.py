@@ -25,6 +25,7 @@ from .etf_calculator import (
     ETFCommissionCalculator,
     ETFDividendAdjuster,
 )
+from finhack.library.user_error import UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,8 @@ class CnFundMarketAdapter(BaseMarket):
                 return False, f'{symbol} ETF已跌停，卖出被拒（跌停价 {lower:.2f}）'
 
             return True, ""
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.debug(f"ETF涨跌停校验异常 {symbol}: {e}，放行")
             return True, ""
@@ -135,6 +138,8 @@ class CnFundMarketAdapter(BaseMarket):
             if work.empty:
                 return 0.0
             return float(work.sort_values('time').iloc[-1]['close'])
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             logger.debug(f"获取 {symbol} 前收盘失败: {e}")
             return 0.0

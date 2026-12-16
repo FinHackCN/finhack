@@ -234,6 +234,22 @@ class tsSHelper:
             Log.logger.error(f"为表 {table} 创建索引时出错: {str(e)}")
             Log.logger.error(traceback.format_exc())
   
+    @staticmethod
+    def replaceTable(table, db='default') -> bool:
+        """整表替换的统一入口：把 {table}_tmp 换成 {table}，成功后建索引并返回 True。
+
+        【v20 B175 2026-12-16】原来各处写 `table_to_use = DB.replace_table(table, table + "_tmp", db)`，再
+        `setIndex(table_to_use)`：替换失败时 DB.replace_table 返回的是临时表名，索引建在临时表上、日志照写
+        「成功保存到表 …」，正式表还是旧数据。失败现在由 DB.replace_table 登记、采集结束时汇总
+        （finhack collector run 退出码 3）；这里只保证「失败了就不说成功、不往临时表上建索引」。
+        """
+        table_to_use = DB.replace_table(table, f"{table}_tmp", db)
+        if table_to_use != table:
+            Log.logger.error(f"表 {table} 没有更新（整表替换失败，库里仍是上一次的数据；新数据留在 {table}_tmp）")
+            return False
+        tsSHelper.setIndex(table, db)
+        return True
+
     def getAllFund(db='default'):
         sql='select * from fund_basic'
         data=DB.select_to_df(sql, db)
@@ -329,12 +345,8 @@ class tsSHelper:
                     return False
 
                 # 使用统一的replace_table方法替换表
-                Log.logger.info(f"{api}: 正在将临时表替换为正式表...")
-                table_to_use = DB.replace_table(table, f"{table}_tmp", db)
-
-                # 设置索引
-                Log.logger.info(f"{api}: 正在为表 {table_to_use} 创建索引...")
-                tsSHelper.setIndex(table_to_use, db)
+                if not tsSHelper.replaceTable(table, db):
+                    return False
 
                 Log.logger.info(f"{api}: 数据同步完成，共{len(data)}条记录")
                 return True
@@ -379,12 +391,8 @@ class tsSHelper:
                         return False
 
                     # 替换表
-                    Log.logger.info(f"{api}: 正在将临时表替换为正式表...")
-                    table_to_use = DB.replace_table(table, f"{table}_tmp", db)
-
-                    # 设置索引
-                    Log.logger.info(f"{api}: 正在为表 {table_to_use} 创建索引...")
-                    tsSHelper.setIndex(table_to_use, db)
+                    if not tsSHelper.replaceTable(table, db):
+                        return False
 
                     Log.logger.info(f"{api}: 数据同步完成，共{len(data)}条记录")
                     return True
@@ -538,13 +546,9 @@ class tsSHelper:
                             Log.logger.error(str(info))
                             return
      
-        # 使用统一的replace_table方法替换表
-        table_to_use = DB.replace_table(table, f"{table}_tmp", db)
-            
-        # 设置索引
-        tsSHelper.setIndex(table_to_use, db)
-        
-    
+        if not tsSHelper.replaceTable(table, db):
+            return False
+
     # 查一下最后的数据是哪天
     def getLastDateAndDelete(table, filed, ts_code="", db='default'):
         """

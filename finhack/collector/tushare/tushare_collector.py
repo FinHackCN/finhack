@@ -254,6 +254,16 @@ class TushareCollector:
             failed_threads.extend((name, RuntimeError('超过最大运行时间仍未结束')) for name in stuck)
         return failed_threads
 
+    @staticmethod
+    def replace_failure_message(failures):
+        """整表替换失败时给用户看的一段话（stderr）；没有失败返回空串。"""
+        if not failures:
+            return ''
+        names = sorted({str(f.get('table', '')) for f in failures})
+        return (f"有 {len(names)} 张表这次没有更新（整表替换失败，库里仍是上一次的数据）：{', '.join(names)}\n"
+                "  · 新数据留在对应的 *_tmp 表；排除上面日志里的数据库报错后重跑 "
+                "finhack collector run --vendor=tushare（会先删临时表再重来）")
+
     def run(self):
         """按照依赖关系顺序执行数据采集"""
         Log.logger.info("开始执行Tushare数据采集...")
@@ -355,11 +365,25 @@ class TushareCollector:
         
         failed_threads = self._run_threads()
 
+        # 【v20 B175】整表替换失败的汇总。这类失败发生在各接口内部，线程不抛异常（@tsMonitor 与接口里的
+        # try/except 都会把它咽掉），原来只在日志里留一条 ERROR、run 照样返回 True——本次采集等于没生效，
+        # 而 run 的结果里看不出来。失败由 DB.replace_table 登记，这里取走并让本次采集以失败结束（退出码 3）。
+        replace_failures = DB.pop_replace_failures()
+        if replace_failures:
+            Log.logger.error(f"共 {len(replace_failures)} 张表整表替换失败（库里仍是上一次的数据）:")
+            for _f in replace_failures:
+                Log.logger.error(f"  - {_f.get('connection')}/{_f.get('table')}: {_f.get('reason')}"
+                                 f"（现在在用的表：{_f.get('in_use') or '（没有）'}）")
+
         # 如果有线程失败，记录并返回失败状态
         if failed_threads:
             Log.logger.error(f"共 {len(failed_threads)} 个线程执行失败:")
             for name, error in failed_threads:
                 Log.logger.error(f"  - {name}: {str(error)}")
+            return False
+
+        if replace_failures:
+            print("【finhack】" + self.replace_failure_message(replace_failures), file=sys.stderr, flush=True)
             return False
 
         Log.logger.info("所有数据采集线程已完成")

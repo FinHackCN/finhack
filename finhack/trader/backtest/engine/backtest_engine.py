@@ -967,6 +967,8 @@ class BacktestEngine:
 
                 return order_id
 
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as e:
                 current_time = self.context.get('current_dt')
                 time_str = TimeFormatter.format(current_time)
@@ -1022,6 +1024,8 @@ class BacktestEngine:
 
                 return order_id
 
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as e:
                 current_time = self.context.get('current_dt')
                 time_str = TimeFormatter.format(current_time)
@@ -1451,6 +1455,8 @@ class BacktestEngine:
                     # 三连漂移实锤（A/B 注释法定位），勿回退到盘前。
                     kl = dc.get_klines(codes=list(watch), freq=fq,
                                        start_time=start, end_time=d_str)
+                except UserFacingError:
+                    raise   # 【v20 B174】行情文件读不出来：不能再往下算
                 except Exception:
                     continue
                 if kl is not None and not kl.empty:
@@ -1481,6 +1487,8 @@ class BacktestEngine:
                     continue
                 dc.update_trading_status(base_map[b], st, reason)
                 Log.logger.info(f"[停牌推断] {d_str} {base_map[b]}: {st}")
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.warning(f"[停牌推断] 失败（降级跳过，不影响回测）: {e}")
 
@@ -1514,6 +1522,8 @@ class BacktestEngine:
                            for c in kl.index.get_level_values('code')}
             return {s: v for s, v in market_data.items()
                     if str(s).split('.')[0] in codes_today}
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.warning(f"_filter_market_data_today 降级放行: {e}")
             return market_data
@@ -1587,9 +1597,13 @@ class BacktestEngine:
                         Log.logger.debug(f"[{time_str}] [定时任务后撮合] 活跃订单={len(self.trade_center.active_orders)}, 标的={list(symbols)}")
                         self.trade_center.try_match_orders_sync(market_data)
 
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as e:
                 Log.logger.error(f"定时任务后撮合失败: {e}")
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"_try_match_after_scheduled_task_sync 失败: {e}")
             
@@ -1689,6 +1703,8 @@ class BacktestEngine:
             if self._is_cn_future() or self._is_crypto_swap():
                 self._handle_margin_call_check_sync(event)
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"[{time_str}] 撮合过程中发生错误: {e}")
             import traceback
@@ -1706,6 +1722,8 @@ class BacktestEngine:
             freq_me = self.context.get('settings', {}).get('freq', '1d')
             if freq_me == '1d' and self.trade_center.active_orders:
                 self._try_match_after_scheduled_task_sync()
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"收盘前兜底擬合失败: {e}")
 
@@ -1732,6 +1750,8 @@ class BacktestEngine:
             # 当日已收盘事实判定，T+1 生效（真实世界停牌公告亦为盘后可知）。
             try:
                 self._update_suspension_status(current_time)
+            except UserFacingError:
+                raise   # 【v20 B174】行情文件读不出来：不能再往下算
             except Exception as se:
                 Log.logger.warning(f"[停牌推断] 日终更新失败（降级跳过）: {se}")
 
@@ -1804,6 +1824,8 @@ class BacktestEngine:
                             # 该方法已正确处理 contract_multiplier 和多空方向
                             position.update_market_price(latest_price)
                             Log.logger.debug(f"更新持仓市值: {pos_key} 数量:{position.volume} 价格:{latest_price} 乘数:{position.contract_multiplier} 市值:{position.market_value}")
+                except UserFacingError:
+                    raise   # 【v20 B174】行情文件读不出来：不能再往下算
                 except Exception as e:
                     Log.logger.warning(f"更新持仓市值失败: {e}")
 
@@ -1847,6 +1869,8 @@ class BacktestEngine:
                            f"可用现金: {daily_record['cash']:.2f}, 冻结资金: {daily_record['cash_frozen']:.2f}, 保证金占用: {daily_record['margin_used']:.2f}, 持仓市值: {daily_record['positions_value']:.2f}, "
                            f"已实现盈亏: {daily_record['pnl_realized']:.2f}, 未实现盈亏: {daily_record['pnl_unrealized']:.2f}, 资金费: {daily_record['pnl_funding']:.2f}")
             
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"处理日终事件失败: {e}")
             
@@ -1907,6 +1931,8 @@ class BacktestEngine:
                 unique_symbols = list(dict.fromkeys(quote_symbols))
                 try:
                     all_quotes = self.data_center.get_quotes(unique_symbols, freq, current_time)
+                except UserFacingError:
+                    raise   # 【v20 B174】行情文件读不出来：不能再往下算
                 except Exception as e:
                     Log.logger.warning(f"批量获取盘前报价失败: {e}")
                     all_quotes = pd.DataFrame()
@@ -1933,6 +1959,8 @@ class BacktestEngine:
             # 更新账户总资产
             self.trade_center._update_account_value()
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"处理盘前事件失败: {e}")
             import traceback
@@ -2494,6 +2522,8 @@ class BacktestEngine:
                                 if not valid_closes.empty:
                                     last_price = float(valid_closes.iloc[-1])
                                     Log.logger.info(f"[退市处理] {symbol} 从历史K线获取最后有效价格: {last_price:.4f}")
+                        except UserFacingError:
+                            raise   # 【v20 B174】行情文件读不出来：不能再往下算
                         except Exception as e:
                             Log.logger.debug(f"[退市处理] {symbol} 获取历史价格失败: {e}")
 
@@ -2520,6 +2550,8 @@ class BacktestEngine:
             else:
                 Log.logger.debug(f"[退市处理] {symbol} 不在持仓中，无需清仓")
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"处理退市事件失败: {e}")
             
@@ -2996,6 +3028,8 @@ class BacktestEngine:
             Log.logger.info(f"基准收益率 - 总收益: {benchmark_total_return:.2%}, 年化收益: {benchmark_annual_return:.2%}")
             Log.logger.info(f"超额收益 - 超额收益: {excess_return:.2%}, 跟踪误差: {tracking_error:.2%}, 信息比率: {information_ratio:.2f}")
 
+        except UserFacingError:
+            raise   # 【v20 B174】行情文件读不出来：不能再往下算
         except Exception as e:
             Log.logger.error(f"计算基准收益率失败: {e}")
 

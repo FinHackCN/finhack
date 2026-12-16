@@ -633,11 +633,30 @@ class DB:
         except Exception as e:
             Log.logger.error(f"设置表索引异常: {str(e)}")
     
+    # 【v20 B175 2026-12-16】整表替换失败的登记（线程安全）。采集线程里 replace_table 失败原来只留一条 ERROR：
+    # 函数返回临时表名、调用方拿去建索引就当成功了——本次采集等于没生效，run 的结果里看不出来
+    # （collectThread 只认异常，@tsMonitor 与各接口里的 try/except 又会把异常咽掉）。
+    # 现在失败记在这里，TushareCollector.run() 结束时用 pop_replace_failures() 取走并汇总 → 退出码 3。
+    _replace_failures = []
+    _replace_failures_lock = threading.Lock()
+
+    @staticmethod
+    def pop_replace_failures() -> list:
+        """取走并清空本进程至今的整表替换失败：[{connection, table, source, in_use, reason}]。"""
+        with DB._replace_failures_lock:
+            out = list(DB._replace_failures)
+            DB._replace_failures.clear()
+        return out
+
     @staticmethod
     def replace_table(target_table: str, source_table: str, connection='default') -> str:
         """
         替换表（将source_table替换为target_table）（线程安全）
-        处理不同数据库的表替换逻辑，返回最终使用的表名
+
+        【v20 B175】成败不只看适配器的返回值，还看事实：目标表在、临时表已不在才算成功；否则记一条 ERROR、
+        登记到 pop_replace_failures()，并返回空串——成功时返回 target_table，调用方判断成败用
+        「返回值是否等于 target_table」（原来失败时返回临时表名，调用方拿去建索引就当成功了）。
+        现在还在用的表名记在登记里，供采集结束时汇总打印；采集器统一走 tsSHelper.replaceTable。
 
         Args:
             target_table: 目标表名
@@ -645,16 +664,24 @@ class DB:
             connection: 数据库连接名
 
         Returns:
-            最终使用的表名
+            成功返回 target_table；失败返回空串（失败明细见 pop_replace_failures()）
         """
         import time
         start_time = time.time()
 
+        def _fail(reason, in_use):
+            in_use = in_use or ''
+            Log.logger.error(f"整表替换失败：{connection}/{target_table} 没有更新（{reason}）；"
+                             f"现在还在用的表：{in_use or '（没有）'}")
+            with DB._replace_failures_lock:
+                DB._replace_failures.append({'connection': connection, 'table': target_table,
+                                             'source': source_table, 'in_use': in_use, 'reason': reason})
+            return ''
+
         # 获取写入锁，确保线程安全
         lock_acquired = DB._write_lock.acquire(timeout=300)
         if not lock_acquired:
-            Log.logger.error(f"获取数据库写入锁超时(5分钟)，无法替换表 {target_table}")
-            return source_table
+            return _fail('获取数据库写入锁超时(5分钟)', source_table)
 
         try:
             # 更新统计信息
@@ -667,29 +694,35 @@ class DB:
 
             adapter = DbAdapterFactory.get_adapter(connection)
             try:
-                # replace_table方法应该返回(成功状态, 使用的表名)的元组
                 result = adapter.replace_table(target_table, source_table)
-
-                # 处理不同类型的返回值
-                if isinstance(result, tuple) and len(result) == 2:
-                    success, table_to_use = result
-                    return table_to_use
-                elif isinstance(result, bool):
-                    # 向后兼容：如果只返回成功状态，则根据成功状态返回表名
-                    return target_table if result else source_table
-                elif isinstance(result, str):
-                    # 向后兼容：如果直接返回表名
-                    return result
-                else:
-                    Log.logger.warning(f"replace_table返回值类型未知: {type(result)}")
-                    return source_table
             except Exception as e:
-                Log.logger.error(f"替换表异常: {str(e)}")
-                return source_table
+                return _fail(f'适配器异常 {type(e).__name__}: {str(e)[:160]}', source_table)
+
+            # 适配器的返回值有三种历史形态：(成功否, 表名) / 布尔 / 表名
+            if isinstance(result, tuple) and len(result) == 2:
+                success, table_to_use = bool(result[0]), str(result[1] or '')
+            elif isinstance(result, bool):
+                success, table_to_use = result, (target_table if result else source_table)
+            elif isinstance(result, str):
+                success, table_to_use = result == target_table, result
+            else:
+                success, table_to_use = False, source_table
+
+            # 后置校验：适配器说成功不算数——目标表在、临时表已不在才算成功
+            try:
+                target_ok = bool(adapter.table_exists(target_table))
+            except Exception:
+                target_ok = False
+            try:
+                source_gone = not adapter.table_exists(source_table)
+            except Exception:
+                source_gone = False
+            if success and target_ok and source_gone:
+                return target_table
+            return _fail(f'适配器报告成功={success}，目标表存在={target_ok}，临时表已消失={source_gone}', table_to_use)
         finally:
             DB._write_lock.release()
 
-    @staticmethod
     def get_lock_stats() -> dict:
         """
         获取数据库写入锁的统计信息
