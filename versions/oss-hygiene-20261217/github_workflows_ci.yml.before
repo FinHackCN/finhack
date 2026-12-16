@@ -1,0 +1,193 @@
+name: CI
+
+# 持续集成：每次推送到 main、每个 PR，以及手动触发时跑。
+#
+#   pytest  —— Linux 上受支持的每个 Python 版本（3.11～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
+#              必须全绿。不需要任何外部服务（MySQL / Redis / 行情）：测试全部零网络，冒烟只验证「没装数据库时命令给出指引」。
+#   smoke   —— macOS / Windows / Linux 各一个 job（Python 3.12）：安装 → 关键模块导入 → 命令行冒烟。
+#              安装与冒烟必须通过；随后的全量测试目前是**观察项**（continue-on-error，日志上传留档）——
+#              这两个平台上的测试从未在真机上跑过，已知若干测试依赖 POSIX 专有接口（fcntl / fork / /proc），失败是预期内的，
+#              结果用来逐步把跨平台问题清掉，等清零后再去掉 continue-on-error。
+#
+# 运行记录与徽章：https://github.com/FinHackCN/finhack/actions/workflows/ci.yml
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  FINHACK_LOG_LEVEL: WARNING
+
+jobs:
+  pytest:
+    name: pytest (ubuntu, py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: 安装（README「安装（从源码）」的路径）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 全部源码可编译
+        run: python -m compileall -q -f finhack tests examples setup.py
+      - name: 全量测试（零网络，不需要 MySQL / Redis / 行情）
+        # 失败摘要用 ::error:: 写成步骤注释：check-run 的注释是公开可读的，仓库外的人不登录也能看到是哪几条红
+        # （job 日志只有管理员能下）。-ra 让短摘要里带 FAILED / ERROR 行。
+        run: |
+          set +e
+          python -m pytest -q -p no:cacheprovider tests -ra > pytest.log 2>&1
+          rc=$?
+          tail -n 60 pytest.log
+          if [ "$rc" -ne 0 ]; then
+            { grep -E '^(FAILED|ERROR) ' pytest.log | head -n 8; tail -n 1 pytest.log; } | cut -c1-400 | sed 's/^/::error title=pytest 失败摘要（最多 8 条）::/'
+          fi
+          exit $rc
+      - name: 命令行冒烟（版本、帮助、新建项目、没入库时给指引）
+        run: |
+          set -euo pipefail
+          FH="python -m finhack.core.command.finhack"
+          $FH --version
+          $FH -h
+          $FH project create -p "$RUNNER_TEMP/smoke_project"
+          cd "$RUNNER_TEMP/smoke_project"
+          # 没做基础字段入库就 factor run：应当退出码 2 并给出中文指引（而不是 traceback 或静默成功）
+          set +e
+          $FH factor run market=cn_stock freq=1d task_list=alpha101
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+
+  smoke:
+    name: 安装与冒烟 (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+        python: ['3.12']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      # 【12-14 晚】每步输出同时落到 $RUNNER_TEMP/ci_*.log：job 日志只有管理员能下，冒烟任务在三个平台上都红而注释只有
+      # 「exit code 1」看不出是哪一步——最后的「失败现场」步骤把这些日志的尾部写成注释（公开可读）。
+      - name: 安装（README「安装（从源码）」的路径）
+        # 【12-15】run #7：pip 自升级在 windows / macos runner 上以非 0 结束（CI #7 的现场注释），它不影响后面 -e . 的安装
+        # （setup-python 自带的 pip 已够新）——升级失败只记 warning，不让它把 job 判死；真正的安装失败仍然算失败。
+        run: |
+          set +e
+          python -m pip install --upgrade pip 2>&1 | tee "$RUNNER_TEMP/ci_1_pip_upgrade.log"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then echo "::warning title=pip 自升级失败（不影响后续安装）::rc=${rc}，详见本步日志"; fi
+          python -m pip install -e ".[dev]" 2>&1 | tee "$RUNNER_TEMP/ci_2_install.log"
+      - name: macOS 上 lightgbm 依赖系统库 libomp（README「安装」的 macOS 说明）
+        if: runner.os == 'macOS'
+        # 【12-15 CI #12】pip 装的 lightgbm 在 macOS 上要 dlopen @rpath/libomp.dylib：runner 镜像与新用户的 Mac 默认都没有，
+        # import lightgbm 直接 OSError: Library not loaded。这一步与 README 的 macOS 说明一致（brew install libomp），
+        # 让后面的「项目内导入」验证的是 finhack 自己，而不是缺系统库。
+        run: brew install libomp 2>&1 | tail -n 5
+      - name: 全部源码可编译
+        run: python -m compileall -q -f finhack tests examples setup.py 2>&1 | tee "$RUNNER_TEMP/ci_3_compileall.log"
+      - name: 关键模块可导入（项目外：命令行入口、dashboard API、函数式 API、路径解析）
+        run: |
+          python -c "import finhack, finhack.core.command.finhack, finhack.server.default.api, finhack.api.functional, finhack.library.runtime_paths; print('import ok')" 2>&1 | tee "$RUNNER_TEMP/ci_4_import_outside.log"
+      - name: 命令行冒烟
+        run: |
+          set -euo pipefail
+          # 【12-15 CI #8】逐条执行并记 rc（macOS 上一次「命令组」零输出退出 1，看不出是哪条）；-X faulthandler 让原生崩溃也留栈
+          export PYTHONFAULTHANDLER=1                     # 原生崩溃也留栈（不改命令行：CI #9 的 -X 写法在 macOS / Windows 上 --version 零输出退出，先排除它）
+          FH="python -m finhack.core.command.finhack"
+          LOG="$RUNNER_TEMP/ci_5_cli.log"
+          # 每条命令单独 set +e 跑并记 rc：命令组里一条失败就中止的话后面没有 rc 行，看不出是哪条
+          {
+            echo "== --version"; set +e; $FH --version; echo "rc=$?"; set -e
+            echo "== -h";        set +e; $FH -h > /dev/null; echo "rc=$?"; set -e
+            echo "== project create"; set +e; $FH project create -p "$RUNNER_TEMP/smoke_project"; echo "rc=$?"; set -e
+          } > "$LOG" 2>&1
+          # 三条都要有 rc 行且都为 0
+          if [ "$(grep -c '^rc=' "$LOG")" -ne 3 ] || grep -q '^rc=[1-9]' "$LOG"; then tail -n 30 "$LOG"; exit 1; fi
+          # 【12-14】project create 只建 data/cache/runtime/__init__.py；constant.py / global_var.py 要在项目里
+          # 跑过一条 finhack 命令才会生成。下一步要导入它们，所以先在项目里跑一条应当「没入库就给指引」的命令（退出码 2）。
+          # 【12-15 CI #11】macOS 自带 bash 3.2 上这一步曾以退出码 1 终止、没有 rc 行。根因（macOS runner 上重放 + xtrace 实证）：
+          # 原脚本的 `echo "factor run rc=$rc（应为 2）"`——bash 3.2 取变量名时把紧跟其后的全角括号首字节也算进名字
+          # （依赖 locale 的 isalnum），set -u 下报 unbound variable。与 python / -e 语义无关；`$变量` 后面紧跟非 ASCII 一律写 ${变量}
+          # （tests/test_ci_workflow.py 有守卫）。这里保留 Python 包装进程：子进程的真实退出码另写进 ci_5_rc.txt，不靠 shell 的 $?。
+          cd "$RUNNER_TEMP/smoke_project"
+          echo "== factor run（空项目，应为退出码 2）" >> "$LOG"
+          wrc=0
+          python -c "import subprocess,sys; out=open(sys.argv[1],'ab'); r=subprocess.run([sys.executable,'-m','finhack.core.command.finhack','factor','run','market=cn_stock','freq=1d','task_list=alpha101'],stdout=out,stderr=subprocess.STDOUT); open(sys.argv[2],'w').write(str(r.returncode)); sys.exit(r.returncode)" "$LOG" "$RUNNER_TEMP/ci_5_rc.txt" >> "$LOG" 2>&1 || wrc=$?
+          rcf=$(cat "$RUNNER_TEMP/ci_5_rc.txt" 2>/dev/null)
+          echo "wrapper rc=$wrc rc文件=${rcf:-无}" >> "$LOG"
+          echo "wrapper rc=$wrc rc文件=${rcf:-无}"
+          test "$wrc" -eq 2
+      - name: 关键模块可导入（项目内：指标引擎、alpha 引擎、回测、训练——它们依赖项目级的 runtime 模块）
+        run: |
+          cd "$RUNNER_TEMP/smoke_project"
+          python -c "import sys; sys.path[:0] = ['.', 'data/cache']; import runtime.constant; import finhack.factor.default.indicatorEngine, finhack.factor.default.alphaEngine, finhack.trader.backtest.backtest_trader, finhack.trainer.lightgbm.lightgbm_trainer; print('import in project ok')" 2>&1 | tee "$RUNNER_TEMP/ci_6_import_inside.log"
+      - name: 全量测试（跨平台观察项：已知有测试依赖 POSIX 专有接口，失败不影响本 job 的结论）
+        continue-on-error: true
+        run: python -m pytest -q -p no:cacheprovider tests > pytest.log 2>&1; rc=$?; tail -n 40 pytest.log; exit $rc
+      - name: 失败现场写成注释（最重要的先发；注释公开可读，不登录也能看到是哪一步、报了什么）
+        if: failure()
+        # 【12-15 CI #10】一个 job 的失败级注释最多留 10 条（含 runner 自己那条「Process completed」）。原来按文件名顺序发、
+        # ci_5_cli.log 排最后又按旧到新发，它最新的 3 行（factor run 的 rc 行）正好被挤掉——macOS 败在哪一行看不见。
+        # 现在：① factor run 子进程的真实退出码（ci_5_rc.txt，没有就写「不存在」）最先发；② ci_5 的关键行
+        #      （rc= / Traceback / Error / 失败）合成一条；③ ci_5 最后 5 行一行一条、最新在前；
+        #      ④ ci_5 存在说明安装 / 项目外导入已过，只补发 ci_6；不存在才发 ci_2 / ci_3 / ci_4 / ci_6 的尾部。合计不超过 9 条。
+        # macOS 自带的 bash 3.2 / BSD 工具：不用 tail -r、tac、{1..3}（倒序用 sed '1!G;h;$!d'）；
+        # 【CI #11】BSD sed 的正则不认 \n（s/\n/%0A/g 原样不替换 → 多行注释只剩第一行），多行合成改用 awk。
+        run: |
+          F5="$RUNNER_TEMP/ci_5_cli.log"
+          RCF="$RUNNER_TEMP/ci_5_rc.txt"
+          if [ -f "$RCF" ]; then rcv=$(head -c 40 "$RCF"); else rcv="不存在（包装进程没写出来：子进程退出时把包装进程 / 整个步骤带走了）"; fi
+          printf '::error title=ci_5_rc.txt（factor run 子进程的真实退出码）::%s\n' "$rcv"
+          if [ -f "$F5" ]; then
+            key=$(grep -n -E '(^|[^a-zA-Z])rc=|Traceback|Error|Fatal|Segmentation|Exception|失败' "$F5" | tail -n 6 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            if [ -n "$key" ]; then printf '::error title=冒烟失败现场 ci_5_cli.log（关键行）::%s\n' "$key"; fi
+            rev=$(tail -n 5 "$F5" | cut -c1-300 | sed 's/%/%25/g' | sed '1!G;h;$!d' | sed '/^[[:space:]]*$/d')
+            if [ -n "$rev" ]; then printf '%s\n' "$rev" | sed 's/^/::error title=冒烟失败现场 ci_5_cli.log（最后 5 行，最新在前）::/'; fi
+            others="ci_6_import_inside.log"
+          else
+            others="ci_6_import_inside.log ci_4_import_outside.log ci_3_compileall.log ci_2_install.log"
+          fi
+          for b in $others; do
+            f="$RUNNER_TEMP/$b"
+            [ -f "$f" ] || continue
+            body=$(tail -n 30 "$f" | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            if [ -n "$body" ]; then printf '::error title=冒烟失败现场 %s::%s\n' "$b" "$body"; fi
+          done
+          true
+      - name: 上传测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-${{ matrix.os }}-py${{ matrix.python }}
+          path: pytest.log
+          if-no-files-found: ignore

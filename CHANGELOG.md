@@ -11,6 +11,28 @@
 
 ---
 
+## oss-hygiene — 2026-12-17（快照于 `versions/oss-hygiene-20261217/`）
+
+开源项目自检（第一轮复核 + 可安全修复项）。不改任何运行逻辑；三版本全量测试无失败（3.12 含 akshare / MySQL 用例 1428 passed / 2 skipped；
+只装 `.[dev]` 的全新 3.11 / 3.13 venv 各 1348 passed / 8 skipped——akshare 相关测试模块整模块跳过未收集）。
+
+**改了什么：**
+1. **环境变量一节**（`docs/命令行参考.md`）：源码里实读 19 个环境变量，文档原来只提到 8 个——补齐一张表（取值 / 作用 / 不设时的默认），
+   含 `FINHACK_FACTOR_FORCE`、`FINHACK_RULE_MODE`、`FINHACK_LABEL_ENGINE`、`DISABLE_TIMEBASED_EARLY_EXIT`、`FINHACK_VENDOR_PY*`、
+   `FINHACK_DC_TASKS_YAML` 等；`docs/README.md` 与 README 的索引行同步。
+2. **Web 界面的安全边界**（`docs/Web界面.md`）：dashboard 没有登录鉴权、`finhack server run` 默认监听所有网卡——原文档没提；
+   补一段「只在本机用就 `host=127.0.0.1`，对外要自己加访问控制」。
+3. **新增 `SECURITY.md` / `CONTRIBUTING.md`**：支持范围（只修 main）、私密报告渠道（**TODO：待维护者补专用邮箱**，暂走 README 的联系方式）、
+   已知安全边界；贡献流程（开发环境、测试、PR 要求、风格、提交信息）。
+4. **CI 三个 action 钉到 commit SHA**（checkout / setup-python / upload-artifact；SHA 取自各仓库 tag 当前指向）。
+5. **打包元数据**：`setup.py` 声明 `license='GPL-3.0-only'`（原来没写）。
+6. **`LICENSE.txt` 换成标准 GPL-3.0 英文原文**——原文件是加了中文译文、改过 URL 的版本，GitHub 识别成 NOASSERTION；
+   中英对照版改名 `LICENSE.zh-CN.txt` 保留。
+7. **`.gitleaksignore`**：gitleaks 扫近 200 个提交命中 5 条，逐条人工复核都是假值（`versions/` 留档快照里的旧测试 ×2、测试里的缓存键名与
+   monkeypatch ×2、vendored monaco ×1）——登记指纹，修前 5 → 修后 0。
+
+**验证**：文档自检 0 FAIL / 0 WARN；三版本全量测试无失败（数字见上）；gitleaks 5 → 0；`pip show finhack` 的 License 字段 = GPL-3.0-only。
+
 ## v21-docs-refresh — 2026-12-16（快照于 `versions/v21-docs-refresh-20261216/`）
 
 文档全量重写与截图重拍（用户指令：README 与 `docs/` 全部重写、截图全部换成最新版本），顺带修掉重拍过程中坐实的两处显示 / 打分问题。

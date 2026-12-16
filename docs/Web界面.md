@@ -8,6 +8,8 @@
 
 页面文件按「项目 `data/reports/dashboard.html` → 框架内置（`finhack/widgets/dashboard/dashboard.html`）」的顺序取，`/static/` 下的 js 同理；新建项目不再拷贝自己的副本，用的就是框架内置那份——所以 `pip install -e .` 升级后重启 `finhack server run`，页面就是最新的。
 
+> **安全**：Web 界面没有登录鉴权，`finhack server run` 默认监听所有网卡（`host=0.0.0.0`）——同一网络里的任何人都能打开它、触发回测、删除因子 / 模型。只在本机用就加 `host=127.0.0.1`；要给局域网 / 公网用，自己加反向代理与访问控制，或用防火墙限制来源（见 [SECURITY.md](../SECURITY.md)）。
+
 ## 首页
 
 ### 研究首页
