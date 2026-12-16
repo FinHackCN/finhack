@@ -132,8 +132,12 @@ def test_no_unbraced_variable_right_before_multibyte():
     import glob
     import re
     pat = re.compile(r'\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]')
+    # 排除按「相对仓库根的路径段」判断：GitHub runner 的检出路径是 /home/runner/work/<仓库>/<仓库>，
+    # 按整条绝对路径判断会把仓库自己的目录名（work）当成要排除的目录——所有 .sh 都被排掉，只剩 ci.yml
+    # （2026-12-16 CI run 49819450670：pytest ×3 红，本地路径里没有 work 段所以一直是绿的）
+    skip = ('.git', 'versions', 'work', '.pytest_cache', '__pycache__')
     files = sorted({WF} | {f for f in glob.glob(os.path.join(ROOT, '**', '*.sh'), recursive=True)
-                           if not any(part in ('.git', 'versions', 'work', '.pytest_cache', '__pycache__') for part in f.split(os.sep))})
+                           if not any(part in skip for part in os.path.relpath(f, ROOT).split(os.sep))})
     assert len(files) >= 3, files
     bad = []
     for f in files:
