@@ -34,6 +34,7 @@ setup(
     name='finhack',
     version=_read_version(),
     author='woldy',
+    license='GPL-3.0-only',
     description='A scalable quantitative financial analysis framework.',
     # tests/、examples/ 不是要装进 site-packages 的包
     packages=find_packages(exclude=('tests', 'tests.*', 'examples', 'examples.*')),
