@@ -1,0 +1,984 @@
+# finhack 引擎改动版本日志（实验纪律协议）
+
+> 移植自 worldquant3 versions/CHANGELOG 模式（22 版验证有效）。
+> 每次行为性改动记一条；**判定规则写死在条目里**，效果不好按「回滚」流程恢复。
+> 快照在各 `vN-<name>/` 子目录；回滚 = `cp vN 内的 .before 文件回原位 + 重启对应服务`。
+> 与 git 的关系：工作树长期承载多轮修复的未提交改动，本日志以文件快照为准做回滚锚点，
+> 不强依赖 git commit（用户拍板提交时机）。
+> 判定数据源：manifest（Phase 3 后）/ scheduler tasks/*.log / 因子树抽样对拍。
+>
+> 方案背景：`~/.loadn-data/workspace/20261022_0204-9ad2/tasks/03-10月27日-09-51/artifacts/unified-factor-indicator-engine-v2.md`（P0 快赢清单）
+
+---
+
+## v19-full-review — 2026-12-16（快照于 `versions/v19-full-review-20261216/`）
+
+全面复核（三路独立审计：净室流程 / 代码健壮性静态深审 / 文档一致性，主会话逐条用可复现证据核实）坐实 **28 处**未登记缺陷，
+分三批修掉，每处都有「修前红 → 修后绿」的测试（`tests/test_v19_data_safety.py` 24 例、`tests/test_v19_cli.py` 27 例、
+`tests/test_v19_oob_flow.py` 21 例；基线 e7c95e6 的干净导出上 62 红 / 8 绿，另 2 例在基线上会卡进真实进程池、未能跑完）。README「十分钟跑通全流程」在新项目上
+按原样重放：8 步全部退出码 0、日志 0 条 traceback（修前第 3→4 步必断）。
+**基线:** e7c95e6 干净导出三版本 1296 passed ×3；本轮最终 tip 的验证见文末。
+
+**改了什么（按影响从大到小）：**
+1. **R5 `get_quotes` 慢路径的未来函数**（`finhack/library/data.py`、`finhack/trader/backtest/core/data_center.py`）：
+   `DataInterface.get_quotes` 的日线窗口含未来 7 天、分钟慢路径按「绝对时间最近」在 ±5 分钟里找；回测引擎
+   `DataCenter.get_quotes` 缓存路径为空时落到这里，返回值 index=code 又绕过引擎尾部的「双重保险」——回测停在 T 日，
+   长停牌 / 尚未上市的标的拿到 T+4 的收盘价（实证）。现在只返回不晚于查询时刻的 bar；引擎侧按收盘守卫 / 分钟可见性
+   （`_visible_query_time`）把查询时刻再收一次。**行为变化：只影响「窗口内没有可见 bar」的边缘标的；标准回测逐笔不变（见验证）。**
+2. **R6 `get_klines` 的「首根 K 线回退」**（`data_center.py::get_klines`）：过滤后为空就对所有频率返回窗口首根——日线在
+   周一 / 节后早盘（start_time 缺省扩到「回测时刻 − 2 天」，前两天是周末）把**当日收盘价**交给策略（实证：周一 09:00 返回
+   当日 15:00 的 bar）。现在日线再向前取 12 天过滤后返回，仍无可见数据返回空（分钟线同理，不再拿未来 bar 顶替）。
+3. **SQLite「损坏自愈」删数据**（`finhack/library/db.py`、`db_adpter/sqlite_adapter.py`）：锁冲突 / IO 错误会先删 -wal / -shm
+   再删库文件（丢掉尚未 checkpoint 的事务、整库清空），重建那行 import 的还是不存在的 `AdapterFactory`。现在只有确证损坏
+   （malformed）才把 db / -wal / -shm 整组挪到 `.corrupt.<时间戳>` 备查后重建（挪不动就原样不动）；IO 错误不动任何文件。
+4. **采集缺口永久化**（`finhack/collector/tushare/astockprice.py`、`helper.py`）：R1 `getPrice`（复权因子 / 每日指标 / 涨跌停价 /
+   资金流等 8 个按日接口）取数失败日被存成检查点、循环继续 → 永久缺口（B84 只改了 daily）；R2 `ggt_top10` 额度用尽 / 出错的
+   那一段「日 × 市场」被记成已处理、下次跳过；R3 `daily` 写后核对留 5% 容差（1000 行只落 960 行也算成功并前移检查点）；
+   R4 `getLastDateAndDelete` 把「查询出错」当成「空表」退回 20000104 全量重抓（适配器吞掉了异常，bug 3 的保护是死代码——
+   现在 SQLite / DuckDB 适配器把咽掉的异常记到 `monitor.last_db_error()`）。**行为变化：失败日 / 写 incomplete 的日子不再被越过，
+   下次运行从它重做（与 B84 的设计一致）。**
+5. **N1 `collector fix` / `run` 不验证 token**（`tushare_collector.py`、`finhack/core/loader/collector_loader.py`）：空库无 token
+   时按「近 10 年 × 每个自然日」逐日重试，几个小时不停（实证：45 秒内 210 行 token 报错且不终止）。现在开工前一次探测，
+   token 为空 / 无效 / 无权限 → 说清怎么办、退出码 3；表还不存在（从未采集）只报告不逐日修；鉴权 / 当天额度失效、连续 10 个
+   日期失败即停；外汇日历只按工作日。**`collector fix` 失败时退出码 3（原来 0）。**
+6. **S1/S2 采集线程**（`tushare_collector.py`、`finhack/library/thread.py`）：并发上限按 `is_alive()` 数而线程那时还没 start，
+   88 个线程一次全部启动；线程「最大运行时间」只立一个没人读的标志，卡死时主线程永远 join。现在滑动窗口启动（上限 20）、
+   每个线程最多等到时限 + 5 分钟，超时算失败。
+7. **CLI 入口**（新 `finhack/core/cli_spec.py`；`core.py`、`base_loader.py`、`class_loader.py`、`default_trader.py`）：每个模块 / 动作
+   有自己的帮助（`finhack factor -h`、`finhack factor run -h`；原来 8 个模块的 `-h` 是同一份全局帮助）；模块 / 动作 / `--vendor`
+   写错 → 列出可用项并退出码 2；必填参数缺失说清怎么给；登记过的参数支持 `--key value`（空格写法，原来不认）；
+   `finhack trader`（旧版实盘宿主缺配置）提示该用 `--vendor=backtest / unitrader`；库代码抛 `UserFacingError`
+   （新 `finhack/library/user_error.py`）→ 命令行原样打印、退出码 4、不出 traceback。
+8. **开箱流程**（`baseFields.py`、`taskRunner.py`、`backtest_engine.py`、`unitrader/host.py`、`library/schema.py`、模板 `args.conf`）：
+   ① `factor init` 不写日期 = 全部历史（原来 `DataInterface.get_klines` 缺省起点写死 2024-01-01，只入库两年）；② 一行行情都没有时
+   3 行指引 + 退出码 3（原来 24 万行刷屏）；③ `factor run` 不写区间 = 有基础字段的年份全算（模板原来写死 2016～2023——
+   README 第 3→4 步必断；引擎的 `timeSplit` 不认空串，空区间由 `runTask` 补齐）；区间与库里年份没有交集时写明库里有哪几年、
+   怎么改；④ 回测 / 模拟盘零行情：退出码 4 + 指引（原来回测 rc 0 假成功、模拟盘裸 traceback）；⑤ MySQL 的库本身不存在时按
+   db.conf 自动建库（原来 75 段 traceback）；⑥ 行情读取把「这一年 / 这月没有文件」从 WARNING 降为 DEBUG。
+9. **docker.sh**：两个容器只绑 127.0.0.1（原来 `-p 3307:3306` = 0.0.0.0，root/finhack 暴露在所有网卡上）；数据目录固定在仓库根
+   `database/mysql-data`、`redis-data` 并加入 .gitignore（原来跟着当前目录走、未被忽略）。
+10. **文档**：README 十分钟跑通（第 3、4 步的区间说明与实测数字）、`因子.md` / `快速开始.md` 的基础字段口径（`close` / `close_0`
+    是前复权、`*_hfq` 才是后复权——原文写反了）、`命令行参考.md`（三层帮助、kline / mining 的过期「已知问题」）、`数据采集.md`
+    （列表失败的退出码）、测试例数不再写死、帮助文案去掉内部编号（B10）、测试的跳过提示不再指向不存在的 `work/r8_infra.sh`。
+
+**没有修的（如实列出）：** `strategy/` 旧版实盘宿主目录与 `strategies/` 并存（旧宿主仍读前者，删了会断老用户；B173）；
+`getDataAndReplace` 的表替换失败只记 ERROR、下游继续读旧表（B175）；codebased 行情某个年份文件损坏时只打一条 WARNING、
+返回残缺数据（B174）——后两项改法涉及「报错还是降级」的取舍，待用户定；`collector reconcile / count` 只看采集库（设计如此，
+文档已写明）；B124 / B141 / B142 等上一轮留给用户裁决的项不变。
+
+**怎么判定：** 三个测试文件 + 端到端重放（`/tmp/fh-v19/logs/readme_fix2/`：8 步 rc 全 0；6a 均线交叉回测 总收益 80.7818% /
+基准 33.58% / 跟踪误差 26.42% / 516 笔，与修前逐项相同）。
+
+**怎么回滚：** `cp versions/v19-full-review-20261216/*.before 回原路径`（文件名里的 `_` 还原成 `/`），删除新增的
+`finhack/core/cli_spec.py`、`finhack/library/user_error.py`、`tests/test_v19_*.py`，重启 dashboard。
+
+**验证：** 见本条目下方的「验证」行（三版本全量 + 净室端到端 digest 对 12-12 基线）。
+
+---
+
+## v18-docs-fixes — 2026-12-15（快照于 `versions/v18-docs-fixes-20261215/`）
+
+开源文档全面重写（README + `docs/` 14 篇，素材在 `docs/assets/`：18 张 2x 截图、2 个 GIF，全部来自一份可复现的演示项目），
+顺带修掉重写过程中实测坐实的 14 处缺陷（其中 5 处是用户看过登记清单后裁决「能修就修」的）。每处都有「修前红 → 修后绿」的测试
+（`tests/test_v18_*.py` 7 个文件 + `tests/test_v18b_open_items.py`，共 42 例），HEAD 89d495b 的干净导出上这些测试全红。
+**基线:** 89d495b 干净导出三版本 1259 passed ×3；本轮最终 tip 见下方「验证」。
+
+**改了什么（按影响从大到小）：**
+1. **B148 回测 context 实时状态**（`finhack/trader/backtest/engine/backtest_engine.py`）：`_process_event_sync` 每个事件分发前
+   `_sync_context_state()` 把撮合中心的账户 / 持仓写回 `context['account']` / `context['positions']`。原来 `positions` 从不存在、
+   `account` 恒为初始资金——按 README 写的策略从不卖出、每次调仓按 100 万下单再被「资金不足」拒掉（ma_cross 实测 0 笔卖出、
+   3,919 次拒单，净值曲线其实是「首日买入后一直持有」）。**行为变化：读 context 的策略结果变（这才是策略本意）；不读 context
+   的策略逐笔不变。** 判定：`tests/test_v18_context_state_sync.py`。
+2. **B150 模拟盘宿主与回测同构**（`finhack/trader/unitrader/host.py`、`unitrader_trader.py`）：`_fh_context` 补 settings / account /
+   positions；`get_quotes` 以 code 为索引、按 fields 裁列；策略 config 走 `strategy_config_from_args`。原来 context 只有
+   `{current_dt, g}`、策略 config 固定 `{}`——README 式策略在模拟盘每天 KeyError、0 委托、rc=0。判定：`tests/test_v18_strategy_config_and_paper_context.py`。
+3. **B151 命令行参数进策略 config**（`finhack/trader/vendor_common/base.py::strategy_config_from_args`，回测与 unitrader 共用）：
+   `params='{json}'` 打底 + 命令行 key=value 覆盖。README 承诺的「top_n=10 universe=… 直接覆盖 config」此前不成立。
+4. **B153 SQL 不写死库名**（`factorAnalyzer.py` / `default_trader.py` / `preCheck.py` / `default_server.py` 共 8 处）：
+   `INSERT INTO \`finhack\`.\`表\`` → 不带库前缀，按 db.conf 的默认库解析。原来 db≠finhack 的项目里因子分析 / 回测记录写进别的库。
+   生产 db=finhack，行为不变。判定：`tests/test_v18_no_hardcoded_schema.py`。
+5. **B147 factor analys 透传日期 + alphalens 兜底**（`default_factor.py`、`factorAnalyzer.py`）：`analys` / `analys_all` 不再丢掉
+   start_date / end_date（缺省近三年）；`alphalens()` 收日期、时间戳归一到日（原来 OHLCV 09:30 与因子 00:00 对不上）、
+   排名类因子并列导致等频分箱失败时自动改等宽 5 档；MaxLossExceededError 不再冒成 traceback + rc=1。判定：`tests/test_v18_factor_analys_dates.py`。
+6. **B152 模板常量补 KLINE_DIR / STRATEGIES_DIR**（`widgets/templates/empty_project/data/config/constant.conf`）+ dashboard 三处导入兜底：
+   新项目 `/api/data_coverage` 等 500。判定：`tests/test_v18_template_constants.py`（模板必须定义代码 import 的每个常量名）。
+7. **B154 模拟盘 get_quotes 未来函数**（`host.py`）：没有持仓的标的原来取整段行情最后一根（回测结束日价格），改为当前时间
+   当日及之前的最后一根；buyhold 买满在模拟盘从「委托全拒」变成正常成交。测试并入 B150 文件。
+8. **B157 `finhack trader show`**（`trader/default/default_trader.py`）：补 `__init__(args)`（原来加载器实例化直接 TypeError），
+   `show()` 改为读 `data/backtest/<id>.pkl` 打印绩效摘要与最近成交。判定：`tests/test_v18_trader_show.py`。
+9. **B156 策略中心单位**（`widgets/dashboard/dashboard.html`）：vendor / paper 行的 total_return 是百分数，与 native（小数）同列显示
+   时大 100 倍（−12.54% 显示成 −1254%）。判定：`tests/test_v18_dashboard_hub_units.py`。
+
+**模板新增：** `strategies/cn_stock/ma_cross.py`（均线交叉）、`ml_topn.py`（按模型预测选股，README 示例改写为可运行版本——原示例
+第一行 import 就失败）；`buyhold.py` 改为默认按资金买满（留 2% 手续费余量），不再「100 股 → 净值一条直线」；
+`args.conf [trader]` 补策略参数说明。
+
+**文档：** README 重写；新增 `docs/安装.md`、`快速开始.md`、`命令行参考.md`、`Web界面.md`、`数据采集.md`、`因子.md`、
+`模型训练.md`、`回测与策略.md`、`模拟盘与实盘.md`、`架构与扩展.md`、`常见问题.md`、`docs/README.md`；删除过时的
+`回测引擎.md`（空文件）、`加载流程.md`、`加载流程-全.md`、`数据获取.md`、`因子计算.md`；`数据库与存储.md` 补自建 MySQL 导表结构。
+
+10. **B143 akshare 取股票列表失败**（`collector/akshare/akshare_collector.py`、`core/loader/collector_loader.py`）：原来异常一路冒到命令行（整条 traceback +
+    退出码 1）。现在说明原因与怎么办（网络 / 代理 / 限流，可手工提供列表文件）、`aborted` → 退出码 3、不请求任何行情、不写任何文件；
+    Loader 的中止提示改为打印采集器给的 `abort_reason`。
+11. **B144 `finhack check` 文件口径**（`check/default/default_check.py`）：采集库不存在 / 没有表时不再报「数据库不存在」，按 `data/market/kline/` 的行情文件
+    填同一张对比矩阵（年目录数、抽样估算的记录数、起止日；标签写成「行情年目录数 / 行情记录数(估)」），股票列表按 `reference/<market>/<market>_list.csv`
+    数（只记 info）；「股票列表仅 0 只」只在采集库里真有 astock_basic 表时才查。演示项目：67 分 → 100 分。顺手把市场统计结构抽成 `_new_market_stats()`
+    （体检先查库后扫目录，文件模式补建的条目要用完整结构）。
+12. **B145 `factor init` 跳过无行情标的**（`factor/default/baseFields.py`）：按股票列表取标的时先按「任一年份目录有该标的的行情文件」过滤，一句汇总
+    （演示项目全市场列表 5929 只 → 5829 只跳过，日志 28,039 行 → 7 行）；一个文件都没有时不过滤，保留原来的「先采集」报错路径。
+13. **B146 框架表自愈**（新 `finhack/library/schema.py`；`trainer/recorder.py`、`factorAnalyzer.analys`、`preCheck` 接入）：用到 auto_train / backtest /
+    factors_analysis / factors_list / factors_mining / rqalpha 之前，缺的表按 `database/finhack_structure.sql` 自动补建（只执行 CREATE TABLE，
+    dump 里的 DROP / SET 不碰；MySQL 不可达不记缓存、下次再试）。空库上 `trainer run` 实测：6 张表自动建好、训练记录入库、0 条 1146。
+14. **B155 gplearn × scikit-learn ≥ 1.6**（`factor/default/factorMining.py::_gplearn_sklearn_compat`）：gplearn 0.4.2 的 SymbolicTransformer / Classifier 还用旧的
+    `_more_tags`，且 BaseEstimator 排在 TransformerMixin 之前 → sklearn 1.6 取 tags 时 super() 没有实现者，`fit` 第一步就崩。入口处给三个估计器类补
+    不依赖 super() 的 `__sklearn_tags__`、删掉 `_more_tags`（只影响 sklearn 的 check_estimator）。不动依赖版本。
+
+**仍未修（文档里写明）：** alpha101 里依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 不给 `stock25` / `stock300` 会 AttributeError；`reconcile` / `count` 只看采集库。
+
+**验证:** 三版本全量 1296 passed ×3（1259 + 37）；演示项目端到端：factor init → alpha101 → trainer → ma_cross / ml_topn / buyhold 回测 →
+三条模拟盘 → dashboard 18 页截图；空库 trainer run（B146）、全市场列表 factor init（B145）、文件模式 finhack check（B144）各实测一遍。
+
+**怎么回滚:** `versions/v18-docs-fixes-20261215/` 里每个 `.before` 拷回原路径（文件名把 `_` 换回 `/`），删除新增的策略 / 测试 / docs，
+重启 dashboard。B148 单独回滚会让「读 context 的策略」回到不卖出状态，不建议单独回。
+
+---
+
+## audit-v2-fix — 2026-12-12（快照于 `versions/audit-v2-fix-20261212/`）
+
+回测引擎审计 v2 修复（审计报告 `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/01-10月26日-02-53/artifacts/backtest-engine-audit-v2.md`，
+修复报告同目录 `backtest-engine-audit-v2-fixes.md`）：P1 F10 费率双源 + P2 F1/F2/F9/F4 共五项，
+每项独立 commit（分支 new：`2552962` F10 / `68563e7` F1 / `1affaf9` F2 / `297c8af` F4 / `efb43ee` F9）
++ 单测 + 突变检验（实现换回修前 → 锚定用例全红、对照用例全绿）。
+**基线:** 改前 pytest 533 passed；ma_cross -4.1320% / -41320.32 / 20 笔（verify.sh 写死的
+-4.1541% 锚自 d1f2334 起已过期，非本轮引入）；us factor_rt_us 净盈亏 -5.72 USD、hk factor_rt_hk
++96.38 HKD；期货探针 v3/v7/v12/v19 锚点在案。
+
+**改了什么:**
+1. **F10 最低佣金双源（P1）**（`finhack/library/market_context.py`）：hk_stock / us_stock 的
+   `min_commission` 5.0→0.0，与 adapter 规则表对齐。MARKET_CONFIG.fees 经
+   `backtest_trader._apply_market_defaults` 注入 settings，是撮合扣费的**唯一实际来源**——
+   adapter 规则表的 0.0 从未进扣费路径，us 回测买 1 股 AAPL 单边被收 5 USD（万 3 应 0.06，
+   高估 ~80 倍）。cn 系 5 元与 crypto 0 不动；券商实有最低佣金时 CLI `min_commission=` 覆盖。
+   **行为变化：所有 us/hk 回测收益绝对值变（小额订单不再被 5 元兜底），对账 verdict 不变。**
+2. **F1 get_quotes 第四路径可见性**（`finhack/trader/backtest/core/data_center.py::
+   _quotes_from_preloaded`，仅该函数，hunk 级提交未裹挟同文件在途改动）：两处 `tlv <= time` →
+   `_filter_future_data`（1m 严格 <；1d 日线收盘守卫）。月缓存是未过滤快照且返回 index=code
+   绕过尾部「双重保险」→ 前三路径 miss 的边缘标的（timebased-only）拿到当根 bar（S2 漏网）。
+3. **F2 撮合行情失败静默**（`…/engine/trade_center.py::try_match_orders`）：get_klines 抛异常 →
+   WARNING（标的/频率/时间窗/异常摘要/受影响订单数），连续 ≥3 次升 ERROR，成功归零；空结果
+   （窗口内无 bar）不算失败；单标的提取失败留 debug 痕迹。撮合语义零变化。
+4. **F4 配股事件**（`…::handle_corporate_action`）：rights 在 gate 前显式分流——持仓打 INFO
+   「配股不处理（回测视为放弃认购）」，不入防重复集合（原：无处理、无日志且标「已处理」）。
+5. **F9 平今/平昨拆分计费 + 买入批次台账**（`…::_calculate_commission / _close_today_volume /
+   _update_position_sync`）：买入批次台账全市场记账（含空头开仓）；卖出 FIFO 消费（T+1 维持
+   「先扣 available 再 FIFO 冻结批次」原逻辑；T+0 新增直接 FIFO——此前从不记账，平今判定恒
+   False）；平今量按与消费同序的 FIFO 计算，平今/平昨两段分别计费，min_commission 整笔只兜底
+   一次。**平今费率未配置（conf/OrderCost 默认 0）或与平昨相同 → 整单按平昨费率、单次乘法
+   （与历史逐位一致）**；显式配置 >0 且 ≠ 平昨才启用拆分（否则 crypto 当日回转会整笔免佣）。
+   拆分顺序为 FIFO（平昨优先，与 API 默认 `close_today=False` 一致），非「平今优先」。
+
+**判定规则:**
+- 单测 39 例：`pytest tests/test_fee_consistency.py tests/test_quotes_fallback_visibility.py
+  tests/test_match_data_failure_logging.py tests/test_rights_corporate_action.py
+  tests/test_close_today_split.py`；pytest 全量 580 passed（工作树，含他人在途新增）/ 529 passed
+  （仅提交态的干净 worktree）。
+- 零漂移组（默认配置）：期货/永续探针 v3/v3b/v5/v7/v12/v19/v19b + ma_cross 完整日志在
+  「修前 worktree / 修后 worktree / 真实工作树」三路归一化逐行相同；bugverify 在册探针
+  v1/v2/v4/v6/v9/v11a-d/v17/v18/v20 修前修后逐行相同；cross_matrix cn_option/buyhold/1d
+  MATCH 0.10bp 不变；crypto 1m（top10_cryptospot/swap_1m）、期货 short_hold/realistic、
+  cn_stock realistic/momentum_topn/top10/comprehensive（914 笔级，native 产物 JSON 逐字节相同）
+  的 native 与 bt 收益逐字相同。
+- us/hk 组：cross_matrix 4 用例 + 对账 A/B 10 用例共 14 例 verdict/branch 零变化（MATCH 13 / KNOWN_DIFF 1），
+  native 收益按最低佣金消失同向变化（如 top10_us_stock_1d -1.56%→-0.59%），gap 多数变小；
+  invariant_checker 15/15 通过。
+
+**已知未修（记档，见修复报告）:** ①`DataCenter.get_quotes` 缓存 miss 后直调
+`data_interface.get_quotes`（library/data.py 分钟分支 `<= target_time`、1d +7 天窗）= S2 漏网的
+第五路径（公共 DataInterface API 语义，未动）；②`_execute_trade_sync` 持仓不足缩减分支
+`trade.amount` 未按缩减后数量重算；③adapter 规则表佣金率与 MARKET_CONFIG 口径差（us 0 vs 万 3、
+hk 千一 vs 万 3，属用户口径选择）；④verify.sh：ma_cross 锚过期、v2b/v8/v13a/v13b/v14/v16 探针
+策略未部署到 demo_project（full 档基线即红）；⑤top10_cn_future_1d native 侧同代码连跑成交笔数
+7/8/9 波动（既有非确定性）；⑥cn_stock_1d_realistic / momentum_topn 在仅提交态即 MISMATCH
+（unexplained，修前修后同值）。
+
+**回滚:** 五项均为独立 commit——按需 `git revert <hash>`（单项或多项）；或
+`cp versions/audit-v2-fix-20261212/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件。
+常驻服务（finhack server / dashboard）重启后加载。
+
+---
+
+## strategy-fix-S1S2S3 — 2026-12-12（快照于 `versions/S2S3-deadcode-adj-20261212/`）
+
+策略模块审查修复（审计报告 `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/08-11月04日-18-42/artifacts/strategy-module-audit.md`，
+S1 未复权信号 / S2 无数据代码卡死 / S3 陈旧因子值 / S4 PIT 口径标记 / S5 北交所换码）。
+**基线:** 改前 pytest 533 passed；strategy_matrix 7 策略 native（ma_cross 20 笔 -4.132%、momentum_topn 25 笔
+-0.9679%、cn_stock_1d_realistic 103 笔、comprehensive **900s 超时 FAIL**、cn_fund_test、cn_future、donchian）；
+bugverify all 54 条 VERIFY 行；cross_matrix native ma_cross 18 笔 +2.1788%。
+
+**改了什么:**
+1. **#13 timebased 回退对「无数据代码」的退化**（`finhack/trader/backtest/core/data_center.py`）：
+   data_interface 返回空时原实现对窗口内每个日文件整表 `pd.read_csv`（cn_stock 1m 单文件 95MB/0.51s，
+   月窗口 ≈11s/码）且回退仍空时不留任何痕迹——未上市新股/北交所 920 换码段这类死代码每次查询重来一遍
+   （simple_1m_strategy 1m 回测第 2 天即卡死，RSS 35GB）。新增：`_tb_day_codes` 日文件码集备忘
+   （(路径,mtime,size)→code 集合，有界 LRU 128，只解析 code 列）+ `_tb_candidates` 预检（目标码不在任何
+   日文件 → 跳过整表解析）+ `_tb_record_missing`（回退后仍无数据且窗口完整覆盖整月 → 记入月负缓存，
+   与回写路径同语义；单日/部分窗口不登记）。timebased-only 标的（#13 原用例 cn_option）路径不变。
+2. **策略级信号复权口径**（data_center.py + `trader/backtest/backtest_trader.py`）：
+   `get_klines` 默认 `adj_type='none'` 且无全局兜底，85/161 策略文件的信号算在未复权价上（ma_cross 默认池
+   十年 167 个信号不一致标的日 100% 落在除权后窗口）。新增 `set_signal_adj_type()` + `get_klines_for_strategy()`；
+   backtest_trader 把 `strategy.get_klines/get_kline` 绑到后者——**不带 adj_type 的策略查询继承策略口径，
+   引擎内部撮合/涨跌停/盯市仍直接调 get_klines 永远原始价**（曾试改 get_klines 缺省值，会波及 9+ 处
+   引擎内部不带参调用，已撤回）。默认 'none'，零行为变化。
+3. **策略库**（`demo_project/strategies/`，git 外）：`simple_1m_strategy`（配置默认）选股池由
+   `get_stock_list()[:500]`（代码表按上市时间倒序=「最新上市 500 只」，2024 年 425/500 无数据）改为
+   PIT 在市池+起始年有行情+确定性采样，信号走前复权（`params='{"signal_adj_type":"none"}'` 可回退）；
+   `AITopNStrategy` 与 `rsel_pred/lowpe/rsi` 选股由 `groupby('code').last()` 改为最新截面
+   （`universe_utils.latest_cross_section`，AITopN 留 `selection='last'` 还原旧行为）；
+   `universe_utils` 新增 `filter_data_available` / `latest_cross_section` / `clear_pit_caches`，
+   `listed_filter` 在 list_date 缺失率>5% 时标记 `listed_filter_partial`（cn_fund 87.2%，行为不变只改标签）；
+   13 个策略补显式 `__strategy__` 导出（与原类名扫描回退逐文件核对一致）；3 个文件补 level；README 重生成。
+
+**验证（修复后 vs 基线，除声明项外逐字一致）:** pytest 577 passed / 3 failed——3 失败为兄弟任务 01:34 新建的
+红测 `test_close_today_split.py`（TradeCenter 平今手续费算术，基线时不存在，与本次改动无关；本次新增
+`test_data_center_timebased_fallback.py` 8 例全绿）；PIT 单测 12→16 全绿；ma_cross 原生回测**逐笔成交一致**
+（20 笔 -4.132% 期末 958,679.68）；bugverify 54 行一致；cross_matrix native 一致；rsm 三格 native 笔数一致
+（5/15/24）。声明项：comprehensive_test_strategy **900s 超时 FAIL → PASS**（749 笔；其随机池含死代码，修复后
+日志 170 条码集预检跳过解析）；cn_fund_test 1207→1212 笔属运行间非确定性（未设种子 `random.shuffle`，
+同代码三跑 -12.88%/-8.59%/-15.08%）。实跑：simple_1m_strategy 4 日 1m 由「第 2 天卡死」→ 354s 完成 rc=0；
+AITopN 2021-2023 陈旧预测 293/3330（8.8%）→ 0，累计收益 -57.08% → -48.48%。
+**未尽:** DataInterface 对「全是死码」的查询走 flat parquet 兜底（实测 72s/37.7GB/次，`library/data.py`
+`_load_codebased_klines` 兜底段）——不在本次批准范围，建议同款码集预检；北交所 920 换码别名闸门未达标
+（规则映射唯一率 72.8%<95%），停在评估未接入取数链路。
+**KEEP 判定（观察窗 ≥5 天）:** 1m 回测日志不再出现成片的「读取…数据失败」+ 无 900s 超时的 comprehensive；
+默认策略选股池 100% 有数据；AITopN/rsel 调仓日志无「因子样本不足」激增。
+**ROLLBACK:** `cd /mnt/ssd2/finhack-dev/finhack && cp versions/S2S3-deadcode-adj-20261212/<file>.before <原路径>`
+（data_center.py / backtest_trader.py 两个文件）；策略库侧用各文件内保留的口径参数回退
+（`signal_adj_type=none` / `selection=last`），或恢复 strategies/.versions 快照。常驻服务（dashboard）需重启加载。
+
+---
+
+## storage-cache-fix — 2026-12-11（快照于 `versions/storage-cache-fix-20261211/`）
+
+存储与缓存模块审计修复（审计报告 `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/05-11月04日-18-38/artifacts/storage-cache-audit.md`，
+S1–S9 实证缺陷）：**1m 回测不再看到未来 bar / 请求复权不再静默返回未复权价 / Parquet 缓存中断不再静默丢数据**。
+流程：红测证诊断（修复前 15 红）→ 修复 → 红测全绿 + 全量回归 + 真实数据对拍。
+
+**改了什么:**
+1. **S1 Parquet 缓存「中断恢复」静默丢数据**（`finhack/kline/default/default_kline.py`）：
+   中断不再写 `.recovery` 断点（原「断点续传」只写剩余文件，60 个 code 中断重跑只剩 10 个，
+   且 mtime 变新永不重建）；恢复分支遇旧残留 `.recovery` 改为**全量重建**；重命名前用
+   `iter_batches` 只读校验「行数==累计读取行数且 code 数==成功读取的 CSV 数」，不一致拒绝替换目标；
+   `_verify_parquet` 改取样校验（原为取 10 行样本整表读入数 GB）；`_append_to_parquet` 改
+   `.merge.tmp` + `os.replace` 原子替换（原直接覆写目标，中途失败损坏缓存）。
+2. **S2 1m 快速路径返回未来 bar**（`finhack/trader/backtest/core/data_center.py`）：
+   价格字典/日级缓存/月缓存三条快速路径统一「严格 < 回测时间」口径（bar M 收盘于 M+1，
+   分钟 M 只能看到 ≤M−1 的 bar；键与窗口平移到上一分钟）；删除「首根 K 线」fallback
+   （盘前 09:20 拿到 09:30 bar 的 close 1.671、10:13 拿到当根 1.666 的实证）；撮合
+   `get_minute_prices` 同口径 + `_loaded` 防递归（删 fallback 后防死循环）+ 修掉月缓存缺失时
+   `return {}` 短路（既有缺陷：兜底链路不可达，首次调用永远空手而归）。
+3. **S3 1m 快速路径忽略 adj_type**（同文件）：新增 `_adj_skips_fast_path`——复权请求跳过
+   只存原始价的价格字典/日级缓存（get_quotes 两条快速路径与 get_klines 日级分支四处守卫），
+   落到已按 `@front/@back` 分键的月缓存/DataInterface 复权链路（修复前 back 请求返回
+   11.45 未复权价，真值 220.64）。
+4. **S4 get_klines 不按请求时间过滤**（`finhack/library/data.py`）：入口统一按请求时间
+   精确裁剪（时区归一后与请求同钟面可直接比较，覆盖 timebased/CSV/回退全部路径）；
+   CSV 路径去掉 `normalize()` 整天放宽。修复前 6 分钟窗口返回 14,400 行（crypto 越界 8h54m）。
+   **S4 配套（验证阶段发现并修复的自引入回归）**：`DataCenter.get_klines` 把加载结果原样回写
+   月缓存，而月缓存自愈只按日期粒度判定——S3 守卫 + S4 裁剪叠加后，「1m 复权」窄窗口首查
+   会把回测当日截断在首查时刻写进月缓存，同日更晚的宽窗口查询命中月缓存丢中间 bar
+   （实测 10:13 首查后 11:00 再查只到 10:13，丢 10:14~10:59）。修复：加载窗口右端落在
+   回测当日时扩到当日末尾（月缓存对回测当日始终是完整快照，历史日仍精确裁剪；返回策略前
+   仍由 `_filter_future_data` 截断，无未来函数）。
+5. **S5 Parquet 精度**：写入端（`default_kline.py`）价格列 float64（原 float32，dtype 随
+   code 数漂移且污染撮合/账务）；volume 按市场区分——crypto 保 float64 小数（原取整把
+   BTCUSDT 0.28~0.49 写成 0），整数股数市场仍取整 Int64；读取端（`data.py`）对存量
+   float32 parquet 价格列兜底 `astype('float64')`。**存量 parquet 未重建**——旧文件靠读取端
+   兜底，彻底生效需按年重建（`finhack kline cache market=… freq=… year=… --force`）。
+6. **S6+S8 复权基准与性能**（`data.py::_apply_adjustment`）：首/末因子从本查询已加载的
+   symbol_adj **按日期排序**取（原按文件行序 `iloc[0]`，cn_stock_adj.csv 2000 年前是后补行，
+   788/6178 个 code 后复权价被等比低估 1.1~9 倍）；去掉每标的 2 次重复全表调用（1874 万行
+   copy+isin，实测 0.3s/标的）。
+7. **S7 日历**（`data.py::get_trading_calendar`）：`is_open==1` 过滤移出日期分支——无日期
+   参数不再返回 3,864 个周末；带日期行为不变。
+8. **S9 缓存对象别名**（`data.py::get_klines/get_quotes`）：缓存命中返回 `.copy()`，先完成
+   索引修复与 dtype 优化再入缓存（原 put 原对象后被就地改、命中直接返回缓存对象，调用方
+   就地修改即污染缓存）。
+
+**判定规则:**
+- 红测：`pytest tests/test_storage_cache_fix.py`（17 用例：S1 中断重跑 60 code 不丢 ×2、
+  S2 盘前/当根/撮合/月缓存 ×4、S3 复权 ×1 + 同日窄→宽窗口不截断 ×1、S4 timebased/CSV ×2、
+  S5 crypto+guard ×2、S6 前后复权基准 ×2、S7 日历 ×2、S9 污染 ×1；修复前 15 红 1 绿，
+  月缓存截断回归在仅含 S1–S9 修复的版本上为红）。
+- 回归：全量 `pytest tests -q` 533 passed 全绿（修复前基线 490 passed；增量为本任务红测
+  17 + 并行任务新增用例，无失败）。
+- 真实数据对拍（`work/verify_real_fix.py`，只读，159218.SZ/000001.SZ/600881.SH 真值直读
+  日文件与复权表，12/12）：盘前回落前日收盘、10:13 只见 10:12 bar（1.671）、撮合同值、
+  back=220.64 与 DataInterface 真值一致、S4 裁到 360 行、parquet 价格 float64、
+  日历无周末、40 只复权加载 <10s、缓存不被污染。
+- 边界用例（`work/verify_edge_cases.py`，8/8）：午休/非整分钟回溯、**crypto 00:10 不取当日
+  08:00 未来首根**（审计中仅推断，此处实证）、真实数据同日窄→宽不丢 bar、整天请求不变、
+  日线盘中只见 T−1、策略 API 日历无周末。
+- 写入端（`work/verify_cache_cli.py`，真实 CSV 沙盒，11/11）：crypto volume 小数保留
+  （源 992 行 <0.5，输出 0 行被写成 0）、逐值无损、append、旧 float32 文件 append 回退
+  全量重建、中断后重跑全量。
+- **修复前后回测对照**（隔离项目，修复前包取自 `versions/…/*.before`）：日线
+  `cn_stock_daily_test` 策略输出 **883/883 行逐字一致**；1m `cn_fund_1m_test` 自测通过数
+  相同、ERROR/Traceback 均为 0、WARNING 186→157，成交 504→495 笔（取价由当根 bar 改为
+  上一根已收盘 bar 的连锁结果）。验证报告见
+  `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/05-11月04日-18-38/artifacts/storage-cache-fix-verification.md`。
+- **已知行为差异**：①1m `get_klines` 返回窗口可含前一交易日尾盘段（DataCenter 既有
+  lookback；修复前复权请求误走日级缓存而未显现，back 与 none 行数可不同）；②复权
+  `get_quotes` 改走月缓存慢路径（25 标的 6ms/次 vs 快速路径 0.2ms）；③引擎「智能加速」
+  在无挂单时段跳过 bar 事件，`handle_bar` 调用次数随挂单状态变化（既有机制）。
+- **已知未决**：①存量 Parquet 仍为 float32/Int64 schema，按年 `--force` 重建后才完全符合
+  S5 写入端修复（读取端已兜底 float64；crypto volume 在旧文件里仍是取整值）；②S14（盘前
+  get_klines 返回当日首根，自述含 10~30 分钟前瞻）与 S16（DataInterface.get_quotes 回溯取
+  bar）为审计低危项，本次未动，盘前 get_quotes 现回落到前日收盘（历史价），不再给当日
+  未来 bar；③月池含当月无数据标的时反复「标的覆盖不全」重载为既有问题（S11/S13），未动。
+
+**回滚:** `cp versions/storage-cache-fix-20261211/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件。
+
+---
+
+## exec-fix — 2026-12-11（快照于 `versions/exec-fix-20261211/`）
+
+评审驱动全面修复（评审报告 `~/.loadn-data/workspace/20261022_0204-9ad2/tasks/06-11月04日-18-41/artifacts/dec-review-20261210.md`）：
+M8/M10 实盘链 2 处放行前必修 + M5 训练 1 处关键缺口 + bool 字符串陷阱根治 + 次级 9 项。
+
+**改了什么:**
+1. **超时重发双单风险（实盘，最高优先）**：`query_by_client_order_id` 此前经 `refresh_orders()`
+   走默认缓存读——30s Redis 盲窗内 NOT_FOUND 假阴性，叠加 executor 重发换新幂等键 → 真实双单。
+   现 `refresh_orders(refresh=True)` 强制回源并内置 3 次退避重试（channels.py:815-845）。
+2. **撤单失败静默吞（实盘）**：executor `_classify` 撤单异常/返回 False 静默 pass 后按成功归档，
+   残量继续成交则账实漂移无告警 → 显式 `CANCEL_FAILED` 结局（executor.py:273-293）。
+3. **UNKNOWN 状态误撤**：状态不可知（查单失败兜底）不再当在场单撤掉，改 `TIMEOUT_SUSPECT`
+   人工接管（executor.py:296-303）。
+4. **查单失败 note 误写**：查单对账失败时 note 保留真实原因，不再被误写为「通道无查单能力」
+   （executor.py:258-262）。
+5. **risk_monitor 重启回填**：持久化 halted 后 executor.halt_open 同步恢复（旧：重启后「停止开仓」
+   失效到下一次 check）；`classify` equity≤0 有峰值时判 halt（旧：normal——归零权益反而触发
+   「回撤修复」解除熔断）（risk_monitor.py:59-63,88-100）。
+6. **paper run_id 防撞**：秒级时间戳加微秒+随机后缀，同秒并发不再互撞目录
+   （paper_ledger.py:52-66；显式传 ts 保持确定性）。
+7. **daily 推理口径漂移（训练关键缺口）**：日更推理未回放训练 processors 链（processors 训练的
+   模型特征口径漂移，预测静默劣化）——从 auto_train.config_json 提取并回放（daily.py:150-161,
+   77-96）；同时去掉 fillna(0)（对齐训练保 NaN 语义，P1-B6；sklearn 分支保留 fillna(0) 与
+   SklearnTrainer.pred 一致）。
+8. **bool 字符串陷阱根治（与 64105ff 同族）**：append_args 的 conf/CLI 值经 `_coerce_bool_like`
+   统一转换（仅精确 'true'/'false'，大小写不敏感，其余原样）——实证危害：kline cache 配置
+   append=false 仍走 append 短路，对已存在 parquet 的年份重建静默无效（core.py:94-111,136-141）。
+   akshare 契约测试断言随语义更新（with_adj 'true'→True，_as_bool 本就兼容）。
+9. **recorder JSON 有损转义**：`.replace("'", '"')` 改写内容里的单引号字符（数据有损）→
+   `_json_sql_safe`（ensure_ascii + 单引号转 u0027 转义，json.loads 无损还原，SQL 字面量安全）
+   （recorder.py:27-39 + 四调用点；monitor.py 同步）。
+10. **rolling 落盘验证**：saveFactors 吞错无失败信号 → 落盘后回读抽验，失败置 save_failed
+    （rolling.py:214-225）。
+11. **次级**：monitor lag_days=0 falsy 误伤落 NULL（显式 None 判断）；lookout_days→
+    lookback_days_values 拼写修正（留旧名别名）；daily 裸 except 打日志；evaluate 死代码清理；
+    search va_times 死变量清理 + 共享实例单线程约定注释。
+
+**验证阶段补修（2026-12-11，C1 影响面动态实测）:**
+12. 以 `_coerce_bool_like` 开/关对照跑生产 conf 的 13 组 CLI 命令：**真实被转换的键仅 3 个**
+    （`append`/`force`@kline、`replace`@trainer+trader）；`background` 是 argparse store_true
+    原生 bool（与 C1 无关）；`simulation_mode` 经 merged_config 直读 conf 不经 append_args（安全）。
+    三键下游全扫发现两处 `.lower()` 对真 bool 崩——已修：tushare `_handle_quality_warnings`
+    （CLI `auto=true` 裸写法触发）、default_trader `run()` 的 replace 判断（vendor=default 路径）。
+13. **行为变化须知**：trainer `replace` 旧值 'False' 为 truthy → 缓存命中分支从未生效
+    （每次 `trainer train` 都强制重训）；修复后 conf `replace=false` 按意图生效——**同参数
+    重跑默认命中已有模型跳过训练，需重训显式传 `replace=true`**。
+
+**判定规则:**
+- 新增 31 例：`pytest tests/test_executor_lifecycle.py tests/test_risk_monitor_paper.py tests/test_fix_batch_20261210.py`
+- 全量：**513 passed**（基线 490）；bugverify 8 探针 all 跑通且语义逐项核对（v1 未来函数/
+  v2 跌停拒卖/v3·v3b 5bp/v4 做空准入/v5 限价不成交/v6 除净/v7 盯市差额常数）——
+  append_args 改动触及所有 CLI，探针是行为回归的主防线。
+- 行为兼容：outcome 新值 CANCEL_FAILED/TIMEOUT_SUSPECT 无外部枚举依赖（仅进报告 by_outcome）；
+  akshare `_as_bool` 对真 bool 本就兼容（契约测试断言随语义更新）。
+
+**回滚:** `cp versions/exec-fix-20261211/finhack_*.before 回原路径`（`_` 还原为 `/`），
+删除 NEW_FILES.txt 所列三个测试文件。
+
+---
+
+## nan-rate-guard — 2026-12-14（快照于 `versions/nan-rate-guard-20261214/`）
+
+用户裁决「1 升；2 看率吧，低于 30% 就正常入库，高于 30% 告警后拒绝；3 修复不影响功能的就顺便修了，可能影响功能的就放着」。
+先写测试、在修复前的代码（`14d33c0`）上确认是红的，再改到绿。
+
+**改了什么:**
+1. **时序指标输入里的缺失值按缺失率处理**（B106）。背景：TA-Lib 0.8 起输入里一旦有 NaN，库不再「之后全 NaN」而是给常数——
+   0.8.4 上实测（`close` 第 150 根是 NaN）：`RSI` 从那一根起恒为 50、`ADX` 冻结在最后一个值、`STOCHRSI` 100 → 0、`AD`（volume 缺失）恒为 0，
+   `EMA` / `SMA` / `ATR` / `MFI` 之后全 NaN，`MAXINDEX` / `WILLR` 会恢复；`+inf` 与 NaN 同样处理（`RSI` 同样恒 50，`SMA` 先是 inf 之后 NaN）。
+   指标引擎原来把带缺失的帧原样喂给指标函数，落库的就是这些坏值，50 这种还看不出来。现在 `indicatorEngine.computeIndicator`
+   的时序分支逐只股票、在调用指标函数之前判断：
+
+   | 缺失率（输出区间内「本指标声明的输入列」任一为 NaN / ±inf 的 bar 占比） | 处理 |
+   |---|---|
+   | ≤ 30% | 剔除缺失的 bar 后计算，结果照常入库（那几根不落值；日志 INFO「已剔除后计算」） |
+   | > 30% | 逐只 WARNING「拒绝入库」+ 一组一条汇总 WARNING；这只股票这组指标不算、不写文件，同组其它股票照常 |
+
+   - 门槛 `indicatorEngine.nanRateMax()`：默认 0.30，环境变量 `FINHACK_INDICATOR_NAN_RATE_MAX` 可改（0～1，写得不合法用默认值）。
+   - **看哪些列**（同日生产预检发现并修正）：引擎按「函数体里直接读 `df['列']`」解析输入列，`extend.PPSR` 这类先拼子帧再算的函数
+     解析出来是空的。第一版这时退到「帧里的全部列」，而这条路径走行情接口加载的 8 列帧里有一根不相干的 NaN——PPSR 组 5,639 只
+     全部被「剔除 1 根」、只有 1 根 bar 的新股 920113.BJ 被整只拒绝。现在列的确定顺序（`indicatorEngine._needColumns`）：
+     解析出的输入列 → `@factor_node(inputs=…)` 声明的输入列 → 帧里有的开 / 高 / 低 / 收 / 量；都定不了就不做缺失率判断
+     （`_missingMask` 对空列一律返回「不缺失」，不再把全部列当输入）。
+   - 边界：缺失率只看输出区间（预热段里的缺失不计入，但同样会被剔除）；只看本指标声明的输入列（`RSI` 只用 close，volume 缺失与它无关）；
+     横截面（cs）与整帧对齐（mix）两类指标不在此规则内；没有缺失值时落库的值与原来逐位相同。
+   - 生产实测（只读，`cn_stock` 2026 / 2025 / 2024 / 2015 的 open / high / low / close / volume / amount）：**0 只标的有 NaN / inf**——
+     规则对现有生产数据是空操作，只对以后出现的缺失（停牌补 NaN、别的市场、用户自己的数据）生效。
+2. **文档里的作者机器路径**（审计「只列未改」项，按裁决只修不影响功能的）：
+   - `finhack/trader/backtest/markets/` 下 4 份说明文档（`MULTI_MARKET_SUMMARY.md`、`hk_stock/HK_STOCK_README.md`、
+     `us_stock/QUICK_REFERENCE.md`、`us_stock/README.md`）示例命令与目录树里的绝对路径改成仓库根目录下的相对路径；
+     `examples/demo-project/README.md` 新增——说明它是 2023 年布局的历史快照、与当前版本不兼容不能直接跑、要能跑的项目用
+     `finhack project create` 生成；`tests/test_oob_commit_hygiene.py` 加一条守护：`finhack/**/*.md`、`docs/*.md`、`README.md` 里
+     不再出现作者机器路径。
+   - 放着不动的（可能影响功能，或不是改个路径能解决的）：trainer 五个模块 `__main__` 调试块里的 `sys.path.insert`（作者专用的开发捷径，
+     第二行指向生产项目的 `data/cache`，`runtime.constant` 从那来；这 5 个文件在生产工作树里有别的会话的在途改动）、
+     `work/probe1m_runner.py` 与 `tests/backtest_bugverify/`、`tests/vendor_pipeline/`（要生产行情 / 生产项目才跑得起来的对账工具，路径就是它们的输入）、
+     `tests/test_oob_stop.py` 里作为测试数据的命令行参数、`tests/archive/` 下的旧测试、代码注释里「原来是写死 … 的」这类出处说明、
+     本文件两条历史条目的回滚命令、`versions/*/` 里的 `.before` 快照（本来就得与旧文件逐字节相同）。
+3. **生产环境的 TA-Lib 已升到 0.8.4**（运维动作，不在这次提交的代码里；上一条写的是「生产解释器没有升级」）。生产上其实有**两份**安装：
+   root 身份用环境 site-packages 里的 0.6.7（dc / nightly / dashboard 走这份），woldy 身份被 `~/.local/lib/python3.13/site-packages`
+   里的 0.6.6 遮住（r10 与 r11 看到的是两份不同的安装）——两份都升到 0.8.4，两个身份各算一遍 2,400 列逐位相同。
+   生产项目自己的 `ts_talib.py`（两份）换成仓库模板（APO / PPO 显式 `matype=0`），三份旧布局的 `ta_lib.py` 给 APO / PPO 补了 `matype=0`。
+   升级前后对照（生产解释器，20 只真实股票 × 2,400 列）：1,158 列逐位相同、1,108 列末位噪声（≤ 4.9e-11）、**134 列实质不同，只在
+   MFI / MFI_14_0 / MAXINDEX / MAXINDEX_120_0 / MININDEX / MININDEX_120_0**（清单里没有的 MINMAXINDEX / STOCHRSI 也不同）；
+   不补 `matype=0` 的话 APO / PPO 会各 20 / 20 只实质变化。这 6 条指标在 `cn_stock` 2010～2026 的已落库值是 0.6.x 算的，
+   已按年份全量重算（旧值留在项目的 `data/cache/pre_talib084_backup/`）；其余约 50 个函数只有末位差，不重算，当年文件由 nightly 照常重写。
+
+**判定规则:**
+- 新增测试：`tests/test_oob_nan_rate_guard.py` 17 例（库确实给常数 1、无缺失逐位不变 1、低缺失率 4、高缺失率 6、辅助函数 2、
+  解析不出输入列时的三级回退 3）、`tests/test_oob_commit_hygiene.py` 文档守护 1 例。
+- **修复前是红的**（未改的 `14d33c0`）：NaN 规则 15 / 17 红（另外 2 例是对照：库确实给常数、无缺失时行为不变），文档守护红；
+  三级回退那 3 例在第一版修复（`acfc162`）上也是红的。
+- 全量：本条目四个提交点的干净导出，Python 3.13 全量 1021 / 1022 / 1022 / **1025**；最终提交三版本各 **1025 passed / 0 failed**
+  （基线 `14d33c0`：1007 / 1007 / 1007；串行）。
+- 生产预检：以调度器同样的方式把当晚 `daily_indicators` 的计算那一步在当年区间上跑一遍（`cn_stock` 三个清单 + `us_stock`）。
+  第一次跑（第一版规则）暴露了上面「看哪些列」的问题（PPSR 组 5,639 只剔除 1 根、920113.BJ 被拒）；修正后把这一组重算一遍，
+  0 条「已剔除」、0 条「拒绝入库」；数字见本轮报告。
+
+**回滚:** `cp versions/nan-rate-guard-20261214/*.before 回原路径`（文件名里的 `_` 对应原路径里的 `/`），删除 `NEW_FILES.txt` 所列文件。
+只回滚规则、保留文档修订：只拷 `finhack_factor_default_indicatorEngine.py.before`——回滚后带缺失值的输入恢复成「直接喂给库」。
+生产解释器的 TA-Lib 回退到 0.6.x：`pip install --no-deps TA-Lib==0.6.7`（0.6.7 / 0.6.6 的 wheel 与安装文件整包备份在
+`/root/finhack_backup/talib-0.6.7-20261214/`、`talib-0.6.6-20261214/`），并把 6 条指标的历史值从 `data/cache/pre_talib084_backup/` 挪回。
+
+---
+
+## talib-pin-mysql-select-one — 2026-12-14（快照于 `versions/talib-pin-mysql-select-one-20261214/`）
+
+用户裁决「TA-Lib 用新版并充分测试；修 B105 并充分测试；查提交里不该提交的内容；查示例配置全不全」。
+每个问题先写测试、在修复前的代码上确认是红的，再改到绿。
+
+**改了什么:**
+1. **TA-Lib 钉到 `0.8.4`**（B104）：`requirements.in` / `requirements.txt` 从区间 `>=0.6.6` 改成精确版本（PyPI 预编译 wheel，自带 C 库，
+   cp310～cp315 的 Linux / macOS / Windows 包齐全）。钉之前把生产的 0.6.7（C 库 0.6.4）与 0.8.4（C 库 0.8.4）逐函数、按模板的写法
+   各算了一遍真实行情（20 只 × 3 年）与 36 种病态输入，**不逐位一致**，差异分三类：
+   - 库默认值变了 3 处：`APO` / `PPO` 的 `matype` 从 SMA(0) 变成 EMA(1)，`BBANDS` 的周期从 5 变成 20。模板 `ts_talib.py` 的 APO / PPO
+     原来不传 matype——换成新版就会从 SMA 变成 EMA，现在显式写 `matype=_n(p, 3, 0)`（名字里第四个参数可指定别的）；BBANDS 本来就显式传周期。
+   - 算法层面不同（真实行情上会出现）：`MFI` 的取值（最大差 8.7 / 100）；`MAXINDEX` / `MININDEX` / `MINMAXINDEX` 在窗口里最高 / 最低价
+     出现多次时取后出现的那一次（旧版取先出现的）；`STOCHRSI` 在 RSI 一段恒定（%K 分母为 0）的那一根给 0（旧版 100）；全平输入上的 `RSI`
+     给 50（旧版 0）。这些指标生产清单里都有。
+   - 浮点末位差：其余约 50 个函数相对整段量级 ≤ 1e-10；K 线形态、AROON、数学函数等逐位相同。另有 92 个新增函数，模板没用到。
+   - NaN / inf：旧版遇到之后 RSI / ADX / CMO / BETA / CORREL / MFI / DI / STOCHRSI / WMA 从那一根起全部 NaN；新版 RSI 恒为 50、
+     CMO / STOCHRSI 恒为 0（像正常值其实不是）、EMA / MACD / MFI 之后全 NaN、ADX / ATR / BETA / CORREL 窗口过后恢复（记 B106，
+     喂给指标的行情不能带 NaN；生产 2024 年矩阵 5,439 只里没有 NaN 空档和 ≥10 天的平盘）。
+   - 旧版 0.6.7 在这轮扫描输入下进程退出时 glibc 报堆损坏（`free(): invalid next size` / `corrupted size vs. prev_size`，Python 接不住；
+   `nan` / `inf` / `flat` 场景单独跑也崩），新版同样输入退出码 0（记 B112）。
+   - **生产解释器没有升级**（按事先约定：不逐位一致就不动），仍在 0.6.7；升级与否待定，升级时生产项目自己的 `indicators/*/ts_talib.py`
+     里的 APO / PPO 也要补 `matype=0`，MFI / MAXINDEX 族 / STOCHRSI 的历史值会变。
+2. **MySQL 适配器的 `select_one` 返回一行字典**（B105）：原来返回一行 DataFrame，`finhack check` 的 default_check、`db_analyzer` 的
+   DatabaseAnalyzer 都按字典用（`result.get('cnt')` / `result['count']`），采集库配成 MySQL 时记录数 / 日期范围静默取不到。现在返回 dict，
+   没有行返回 None，出错记 ERROR 返回 None（与 SQLite / DuckDB 适配器一致），只取第一行不把整个结果集读进内存，用完关连接。
+   顺带：`select` 返回列表（原来是元组）；`select_to_df` 没有行时也带回列名；`table_exists` 只看 db.conf 里配置的那个库
+   （原来不带 table_schema 条件，别的库里有同名表也算存在）。
+3. **`finhack check` 的数据库一节三种采集库后端都能用**（B107）：原来只认 SQLite 文件（读 `path`、`os.path.exists`、`sqlite3.connect`、
+   `sqlite_master`、`PRAGMA table_info`），采集库配成 MySQL / DuckDB 时直接报「数据库连接失败」、表清单为空。现在按 db.conf 的 `type` 分流：
+   MySQL 用框架的 DB 接口 `SELECT 1` 探活；DuckDB 的库文件不存在按「不存在」报（存在才连，不把文件建出来）；表清单各走对应后端的 SQL；
+   列名走新增的 `DB.get_table_columns`（三个适配器各自实现）。另：没采 `astock_price_daily` / `astock_price_daily_basic` 时不再每次体检
+   留两条 `no such table` 的 ERROR（B111）。
+4. **提交内容卫生**（审计 main 全树后修会被别人机器执行到或拷进别人项目里的）：`finhack/trader/lean/lean_bridge.py`、`lean_trader.py`
+   不再写死作者机器上的目录（LEAN 源码位置取 `FINHACK_LEAN_SRC`，否则 `~/Lean`，找不到给中文指引；行情取当前项目的 `data/`；dotnet 取
+   `DOTNET_ROOT` 或 `~/.dotnet`）；模板 `data/cache/` 下被跟踪的 3 个运行时生成文件（`runtime.py`、`runtime/constant.py`、
+   `runtime/global_var.py`，里面是作者机器的路径）删除——`constant.py` / `global_var.py` 首条命令本来就会按 `constant.conf` 重新生成；
+   框架内置 dashboard 的三条调度任务模板改成不含作者机器路径的通用命令；`script/package.sh` 末尾调试残留的一行删除；模板
+   `testmodule/default/default_testmodule.py` 里的写死路径改用 `DATA_DIR` / `PREDS_DIR`，并让它真的读自己那两个演示键。
+   审计结论：全历史 2,655 个 blob 里生产真值（tushare token / db 口令 / 调度器 api_token）0 次命中；密钥形态去掉 dashboard 第三方静态文件后
+   11 处全是代码字面量或占位值。仍带作者路径、只列不改的：`examples/demo-project/`（2023 布局的旧示例）、`work/probe1m_runner.py`、
+   `tests/backtest_bugverify/` 与 `tests/vendor_pipeline/`（需要生产行情才跑得起来的对账工具）、trainer 五个模块 `__main__` 调试块里的
+   `sys.path.insert`、几份 README 类文档里的示例路径。
+5. **示例配置补全**：模板 `args.conf` 原来有 29 个代码在读却完全没提的键、2 个死键、1 个死段。补了 `[kline]`（market / freq / year /
+   force / append）与 `[collector-tushare]`（fix 的 auto / start_date / end_date）两段，akshare 段补 limit / backfill / overwrite / output / db /
+   retry_waits / max_consecutive_failures，factor 补 codes / process_num / stock300 / stock25，trainer 补 freq / market / matrix_list / vector_list，
+   trader 补 freq / universe / slip_value / channel / paper_match / match_mode / run_id，server 补 host；每个段开头写明对应的命令。
+   去掉死键 `globalarg`、`features` 与没有对应命令行模块的 `[backtest]` 段（回测参数在 `[trader]`）。
+6. **文档**：README 去掉「new 分支是主线」的说明、克隆命令不再带 `-b new`（main 已指向原 new 的内容，旧主线在标签 `legacy-main-20250402`），
+   TA-Lib 说明写明版本并新增常见问题「技术指标的值和以前或别的软件对不上」；`docs/数据库与存储.md` 补 `DB.get_table_columns` 与 MySQL 的
+   `select_one`；CI 只在 push 到 main 时触发。
+
+**判定规则:**
+- 新增测试 5 个文件 57 例：`test_mysql_adapter_select_one.py` 18（假连接 8 + DatabaseAnalyzer 2 + 真 MySQL 8，容器不可达则 skip）、
+  `test_finhack_check_backends.py` 14（SQLite / DuckDB / MySQL 各 4 + DuckDB 不建文件 + MySQL 只看本库）、`test_talib_pin_and_template.py` 12、
+  `test_oob_commit_hygiene.py` 9、`test_template_config_coverage.py` 4；`test_fresh_env.py` 的钉版本守护改为「没有区间依赖」，
+  `test_ci_workflow.py` 的触发分支改为 main，`test_oob_template_indicator_library.py` 的 APO 参照值显式 `matype=0` 并补 PPO / EMA 口径。
+- **修复前是红的**：未改的 `f06219a` 上 B105 文件 18 / 18、finhack check 后端 10 / 14、提交卫生 8 / 9、配置覆盖 4 / 4 红。
+- 真库端到端：三个后端各新建项目、把 `[tushare]` 指过去、写入同样三张表，`finhack check target=data` 全部 rc=0、日志 0 条 ERROR、
+  输出去掉路径后逐行相同；`select_one` 同一条 `SELECT COUNT(*)`：SQLite 0.12 毫秒、DuckDB 8.8 毫秒、MySQL 0.96 毫秒（本机测试容器）。
+- 全量：最终提交的干净导出，Python 3.11 / 3.12 / 3.13 各 **1007 passed / 0 failed**（基线 `f06219a`：950 / 950 / 950）；
+  本条目的 6 个提交点 3.13 全量 962 / 980 / 994 / 1003 / 1007 / 1007 全绿（串行）。
+- 净室：三版本全新 venv 按新锁文件安装 rc=0、`pip check` 无冲突，装到 TA-Lib 0.8.4 / duckdb 1.3.2 / QuantStats 0.0.76 / yfinance 0.2.65；
+  端到端（3.13）project create → factor init 1.3 秒 → alpha101 4.9 秒 → 训练 4.8 秒 → 回测 103 秒 → 模拟盘 0.6 秒 → Web 五路径 200，
+  回测绩效行与 12-14 凌晨的基线逐字相同（总收益 0.0482%、基准 7.55%、跟踪误差 16.29%）。
+- TA-Lib 差分的脚本与结果：`work/r11_talib_diff.py`（函数级 12,320 条共有记录）、`work/r11_talib_wrappers.py`（模板写法级 2,400 列：
+  1,118 逐位相同、1,108 末位噪声、174 实质不同）、`work/r11_talib_api.py`（API 面）。
+
+**回滚:** `cp versions/talib-pin-mysql-select-one-20261214/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件，`pip install -e .` 重装一次
+（会装回 `ta-lib>=0.6.6` 区间解析到的版本）。
+
+---
+
+## default-db-sqlite-adapter — 2026-12-14（快照于 `versions/default-db-sqlite-adapter-20261214/`）
+
+新项目的默认采集库从 DuckDB 改回 SQLite，DuckDB 适配器重写写入与查询路径，`DB.delete` 的失败语义补齐，
+锁文件里手工追加的依赖钉到与生产一致的版本；README 与文档按本轮净室实测重写。
+来源：2026-12-13 的 DuckDB 与 SQLite 对比实测（新项目默认库上一批全市场日线要 30～46 秒，tushare 全量采集走不通），
+用户裁决「全部修」。每个问题先写测试、在修复前的代码上确认是红的，再改到绿。
+
+**改了什么:**
+1. **DuckDB 适配器**（`999cf35`）：写入改成「注册视图 + INSERT … SELECT」整批一个事务（先删再写一批 5,370 行 30.6 秒 → 0.09 秒；
+   列类型按数据 float64 → DOUBLE、int64 → BIGINT，缺失写 NULL，不动调用方的 DataFrame，失败整批回滚，返回写入行数）；
+   `select` / `select_to_list` 一次 execute（5,370 行 4.95 秒 → 0.02 秒）；ISNULL 按括号配对改写（原来是字符串替换，
+   单参语义反转、带 IN (…) 时括号不配对）；`select_one` 返回 dict / None；库文件被别的进程占用时快速重试 1 秒后抛
+   `DuckDBLockConflictError`（原来被 dbMonitor 当可重试错误拖 31 秒后给空结果）。
+2. **失败语义**（`c73cd13`）：三个适配器的 `exec_sql` 成功返回 True、`delete` 据此返回真假，`DB.delete` 按返回值判断——
+   原来 SQL 出错时也返回 True（`DELETE FROM` 不存在的表、列名写错），「先删当天再追加」的采集器会带着旧数据追加；
+   「要删的表不存在」算成功（空库首采）；dbMonitor 记下被咽掉的异常、「已存在」只认 already exists / duplicate / unique
+   constraint（原来「does not exist」也被当成已存在咽掉）；SQLite `select_to_df` 不丢同名列。
+3. **默认库 / 迁移 / 钉版本 / 指引**（`ebcd518`）：模板 `db.conf` 的 `[tushare]` → `type=sqlite`、
+   `path=data/db/tushare.sqlite`；`script/migrate_duckdb_to_sqlite.py` 把已建的 DuckDB 库迁回 SQLite（旧库只读、逐表核对、
+   改配置前备份）；`duckdb==1.3.2`、`QuantStats==0.0.76`、`yfinance==0.2.65` 钉到与生产一致（锁文件里 4 个手工追加、
+   没走 pip-compile 的条目，`ta-lib>=0.6.6` 留待定）；`project create` 的指引与 `finhack -h` 补上免费数据源路径和
+   tushare 全量的量级说明（B90 / B91）。
+4. **文档**：README 重写（环境要求、安装、十分钟跑通全流程、命令一览、数据库、项目结构、文档索引、常见问题）；
+   新增 `docs/数据库与存储.md`；`docs/数据源接入规范.md` 更正默认库的说法。
+
+**判定规则:**
+- 新增测试 99 例（`test_duckdb_adapter_native_write` 22、`test_duckdb_adapter_query` 36、`test_db_adapter_failure_semantics` 23、
+  `test_duckdb_lock_conflict` 5（真实子进程持锁）、`test_migrate_duckdb_to_sqlite` 11（真实命令行）、`test_fresh_env` +2）；
+  **修复前是红的**：未改的 `9fe2b7c` 上四个适配器测试文件 86 例里 67 失败 + 2 错误。
+- 全量：`ebcd518` 干净导出，Python 3.11 / 3.12 / 3.13 各 950 passed / 0 failed（基线 `9fe2b7c`：851 / 778 / 778）。
+- 净室：三个版本全新 venv 按 README 安装，`pip install -e .` / `.[akshare]` / `.[dev]` 全部 rc=0，`pip check` 无冲突，
+  装到 duckdb 1.3.2 / QuantStats 0.0.76 / yfinance 0.2.65；按 README 新建的项目默认库是 SQLite，写一批 / 先删再写 /
+  建索引 / 点查全部正确。
+- **已知未决**：DuckDB「采集在写时别的进程读不了」是引擎固有的（靠默认库改 SQLite 规避）；DuckDB 文件只增不减
+  （B101，文档说明）；采集全败熔断后命令仍 rc=0（B89，依赖生产脚本语义）；`ta-lib` 钉哪个版本（生产 0.6.6 手工编译，
+  新用户 0.8.4 自带 C 库）。
+
+**回滚:** `cp versions/default-db-sqlite-adapter-20261214/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件，
+`pip install -e .` 重装一次；`finhack/core/core.py.before` 若工作树里还有别的会话的在途改动，只还原本快照涉及的两段。
+
+---
+
+## datasource-contract — 2026-12-10（快照于 `versions/datasource-contract-20261210/`）
+
+数据源接入规范：让任何行情（内置采集器 / 自写适配器 / 已有文件 / 自己写库 / DataCenter）落成同一套文件、
+走同一套后续流程；并以 **akshare 作为首个无需 token 的免费源**打通「免费源 → 因子 → 回测」。
+规范正文见 `docs/数据源接入规范.md`。
+
+**改了什么:**
+1. **文件契约 + 校验器**（新 `finhack/library/datasource_schema.py`）：四类文件的列/路径常量；
+   **逐市场实测**的单位口径表（A 股日线「手/千元」、分钟线「股/元」等）；日线刻法表（与 tushare 导出器
+   格式表逐字对照，有单测守漂移）；`validate_kline/list/adj/calendar`；量级自检（口径错位告警）。
+2. **落盘基类**（`finhack/collector/baseCollector.py`，原为空占位）：`write_kline/list/adj/calendar`——
+   校验 → canonical 口径换算 → 时区/刻法归一 → 原子写 → 与存量合并（新优先、重跑无重复行）→ 1m 单源同步
+   merged → 失效旧 parquet → `build_cache()` 重建；`write_db()` 写项目库（canonical 自动换算成 tushare 口径，
+   幂等按「票×交易日」精确删旧）。
+3. **akshare 采集器**（新 `finhack/collector/akshare/`）+ `setup.py` 可选依赖 `.[akshare] / .[yfinance] /
+   .[baostock] / .[datasources]`（钉 `pandas<3, numpy<3`：这些库依赖无上限，空环境会把 pandas 拉到 3.x）。
+   成交量单位运行时自检；断点为区间语义（头部回补需 `backfill=true`）；单请求退避重试；已有 ≥1000 只
+   该市场数据的项目默认拒跑（`overwrite=true` 放行）；`output=db` 写库模式。模板 `args.conf` 加
+   `[collector-akshare]` 段。
+4. **修复：命令行裸写法 `vendor=x` 时专属配置段静默失效**（`finhack/core/core.py`）：裸写法被
+   `split_bare_kv` 摘走，预解析 `args.vendor=None` → 按 default 选段，`[module-vendor]` 读不到。
+   实证危害：`finhack trader run vendor=qmt` 拿的是 `[trader]` 的回测初始资金 100 万而非 `[trader-qmt]` 的 1 万。
+5. 示例 `examples/write_db_from_free_source.py`；`docs/数据格式.md` 更正复权因子日期列名（`trade_date` → `date`）；
+   README「数据采集」改为三条路 + 无 token 五分钟跑通。
+
+**判定规则:**
+- 契约与基类：`pytest tests/test_datasource_schema.py tests/test_base_collector.py tests/test_datasource_e2e.py`
+  （三条读取策略、前后复权、日历、增量重建）；写库往返 `tests/test_datasource_db_e2e.py`（写库→导出 与 直接写文件 逐值一致）。
+- 采集器：`tests/test_collector_akshare.py`（全程 mock）；对生产 tushare 库只读比对——000001.SZ 28/28 日
+  OHLC/成交量/成交额一致；北交所 92x 可取。
+- 回归基线：全量 482 passed（基线 282）。
+- **已知未决**：akshare 复权因子相对 tushare 有约 1.8% 的月内漂移，原因未查清，复权因子勿跨源混用
+  （复权只用比值，自洽）。alpha101 有 21 个公式因引擎既有求值缺陷恒失败（与本次无关）。
+
+**回滚:** `cp versions/datasource-contract-20261210/*.before 回原路径`，删除 `NEW_FILES.txt` 所列文件。
+
+---
+
+## M10-execution-link — 2026-11-04（快照于 `versions/M10-execution-link-20261104/`）
+
+M10 体系链路与风控：finhack↔unitrader「研究→执行」自动化闭环（m10-signal-risk-plan.md
+T1/T2/T4/T5；T3/T6/T7/T8 在 unitrader 仓与 finhack-dc，见各仓变更记录）。
+
+**改了什么:**
+1. **T1 通道强化**（channels.py UnitraderHTTPChannel）：
+   - 重试分类——连接失败指数退避重试（默认 3 次）；读超时【不重试】抛
+     `OrderTimeoutError`（状态未知，盲重发=重复订单风险，交执行器查单对账）；
+     5xx 重试 1 次；4xx 不重试（风控 422 解析 `risk_code` 抛 `RiskLimitRejected`）。
+   - 自动幂等键 `{prefix}-{YYYYMMDD}-{seq:04d}`；本地订单簿 `self.orders`
+     （client_order_id → 回执）；`refresh_orders/get_trades/query_by_client_order_id/
+     get_risk_config`（限额镜像，执行器预校验双保险）；`on_bar_price` 回放兼容。
+2. **T2 目标持仓执行器**（新 `trader/unitrader/executor.py`）：
+   `ReconcileExecutor.reconcile(target, prices)`——目标持仓 diff（先卖后买；
+   卖出受 available/T+1 约束）+ 五类失败路径状态机（UNREACHABLE 中止本轮 /
+   TIMEOUT 查单对议→NOT_FOUND 安全重发一次 / RISK_REJECTED 跳过标的 /
+   PARTIAL 超时撤单残量下轮收敛 / ERROR 继续）；`halt_open` 熔断拒开仓守卫。
+   验收：`test/m10/test_executor_failpaths.py` 7/7（五类注入+T+1+先卖后买+预校验）。
+3. **T4 三态联调载体**：host `get_factors` 实装（DataInterface 读因子库，AITopN
+   可用）；`build_result` 适配 http 通道（refresh_orders 回填+get_trades）；
+   `reconcile_positions` 高层 API 入 vendor_common 绑定白名单（native 缺号进
+   capability_gaps，策略 getattr 探测走逐单 fallback——通道无关）；M10TopN
+   联调策略（demo_project/strategies/cn_stock/M10TopN.py，加策略文件属仓内惯例）；
+   `test/m10/tri_state_compare.py` 三态对比脚本。
+4. **T5 回撤熔断**（新 `trader/unitrader/risk_monitor.py`）：
+   `DrawdownCircuitBreaker` 三级（warn 5%/reduce 8% 自动减仓 50%/halt 10% 停止
+   开仓，阈值可配）+ 峰值跨进程持久化 + reset。减仓走执行器（天然过 T+1/限额——
+   熔断不制造废单风暴）。演练：`test/m10/test_circuit_breaker.py` 2/2。
+
+**为什么做:** 三体系联邦最大缺口——研究产出与执行系统之间无自动化通道
+（m10-signal-risk-plan.md 背景）；「顺序即安全」：先事前限额（unitrader 侧 T3，
+先行上线）再自动下单。
+
+**基线:** unitrader_results M10TopN 三态（native 121 笔 -7.90% / paper 155 单
+-13.89% / demo-http 30 单 10 交易日（跑参 2026-02-02~02-13）+0.45% 全确定
+结局）——2026-11-04 实测（更正：原记 12 交易日有误；+0.45% 以本条当时记录
+为准，原始 tri_state_report.json 已被后续重跑覆盖）。
+
+**冒烟:** 单测 7/7+2/2+13/13（unitrader 仓）；paper 态 155 单 all_settled；
+demo 态 30 单（REJECTED 4/CANCELLED 24/NEW 2，随机撮合语义下残量收敛）；
+demo 适配器 generate_orders 自造单已关（曾污染联调资金——server_restart 日志）。
+
+**KEEP 判定（观察窗 5 个交易日 ~11-11）:**
+- tri_state 每日联调零人工（M10TopN 三态 5 交易日）；
+- m10_reconcile（finhack-dc scheduler 19:50）差异样本全部可归因；
+- 契约断言 test/m10/contract_assert.py 连续绿（version=1.1.0 四项）。
+
+**ROLLBACK:** `cp versions/M10-execution-link-20261104/{channels,host,base}.py.before <原路径>`；
+executor.py/risk_monitor.py 为新增文件直接 rm；策略文件独立无依赖；
+unitrader 侧（risk/ 目录 + http_server/server 改动）按该仓 git diff 回滚。
+
+**结果（回填）:** 冒烟全过；三态链路贯通。5 交易日连续验收由 scheduler 自动进行。
+
+---
+
+## P0-quickwins — 2026-11-01（快照于 `versions/P0-quickwins-20261101/`）
+
+统一引擎方案 Phase 0 六项快赢（互不依赖、不动架构）。逐项实施，结果回填见各条。
+
+**改了什么:** 见下方 0.1-0.6 分项
+**为什么做:** 统一方案 Phase 0（v2 文档 §4）；六项均有独立事故/实锤背书
+**基线:** indicators v2 链三段 rc=0（10-30）；shadowfix 38 因子 rc=0（10-30 03:16）；
+indicators 链单次全量日志 4.8GB（33.4M 行 DEBUG）；890 条「未知指标类型: extend」ERROR
+随 rc=0 收链；`/api/factor/create` 无任何质量门（常数因子可直接入库，min/max 撞名事故
+alpha191_041≈-0.493 即此类）；dashboard 进程内重任务与 scheduler 链无跨进程互斥。
+
+### 0.1 alphaEngine status 契约兑现
+**What:** computeAlpha 三个 return 点补 `status` 键：成功 `ok` / 全区间空 `empty` /
+异常 `error`（附 `error` 摘要与 traceback 首行）。L1388 注释承诺的契约自此兑现，
+消费方（如 rebuild_shadowfix_calc.py 的 `r.get('status')!='error'` 分类）不再恒空。
+**改:** finhack/factor/default/alphaEngine.py（3 处 return）
+
+### 0.2 日志级别环境变量化
+**What:** log.py 读 `FINHACK_LOG_LEVEL`（未设=DEBUG 保持原行为零变化）；设为
+INFO/WARNING 即掐掉引擎海量 DEBUG。finhack-dc.service 加 `Environment=FINHACK_LOG_LEVEL=INFO`
+——所有 scheduler 子任务（update_all/daily_indicators/factors_full_rebuild）stderr→tasks/*.log
+全部瘦身。dashboard 暂保持 DEBUG（排障需要，日志量未成灾）。
+**改:** finhack/library/log.py + /etc/systemd/system/finhack-dc.service
+
+### 0.3 extend 8 指标修复（us_stock 链）
+**What:** ①indicatorEngine 模块类型分派：`extend` 归入 `ts`（与 basics 特判同款）——
+修「未知指标类型: extend」；②extend.py（_common 与 cn_stock 两份副本）上古 pandas API
+现代化（pd.ewma/pd.rolling_sum/pd.rolling_mean/get_value/.ix/Volume 大写）+ EOM 函数
+len(p) 参数 bug 修复 + STO 重复定义保留 SMA 版 + 死代码清理。产出列名 EMO/PPSR/PPR*/PPS*
+**保持不变**（名单与已入库 pkl 兼容）。
+**改:** finhack/factor/default/indicatorEngine.py + indicators/{_common,cn_stock}/x1d/extend.py
+
+### 0.5 常数因子检测门
+**What:** `/api/factor/create` 的 _trial_calc 后置检查：试算结果全 NaN 或 nunique<=1
+或 std<1e-12 → 拒绝入库（400 带原因）。拦截「标量广播/真常数」类公式事故
+（sum 撞 builtins 产全列和、min/max 撞名退化）。语义错配类（有方差但语义错）不在
+本门范围——留给 Phase 1 算子注册表。
+**改:** finhack/server/default/api.py（_trial_calc）
+
+### 0.4 dashboard 重任务跨进程互斥（flock 收编）
+**What:** update_all.sh 已有 flock 单实例锁；本轮将 monthly_factors_rebuild.sh、
+daily_indicators.sh 加入同一锁文件，dashboard 的三个写库入口
+（/run/compute_factors、/run/recompute_factor、/factor/create 异步入库段）用
+fcntl 非阻塞抢同一锁，抢不到返回 409「数据链运行中」。双保险于 scheduler 组锁
+（组锁管 scheduler 内部互斥，flock 管跨体系——dashboard 手动触发 vs 凌晨链）。
+**改:** finhack/server/default/api.py + finhack-dc/{monthly_factors_rebuild,daily_indicators}.sh
+
+### 0.6 本协议落地
+**What:** versions/ + CHANGELOG.md 建立；P0 起所有引擎行为性改动入册。
+
+**冒烟:** 各分项后附
+**KEEP 判定（观察窗 ≥5 天，~11-06 评）:**
+- 0.1: 任一失败因子在批量结果中可见 status='error'（下次批量跑日志/结果抽查）；
+- 0.2: daily_indicators 次日 tasks/daily_indicators.log < 200MB（对照历史 GB 级）；
+- 0.3: us_stock extend 8 指标补算落盘（EMO_0/PPSR_0/PPR1-3_0/PPS1-3_0 pkl 出现），
+  「未知指标类型」ERROR 归零；
+- 0.5: 构造常数公式 POST /factor/create 被 400 拒绝（带 std/nunique 原因）；
+- 0.4: 链运行期间 POST /run/compute_factors 返回 409。
+**ROLLBACK:** `cd /data/ssd2/finhack-dev/finhack && cp versions/P0-quickwins-20261101/<file>.before <原路径>`（逐文件），systemd 改动用快照 service 文件回贴 + daemon-reload + restart 对应服务。
+
+**冒烟（2026-11-01 03:29-03:31 实测，全过）:**
+- 0.5: 常数公式 `($close*0)`、`($close/($open-$open))` POST /factor/create → 400
+  （nunique=1/std=0 原因返回，拒绝发生在追加清单前，无副作用）；alpha191 首式正常过门
+  （初版 inf 门误拦偶发除零 → 已改 >5% 比例判定，修复后过）。
+- 0.4: 外部持有 flock 时 /run/compute_factors、/run/recompute_factor 均 409（含持有者信息）；
+  无锁时 recompute_factor 受理 → 任务 done（shape 92405）→ 锁正确释放（flock -n 探测通过）。
+- 0.3: 函数级 39 项断言过（PPSR 序关系/EMO 预热位/数值复算/DONCH 与 rolling(20) 对照一致）；
+  引擎级 save=False 按 (module,function) 分组验证：PPSR 组 7/7 + EMO 组 1/1 命中，624 行全有效，
+  「未知指标类型」不再出现。
+- 0.2: 默认无环境变量 DEBUG 可见（原行为保持）；FINHACK_LOG_LEVEL=INFO 时 DEBUG 被掐；
+  dc 服务 Environment 注入后 scheduler 正常（active，任务清单可查）。
+- 0.1: py_compile 过；运行时验证并入 KEEP 判定窗（需真实批量跑触发 error 路径）。
+- 副作用说明：冒烟对 alpha191_001 重算 20250101-20250131（幂等覆盖写，同公式同值）。
+
+**结果（回填）:** 冒烟 ALL PASS；KEEP 判定窗至 ~11-06（0.2/0.3 明晨 daily_indicators 后即可初判）
+
+---
+
+## P1-node-registry — 2026-11-01（快照于 `versions/P1-node-registry-20261101/`）
+
+统一方案 Phase 1：节点契约与注册表（影子模式，不改任何引擎执行路径）。
+
+**改了什么:**
+1. 新增 `finhack/factor/default/nodeRegistry.py`：factor_node 装饰器（返回原函数，构造级零行为）+
+   表达式节点（$col 依赖/67 算子白名单/formula_hash 稳定身份/cache_key 雏形）+ OPERATOR_LIB_SEMVER='1.1.0' +
+   对拍（声明 vs 生产正则逐指标比对）+ 反查（已声明但名单未收录）。
+2. 指标模块声明：ts_talib 94/94（生成器 85 + 多产出手工 9）、extend 13、basics 2（_common 与
+   cn_stock 双副本同步）。virtual 基础字段豁免集（防 P2-e 误配）。
+
+**为什么做:** 方案 v2 §4.2——正则猜源码的依赖图不可靠（本轮实证五类缺陷，见下），声明制
+为 Phase 2 统一 DAG 的地基；影子模式零风险落地。
+
+**本轮实证发现（对拍产出，全部带复现脚本）:**
+- **P2-d（新）**: 函数内中途 return 触发 indicatorEngine L414-416 清空 indicator_code/return_fileds
+  → PPSR 族 7 指标依赖列丢失（ref=[]）。P0-0.3 能算通纯因引用列恰全在基础字段。
+- **P2-e（新）**: `split('=')[0]` 被 kwarg 污染——`pd.Series(..., name='SO%k')` 行的 name= 使
+  df['high'] 被误判为赋值 → high_0 生产者张冠李戴成 STO、引用列反记成产出列（repro_high0_regex.py）。
+- **澄清**: SMA 依赖 TEMA 是源码真设计（close→TEMA→SMA→T3 链），正则 ref=['TEMA'] 正确——
+  前轮分析误判为缺陷 a，撤回。
+- AROON 产出列 ARRONUP 系源码 typo 且已传染名单（ARRONUP_0 两市场收录）——保持兼容不改名。
+- **10 对 alpha191/101 完全重复公式**（alpha191_007==alpha101_011 等，formula_hash 实锤）——
+  冗余计算/存储，处置另行（候选：alpha101 侧标记 deprecated）。
+- **12 个 join 型函数可用但名单从未收录**（STO/MassI/Vortex/KST/TSI/ACCDIST/FORCE/COPP/KELCH/
+  STOK/DONCH/EOM 函数族）——缺陷 b 的量化。
+- T3 组单组调用失败=既有数据问题（us 因子库无 2025 年+kline 读取走 csv 而 us 实为 parquet），
+  与声明无关（v2 全链上下文 T3 曾成功；零行为验证 SMA 链通过为证）。
+
+**基线（对拍）:** cn 203 指标显式声明 178（88%）/正则兜底 25（mix 型 DB 外部源）；us 171 中
+162（95%）/9。剩余 diff 全为显式豁免：inputs_mismatch 7=PPSR 族（缺陷 d，声明为正确方）、
+mix_external 16+1、declared_not_in_list 1 条（12 函数）。alpha 292 全量入册（cn）。
+
+**冒烟（2026-11-01 03:44 实测全过）:**
+- 零行为：us_stock 3 票 2026，PPSR 组 7/7+EMO+EMA+SMA 引擎级 save=False 输出与 P0 对照一致
+  （624 行；SMA 306 有效=预热语义正常）。
+- 验收单测 verify_p1.py 10/10（decorator 原对象/cache_key 区分度/快照完整性/94 声明计数）。
+- strip_factor_node.py（括号配平状态机）dry 验证 94+13+2 处全识别——回滚通道可靠。
+
+**KEEP 判定:** 影子模式无生产行为变化，验收即 KEEP；观察项=下次指标批量跑不受声明影响
+（与 P0 KEEP 判定窗合并 ~11-06 复查）。
+
+**ROLLBACK:**
+- 声明层：`python versions/P1-node-registry-20261101/strip_factor_node.py`（strip 全部 @factor_node，
+  机械可逆，dry 先行）。
+- 注册表：`rm finhack/factor/default/nodeRegistry.py`（新增文件，无依赖方）。
+- ⚠️ 流程教训：ts_talib/basics 改前版本未快照（快照目录只有 .at 改后版），回滚依赖 strip 脚本；
+  后续改动一律先快照改前版。
+
+**结果（回填）:** 验收单测 10/10 + 零行为对照通过；P1 完成。
+
+### P1 补记（2026-11-01 04:05）
+- mix 型外部源声明补齐：mix_myfactors.basic（15 列）、mix_ohlcv.ohlcv（9 列）——outputs 固化自
+  生产正则 ret_fields（影子声明=现状固化）。终态覆盖：cn 193/203（95%）、us 163/171（95%）。
+- **新发现（名单治理待拍板）**：financial 系（eps/dtEps/revenuePs 等 30+ 列）与 volumeprice 系
+  （buySmVol/limit 等 20+ 列）的产出**完全未入任何名单**——DB 对齐型「可用未收录」家族
+  （与 12 个 join 型函数同类），是否入库由用户决策（涉及计算量）。
+- 验收复跑 verify_p1.py 10/10（快照更新后仍过）。
+
+---
+
+## E-indicators-onboard — 2026-11-01 04:25（快照于 `versions/E-indicators-onboard-20261101/`）
+
+用户拍板三项入库执行（「是啊」= 全入）。
+
+**改了什么:**
+1. **join 族 12 指标入库（完成）**：extend.py 9 函数改造——列名规范（'Mass Index'→MassIndex、
+   'Acc/Dist_ROC'→AccDist、'SO%k/%d'→SOK/SOD）、签名统一 (df,p)+`_params/_p1` 默认参守卫
+   （p[0] 族名占位跳过+字符串 int 化，两处冒烟修正）、join→赋值式产出（正则可见）。
+   STOK 弃用（与 STO 同列冲突）；DONCH 保留工具签名不入库。名单：cn/_common 各 +12。
+2. **financial 105 列入库（完成）**：名单 cn +105；financeIndicator 对齐层重写——
+   alignStockFactors 的 merge validate=one_to_one 被「同日多报告」炸穿（财务表 65.3 万行
+   (code,ann_date) 重复 34.9 万=53%，年报+一季报同日公告等）→ 改为 CSV 直读 +
+   ann_date+1（防未来函数）+ 同对齐日取 end_date 最新 + merge_asof(backward)（与原
+   left-join+ffill 等价且公告前自然 NaN）。dispatch 特判 financial/volumeprice→mix。
+3. **volumeprice 29 列暂缓（数据源缺失）**：astock_price_moneyflow/stk_limit CSV 不存在——
+   名单撤下 29 行，待数据采集接入后重新入库。
+
+**新实证（第六缺陷 P2-f）**: indicatorEngine 正则 `left=line.split('=')[0]`——行内无 '=' 时
+left=整行，多行表达式的续行把右值 df['x'] 污染进产出列（SOK_0 解析出 ret=[high,low,SOK,SOD]
+ref=[close] 实证）→ 修复 = 源码单行化（STO）；内嵌 def 扰乱 function_name（KST→'_roc'）→ 内联展开。
+**指标源码「正则友好」三原则**确立：单行右值 / 无内嵌 def / 赋值式产出。
+
+**冒烟（全过）:** 函数级 15/15（数值对照/包络序/默认+显式参/预热位）；引擎级 join 9 组
+ALL PASS（us 3 票 624 行）；financial 引擎级命中（eps_0 396/441 非 NaN，111 列全产出）；
+对拍终版 cn 320/us 183 全入册、diff 全豁免类；verify_p1 10/10。
+
+**KEEP 判定（并入 07:05 终判 + 明晨观察）:** 今晨 daily_indicators：cn 306（+financial 105 首算）
++ us 183（join 12 首算）——新增指标 pkl 落盘、无新增 wrong/未知类型 ERROR。
+**注意:** 新入库指标首算仅当年（2026）——**历史年份回填待办**（需单独补算链，参照 v2 链模式）。
+
+**ROLLBACK:** 快照目录逐文件回贴（financial.py/indicatorEngine.py/extend×2/名单×2）；
+nodeRegistry 豁免规则回退用 P1 目录 strip。
+
+**结果（回填）:** 冒烟全过；07:05 终判含新指标观察。
+
+**P0+E KEEP 判定结果（自动回填）:** PASS（日志 9MB / us extend pkl 8/8 / 未知类型 0
+0；新指标观察见 keep_final 输出）
+## M5-ml-overhaul — 2026-11-04（快照于 `versions/M5-ml-overhaul-20261104/`）
+
+ML 训练模块八工作包全面落地（方案：任务 02 m5-trainer-plan.md A-H 全项）。
+
+**改了什么:**
+1. **新增 8 模块**（finhack/trainer/）：
+   - `labels.py`（E）标签注册表：abs/mv 内置迁移 + rank_ret/excess_ret；getTrainData 按名查表
+   - `processors.py`（D）处理器链：cs_mad/cs_zscore/cs_ranknorm（逐日截面，无状态）+
+     ts_zscore（expanding 前向）——设计决策：全部无状态/前向型，天然防时点泄漏，
+     pred 侧无需复用 fit 参数（D2 隐患根除）
+   - `rolling.py`（B）walk-forward：一次加载全期切窗（vs 逐窗全量重读）、每窗 embargo
+     shift 天、test 段拼接为 OOS pred_{run_md5} 入库（AITopN 可直接消费）、逐窗模型落盘
+   - `recorder.py`（C）实验管理：train_runs/train_windows 新表 + auto_train 幂等加列
+     （run_id/config_json/code_version/metrics_json/daily_pred，MySQL information_schema 探测后 DDL）
+   - `evaluate.py`（F）评估标准件：IC/RankIC 序列+IR+胜率、IC 衰减（1/5/10/20d）、
+     10 分位分组多空（年化/夏普/净值）、换手率；metrics_json 回写
+   - `daily.py`（A）推理日更：daily_pred=1 模型逐日出 pred 行（T 日操作消费 T-1 特征预测，
+     与全量 pred() shift(1) 语义一致）；前置校验（模型文件/特征新鲜度 lag≤4d/截面宽度）；
+     增量写=load(当年+去年)+concat+同日 last 去重+save（幂等）；状态落
+     data/logs/preds_daily_status.json
+   - `search.py`（G）optuna TPE 超参搜索：数据一次加载内存复用（vs 每 trial 全量读）、
+     目标=验证窗 spearman；结果入 train_runs + reports/search_{run}.json
+   - `monitor.py`（H）漂移监控：freshness/coverage/KS/lagged IC（shift≤3）四指标 →
+     train_monitor 表 + ALARM exit 2（复用 scheduler 飞书告警链）
+2. **改造 3 文件**：
+   - trainer.py：getTrainData +processors 参数、label 查注册表（旧 abs/mv 语义逐字等价，单测锚定）
+   - lightgbm/sklearn trainer：start_train +processors；hash 兼容规则——processors 非空才
+     追加后缀（旧参数 hash 不变、35368 行 auto_train 缓存命中不受影响）；Recorder 全链
+     （new_run→训练→sync_model_row→finish_run，异常 run 标 error）
+3. **API/功能入口**：functional.py +trainer_options/train_rolling/pred_daily/evaluate_model/
+   search_hyper/compare_runs/daily_toggle/monitor_models；api.py +9 端点
+   （/trainer/options、/model/evaluate|compare|daily_toggle|monitor、/models/daily_status、
+   /run/train_rolling|pred_daily|search_hyper）
+4. **WebUI**（dashboard.html）：训练页+标签下拉/processor 多选/滚动模式（train_len/valid_len/
+   step）；模型管理页+日更状态四卡（日更模型数/今日产出/手动日更/漂移监控）、行内评估按钮
+   （IC 时序/衰减/分组/多空四图抽屉）、多选对比抽屉、日更 ⚡ 开关；/models 补 daily_pred 列
+5. **生产链**（finhack-dc）：train_pred_runner.py + model_monitor_runner.py；
+   tasks.yaml +daily_preds（07:00，update_all_group wait，因子链后串行）+model_monitor
+   （08:35，health_check 后）；19 任务热加载确认
+
+**为什么做:** update_all 每日链无 train/pred 步（pred_{md5} 停在最后一次手动训练时点，
+AITopN 消费旧预测）；实验不可复现不可对比；无评估标准件（对标 Qlib 工程面）。
+
+**基线:** auto_train 35368 行（15 列）；trainer 无 processors/rolling/recorder；
+pytest 现有 107 项不涉 trainer。
+
+**冒烟/测试:** 单测 test/m5/test_m5_units.py 23/23（labels 逐字等价/processors 防泄漏双验证/
+窗口衔接/DDL 幂等/IC 数值±1）；端到端 test/m5/test_m5_e2e.py（真实数据 cn_stock：
+单窗 lgb+ridge+processors 分模型+rank_ret 新标签+rolling 3 窗 OOS+evaluate 回写+
+pred_daily dry-run/真写/幂等+API 冒烟+5-trial 搜索）——结果回填见下。
+
+**KEEP 判定（观察窗 ≥5 天，~11-09 评）:**
+- daily_preds 任务连续 3 交易日 rc=0 且开启日更的模型 pred 因子尾行=当日；
+- model_monitor 无误报 ALARM（空载 OK 已验证）；
+- webui 训练页滚动训练一次成功（用户操作）；
+- 现有 107 pytest 全绿不受影响。
+
+**ROLLBACK:** `cd /data/ssd2/finhack-dev/finhack && cp versions/M5-ml-overhaul-20261104/<file>.before <原路径>`
+（trainer 三件/functional/api/dashboard.html）；新增 8 模块直接删除（无外部依赖方）；
+finhack-dc：tasks.yaml 删两任务 + 删两 runner（备份 tasks.yaml.bak-20261104）；
+auto_train 新列保留无害（NULL/0 默认值）。
+
+**结果（回填，2026-11-04 20:30）:**
+- 单测 23/23；既有 pytest 回归 136/136 零破坏；
+- E2E（test/m5/test_m5_e2e.py，真实数据 300 票抽样）25/28 + 复验（test_m5_recheck.py）
+  A/B 段 8/8 + C 段 search PASS——3 个 E2E 失败全为断言参数错（step=180 实只 2 窗）与
+  root 目录写权限（39 个 root:755 目录已 chown 对齐），非代码缺陷，复验全绿覆盖；
+- 顺手修三枚：factorManager.saveFactors 恒返 df 不可作 bool（daily.py 改直调
+  DataInterface.save_factors）；search 签名/内部调用不对称（code_list 半补丁）；
+  LightGBM feature_pre_filter 与 optuna 动态 min_child_samples 冲突（Dataset params 关闭预过滤）；
+- webui 线上：finhack-dashboard 重启后 4 新端点实测通；tasks.yaml 19 任务热载。
+
+### M5-ml-overhaul 增补 — 2026-11-04 深夜（交叉测试阶段）
+
+**What:** trainer/evaluate.py 两处增强：① evaluate_model 新增可选 start_date/end_date 参数
+（rolling run 的 OOS pred 在 auto_train.end_date 之前——walk-forward test 段在全期尾部，
+默认起点加载为空致分组段 KeyError，需显式传 OOS 区间；默认行为不变）；
+② 分组多空段防御（窄截面/短区间分组不足时置空跳过而非崩溃）。
+**Why:** 交叉测试（训练产物×回测引擎）中离线评估 rolling run 实测崩溃。
+**KEEP:** 单测 23/23 零破坏；两 rolling run metrics_json 已回填；默认调用路径行为不变。
+**测试:** test/m5/test_m5_units.py 全绿；交叉测试报告见任务 07 artifacts/
+m5-backtest-cross-validation.md（八条引擎回测+三层对账七项核对全通过）。
+**ROLLBACK:** 还原 evaluate.py 两处 diff 即可（无 schema/接口变更）。
+
+### label-DSL 全市场对齐修复 — 2026-11-04 深夜（用户 WebUI rank_ret 训练失败）
+
+**What:** labelEngine._compute 第 7 步回写对齐重写：旧逻辑仅在 res.index.equals(_df.index)
+时才 reindex——rank/cs_* 等 DSL 算子输出按组重排后跳过对齐，(time,code) MultiIndex 序列
+塞给 RangeIndex 输入帧 → setitem 炸 `incompatible index of inserted column with frame
+index`（全市场 597 万行 rank_ret 实锤，300 票抽样不触发）。新逻辑统一按 (time,code) 标签
+回写调用方行序 + 位对位还原调用方索引；labels.py 注册表版（legacy 路径）rank_ret/
+excess_ret 同步对齐无关化（ndarray key 分组 + 显式 df.index 构造）。
+**Why:** 用户在 WebUI 以 rank_ret 标签发起全市场训练（labellist 配置触发 DSL 接管）失败。
+**KEEP:** DSL abs/rank_ret/excess_ret 合成面板逐位验证（vs 手算最大差 0.0）；
+labelEngine/labels 双 selftest OK；M5 单测 23/23（顺带修复单测自身顺序依赖：DSL/注册表
+两路径行序不同，sort_index 统一后比较）。
+**已知无关项:** tests/test_unitrader.py::TestPaperChannel 1 失败为工作区 unitrader 未提交
+改动（paper_* 系列）的行为漂移，stash 本修复后依旧失败，与本条目无关。
+**ROLLBACK:** 还原 labelEngine.py 第 7 步与 labels.py 两函数即可（无 schema/接口变更）。
+
+---
+
+## leak-guard-fix — 2026-12-12（快照于 `versions/leak-guard-fix-20261212/`）
+
+M4-1 防泄漏引擎审计修复（审计报告 tasks/03 artifacts/factor-system-audit-20261211.md P0+P1）。
+
+**改了什么:** ①面A 静态层：`_assert_factor_domain` 扫描前 `$`→`_S_`（原对含 `$` 公式 ast.parse 必
+SyntaxError 直接 return，负期扫描从未对生产公式生效）；扫描名单 shift/delay 扩入 delta。
+②面B 运行期：`delta()` 加与 delay 同款负期守卫（原直接 groupby.diff 不经守卫——`delta($close,-1)`
+真实前视泄漏，第 0 行用到明日价）。③P1：`_CURRENT_DOMAIN` 进程级列表改 threading.local
+（dashboard 多线程下 label/factor 域串扰）。label 域 delta/delay 负期对称放行（_domain 契约不变）。
+**为什么做:** 防泄漏承诺对真实公式失效；生产 292 公式负期零命中（库干净）但防线为零。
+**基线:** 修复前 `delta($close,-1)` 值 [-1,-1,-1,-1,-1,nan]（泄漏）；静态层对 `$` 公式全放行；
+selftest 四条均为 shift/delay/fwd 无 delta。
+**KEEP 判定:** test/test_leak_guard.py 全绿（修复前红≥6）；selftest/M5 23/engine tests/verify_p1 10
+全过；292 公式 _prep_formula 全放行；修复前后 20 公式数值 allclose。
+**ROLLBACK:** `cp versions/leak-guard-fix-20261212/alphaEngine.py.before finhack/factor/default/alphaEngine.py`
++ 重启 dashboard。
+**冒烟/验证（2026-12-12 01:37-02:10 实测，全过）:**
+- test/test_leak_guard.py（新，14 例）：**红测**（对 .before 快照独立加载）FAIL 8——静态层 4 +
+  delta 运行期 2 + 线程安全 1（真实泄漏方向 a=OK b=OK）+ mp 1；**绿测** 14/14。
+- 回归套件：labelEngine._selftest OK；test/m5 23/23；test_alpha_engine_fix 4/4（含真实数据跨年
+  computeAlpha 105 万行）；test_factor_cross_market 4/4（hk/crypto）；verify_p1 10/10；
+  registry 快照 alpha 292 条算子/inputs/hash diff 0。
+- S7：cn_stock alpha 292 条 _prep_formula 全放行；全市场 alphalist 14 文件 1653 行负期零命中。
+- S8：修复前后 20 条生产公式（alpha191/101 各前 10，22 算子覆盖）NaN-aware allclose 20/20。
+- 顺带修复：test_alpha_engine_fix.py / test_factor_cross_market.py 的 mock 缺 loadFactorsAuto
+  （computeAlpha 自市场适配起改调生成器，两测试此前恒失败——BEFORE/HEAD 同报，非本次回归）；
+  补 `loadFactorsAuto` 生成器 mock 后恢复有效。P0-0.1 的 status 契约让该陈旧 mock 一眼可诊。
+- 探针细节：`delta($close,0-1)` 算术负数静态放行、运行期 delta 守卫兜底拒（设计如此）；
+  label 域 delta/shift 负期对称放行且值正确（labels.py 'mv' 契约不变）。
+
+**结果（回填）:** KEEP——修复有效（红→绿）、零回归（数值 20/20 + 既有套件全绿）。

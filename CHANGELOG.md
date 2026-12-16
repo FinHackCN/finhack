@@ -11,6 +11,47 @@
 
 ---
 
+## v20-closeout — 2026-12-16（快照于 `versions/v20-closeout-20261216/`）
+
+收尾 v19 留给用户定的三项（B173 / B174 / B175）。每项都有「修前红 → 修后绿」的测试：`tests/test_v20_table_replace.py` 28 例、
+`test_v20_kline_corrupt.py` 23 例、`test_v20_strategy_dirs.py` 8 例；基线 2877450 上 55 红 / 3 绿（绿的那 3 例是「干净数据照常跑 /
+旧宿主目录保留」的守护）。
+
+**改了什么（按影响从大到小）：**
+1. **B174 行情文件「在但读不出来」不再静默变成残缺数据**（`finhack/library/data.py`、`trader/backtest/core/data_center.py`、
+   回测引擎 / 撮合中心 / 市场适配器）：年份 CSV、整年 parquet 分片、timebased 日文件存在但读不出来（损坏 / 没有读权限 /
+   列数不对）时，原来只打一条 WARNING 就跳过，回测、因子计算在缺了一段的数据上照常进行、结果里看不出。现在按
+   `data/config/core.conf` 的 `[kline] corrupt_policy` 处理，三种都支持：`error`（默认）抛 UserFacingError——退出码 4、
+   消息写明是哪个文件、怎么修，年份 CSV 坏时先从整年 parquet 分片按年核对把这段补回；`warn` 带着缺口继续、命令结束前
+   列出坏文件；`skip` 保持原来的行为。环境变量 `FINHACK_KLINE_CORRUPT_POLICY` 可临时覆盖。
+   列数变多的坏文件 read_csv 不报错而是把第一列当成索引、整体错位——按「匹配到的行一行都解析不出」判定；被截断的坏行
+   （时间解析不出 / 没有收盘价）运行时丢弃并每文件告警一次（原来 NaN 行会原样进入行情）。
+   回测链路里 39 处只接 Exception 的 try 加了 `except UserFacingError: raise`——否则坏文件时回测照常跑完、退出码 0。
+   **行为变化：带着坏行情文件的项目，回测 / 因子计算从「无声地少一段」变成退出码 4；要旧行为把 corrupt_policy 设成 skip。**
+   日线 CSV 全量 + 2026 年分钟线 CSV 共 218,324 个，读不出来 0 个、坏行 0 个；278 个分片里 210 个全量读（NaN 行合计 4,071）；扫描期间正被 nightly 重建的 cn_stock/1m/2026.parquet 在重建完成后复查通过（全量读 0 NaN 行）
+2. **B175 整表替换失败不再「假成功」，上浮到退出码 3**（`finhack/library/db.py`、三个适配器、`collector/tushare/*`）：
+   适配器每一步看结果——exec_sql 失败会被 dbMonitor 咽成 None，原来照样打「成功」并 return True，MySQL 最坏的一种会把
+   已改成 `_old` 的原表删掉（旧数据没了、新数据卡在临时表、日志写着成功）。现在两个名字在一条 RENAME 里一起改，上次在
+   中间断掉留下的 `_old` 先改回来；`DB.replace_table` 按事实判定（目标表在、临时表已不在）并登记失败；采集器 14 处替换
+   统一走 `tsSHelper.replaceTable`；`TushareCollector.run()` 结束时汇总「有 N 张表这次没有更新」→ 退出码 3。
+   删除从没被 import 过的旧版辅助类 `finhack/collector/tushare/helper_db.py`（带着同样的问题，全仓零引用）。
+   **行为变化：tushare 采集里有表替换失败时退出码 3（原来 0）；dashboard 的采集任务会标红。**
+3. **B173 两个策略目录写清楚**：模板新增 `strategy/README.md`——`strategy/` 是旧版实盘宿主读的、`strategies/{市场}/` 是
+   回测 / 模拟盘读的，接口不同、文件不能互搬，并说明模板 `trader/` 下的旧宿主副本；建项目后的提示指过去。旧宿主目录按决定
+   保留；模板 `trader/rqalpha` 遮蔽框架新版 rqalpha 宿主一事登记为 B176（说明已写进 README，是否删除待定）。
+4. 文档：README / 快速开始 / 回测与策略 / 数据格式 / 数据采集 / 常见问题同步（见 docs 提交）。
+
+**验证：**
+- 三版本全量：1426 passed / 2 skipped ×3（3.11 / 3.12 / 3.13；v19 的 1368 + 59 例新测试）
+- 净室端到端（基线树 vs 修后树，同一脚本）：40 项里 39 项逐字相同（策略 / 区间 / 绩效 / 成交 / 日权益），唯一不同的是 LightGBM 模型文件摘要（模型文本末位浮点抖动；总收益 0.12781194 两边一致）
+- README 十分钟流程在修后树上重放：8 步 rc 全 0、0 条 traceback；6a 回测 80.7818% / +807,818.14 与修前逐字相同（第 2 步 akshare 仍被东方财富限流，用预置行情）
+- 生产 demo_project 只读扫描（策略取 skip、逻辑同修复后）：日线 CSV 全量 + 2026 年分钟线 CSV 共 218,324 个，读不出来 0 个、坏行 0 个；278 个分片里 210 个全量读（NaN 行合计 4,071）；扫描期间正被 nightly 重建的 cn_stock/1m/2026.parquet 在重建完成后复查通过（全量读 0 NaN 行）
+
+**回滚：** `cp versions/v20-closeout-20261216/ 里的 .before 回原位`（新加的 `strategy/README.md`、`tests/test_v20_*.py` 直接删，
+`helper_db.py` 从 `.before` 拷回），然后按流程预检、重启 dashboard。
+
+---
+
 ## v19-full-review — 2026-12-16（快照于 `versions/v19-full-review-20261216/`）
 
 全面复核（三路独立审计：净室流程 / 代码健壮性静态深审 / 文档一致性，主会话逐条用可复现证据核实）坐实 **28 处**未登记缺陷，

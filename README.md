@@ -276,6 +276,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 │   ├── factors/ models/ preds/ reports/ paper/ backtest/   各步骤的产出
 │   └── cache/ logs/
 ├── strategies/{market}/      策略（模板自带 buyhold / ma_cross / ml_topn）
+├── strategy/                 旧版实盘宿主的策略目录（新项目不用管，见其中 README.md）
 └── indicators/               指标库（模板自带 cn_stock 的全部基础指标）
 ```
 
