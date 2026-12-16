@@ -75,7 +75,7 @@ bash script/docker.sh                  # 需要本机有 docker；用自建的 M
 
 # 4) 验证
 finhack --version                      # finhack 0.0.3.dev2
-python -m pytest tests -q              # 可选：仓库自带测试（零网络；三个 Python 版本各 1286 例）
+python -m pytest tests -q              # 可选：仓库自带测试（零网络；装了 .[dev] 即可跑，例数随版本变，三个 Python 版本结果一致）
 ```
 
 > **仅 macOS**：`pip install -e .` 之后还要装系统库 libomp——pip 装的 lightgbm 在 macOS 上要动态加载它，缺了它 `import lightgbm`（也就是用 lightgbm 训练、或导入训练模块）直接报
@@ -91,7 +91,7 @@ python -m pytest tests -q              # 可选：仓库自带测试（零网络
 
 ## 十分钟跑通全流程
 
-下面每一条都在真实项目里按原样执行过（2026-12-15，Ubuntu，Python 3.13；演示项目用 100 只 A 股 2019～2025 的日线）。耗时取决于机器与数据量，这里只给量级。
+下面每一条都在真实项目里按原样执行过（2026-12-16，Ubuntu，Python 3.13；演示项目用 100 只 A 股 2019～2025 的日线；8 步全部退出码 0、日志里 0 条 traceback）。耗时取决于机器与数据量，这里只给量级。
 
 ```bash
 # 1) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
@@ -105,11 +105,11 @@ finhack collector run --vendor=akshare limit=50
 #    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）
 
 # 3) 行情 → 基础字段（开高低收、量额、复权因子……落到 data/factors/）
-finhack factor init market=cn_stock
-#    → 基础字段已入库：cn_stock/1d 成功 100 个标的（空行情 0，失败 0），用时 2s。
+finhack factor init market=cn_stock                 # 不写 start_date/end_date = 全部历史
+#    → 基础字段已入库：cn_stock/1d 成功 100 个标的（空行情 0，失败 0），用时 3s。
 
 # 4) 算因子（内置 alpha101 公式集；结果 data/factors/matrix/cn_stock/1d/<年>/<代码>/alpha101_001.pkl …）
-finhack factor run market=cn_stock task_list=alpha101
+finhack factor run market=cn_stock task_list=alpha101   # 不写区间 = 有基础字段的年份全算
 #    → 【finhack】alpha 公式 101 条：成功 82、失败 19（失败清单按原因归类：未实现算子 indclass 17 条、cap 1 条、清单笔误 1 条）
 
 # 5) 训练一个模型（lightgbm；模型 → data/models/，预测 → 因子 pred_<model_id>，训练记录 → MySQL）
@@ -121,7 +121,7 @@ finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
     matrix_list=alpha101_001,alpha101_002,alpha101_003,alpha101_004,alpha101_005,alpha101_006,alpha101_007,alpha101_008,alpha101_009,alpha101_010
 #    → Saved model: …/data/models/lgb_model_<model_id>.txt
 #      pred 入库为因子: pred_<model_id> (48295 行)
-#      score(IC)=0.0153 (479 个交易日)
+#      score(IC)=0.0103 (479 个交易日)
 
 # 6) 回测。模板自带三份策略，不用写代码就能跑出有进有出的曲线：
 #    a) 均线交叉（5 日均线上穿 20 日买入、下穿卖出，最多持有 10 只）
@@ -200,7 +200,7 @@ class MaCrossStrategy:
 | `trader` | `run` / `auto` / `show` | 回测、模拟盘、实盘（按 `--vendor`）；定时跑；看结果 |
 | `server` | `run` | 起 Flask server + dashboard |
 
-参数写法：`finhack trader run --vendor=backtest market=cn_stock strategy=ma_cross`。模块各自的参数见 `finhack <模块> -h` 与 `data/config/args.conf`（每个段就是这个模块能配的全部参数）。
+参数写法：`finhack trader run --vendor=backtest market=cn_stock strategy=ma_cross`。帮助分三层：`finhack -h`（全部命令）、`finhack <模块> -h`（模块的动作与参数）、`finhack <模块> <动作> -h`（某个动作的参数、必填项、示例、退出码）；模块 / 动作 / `--vendor` 写错会列出可用项（退出码 2），必填参数缺了会说清怎么给。模块能配的全部参数见 `data/config/args.conf`。
 
 ## Web 界面
 

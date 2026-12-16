@@ -11,6 +11,71 @@
 
 ---
 
+## v19-full-review — 2026-12-16（快照于 `versions/v19-full-review-20261216/`）
+
+全面复核（三路独立审计：净室流程 / 代码健壮性静态深审 / 文档一致性，主会话逐条用可复现证据核实）坐实 **28 处**未登记缺陷，
+分三批修掉，每处都有「修前红 → 修后绿」的测试（`tests/test_v19_data_safety.py` 24 例、`tests/test_v19_cli.py` 27 例、
+`tests/test_v19_oob_flow.py` 21 例；基线 e7c95e6 的干净导出上 62 红 / 8 绿，另 2 例在基线上会卡进真实进程池、未能跑完）。README「十分钟跑通全流程」在新项目上
+按原样重放：8 步全部退出码 0、日志 0 条 traceback（修前第 3→4 步必断）。
+**基线:** e7c95e6 干净导出三版本 1296 passed ×3；本轮最终 tip 的验证见文末。
+
+**改了什么（按影响从大到小）：**
+1. **R5 `get_quotes` 慢路径的未来函数**（`finhack/library/data.py`、`finhack/trader/backtest/core/data_center.py`）：
+   `DataInterface.get_quotes` 的日线窗口含未来 7 天、分钟慢路径按「绝对时间最近」在 ±5 分钟里找；回测引擎
+   `DataCenter.get_quotes` 缓存路径为空时落到这里，返回值 index=code 又绕过引擎尾部的「双重保险」——回测停在 T 日，
+   长停牌 / 尚未上市的标的拿到 T+4 的收盘价（实证）。现在只返回不晚于查询时刻的 bar；引擎侧按收盘守卫 / 分钟可见性
+   （`_visible_query_time`）把查询时刻再收一次。**行为变化：只影响「窗口内没有可见 bar」的边缘标的；标准回测逐笔不变（见验证）。**
+2. **R6 `get_klines` 的「首根 K 线回退」**（`data_center.py::get_klines`）：过滤后为空就对所有频率返回窗口首根——日线在
+   周一 / 节后早盘（start_time 缺省扩到「回测时刻 − 2 天」，前两天是周末）把**当日收盘价**交给策略（实证：周一 09:00 返回
+   当日 15:00 的 bar）。现在日线再向前取 12 天过滤后返回，仍无可见数据返回空（分钟线同理，不再拿未来 bar 顶替）。
+3. **SQLite「损坏自愈」删数据**（`finhack/library/db.py`、`db_adpter/sqlite_adapter.py`）：锁冲突 / IO 错误会先删 -wal / -shm
+   再删库文件（丢掉尚未 checkpoint 的事务、整库清空），重建那行 import 的还是不存在的 `AdapterFactory`。现在只有确证损坏
+   （malformed）才把 db / -wal / -shm 整组挪到 `.corrupt.<时间戳>` 备查后重建（挪不动就原样不动）；IO 错误不动任何文件。
+4. **采集缺口永久化**（`finhack/collector/tushare/astockprice.py`、`helper.py`）：R1 `getPrice`（复权因子 / 每日指标 / 涨跌停价 /
+   资金流等 8 个按日接口）取数失败日被存成检查点、循环继续 → 永久缺口（B84 只改了 daily）；R2 `ggt_top10` 额度用尽 / 出错的
+   那一段「日 × 市场」被记成已处理、下次跳过；R3 `daily` 写后核对留 5% 容差（1000 行只落 960 行也算成功并前移检查点）；
+   R4 `getLastDateAndDelete` 把「查询出错」当成「空表」退回 20000104 全量重抓（适配器吞掉了异常，bug 3 的保护是死代码——
+   现在 SQLite / DuckDB 适配器把咽掉的异常记到 `monitor.last_db_error()`）。**行为变化：失败日 / 写 incomplete 的日子不再被越过，
+   下次运行从它重做（与 B84 的设计一致）。**
+5. **N1 `collector fix` / `run` 不验证 token**（`tushare_collector.py`、`finhack/core/loader/collector_loader.py`）：空库无 token
+   时按「近 10 年 × 每个自然日」逐日重试，几个小时不停（实证：45 秒内 210 行 token 报错且不终止）。现在开工前一次探测，
+   token 为空 / 无效 / 无权限 → 说清怎么办、退出码 3；表还不存在（从未采集）只报告不逐日修；鉴权 / 当天额度失效、连续 10 个
+   日期失败即停；外汇日历只按工作日。**`collector fix` 失败时退出码 3（原来 0）。**
+6. **S1/S2 采集线程**（`tushare_collector.py`、`finhack/library/thread.py`）：并发上限按 `is_alive()` 数而线程那时还没 start，
+   88 个线程一次全部启动；线程「最大运行时间」只立一个没人读的标志，卡死时主线程永远 join。现在滑动窗口启动（上限 20）、
+   每个线程最多等到时限 + 5 分钟，超时算失败。
+7. **CLI 入口**（新 `finhack/core/cli_spec.py`；`core.py`、`base_loader.py`、`class_loader.py`、`default_trader.py`）：每个模块 / 动作
+   有自己的帮助（`finhack factor -h`、`finhack factor run -h`；原来 8 个模块的 `-h` 是同一份全局帮助）；模块 / 动作 / `--vendor`
+   写错 → 列出可用项并退出码 2；必填参数缺失说清怎么给；登记过的参数支持 `--key value`（空格写法，原来不认）；
+   `finhack trader`（旧版实盘宿主缺配置）提示该用 `--vendor=backtest / unitrader`；库代码抛 `UserFacingError`
+   （新 `finhack/library/user_error.py`）→ 命令行原样打印、退出码 4、不出 traceback。
+8. **开箱流程**（`baseFields.py`、`taskRunner.py`、`backtest_engine.py`、`unitrader/host.py`、`library/schema.py`、模板 `args.conf`）：
+   ① `factor init` 不写日期 = 全部历史（原来 `DataInterface.get_klines` 缺省起点写死 2024-01-01，只入库两年）；② 一行行情都没有时
+   3 行指引 + 退出码 3（原来 24 万行刷屏）；③ `factor run` 不写区间 = 有基础字段的年份全算（模板原来写死 2016～2023——
+   README 第 3→4 步必断；引擎的 `timeSplit` 不认空串，空区间由 `runTask` 补齐）；区间与库里年份没有交集时写明库里有哪几年、
+   怎么改；④ 回测 / 模拟盘零行情：退出码 4 + 指引（原来回测 rc 0 假成功、模拟盘裸 traceback）；⑤ MySQL 的库本身不存在时按
+   db.conf 自动建库（原来 75 段 traceback）；⑥ 行情读取把「这一年 / 这月没有文件」从 WARNING 降为 DEBUG。
+9. **docker.sh**：两个容器只绑 127.0.0.1（原来 `-p 3307:3306` = 0.0.0.0，root/finhack 暴露在所有网卡上）；数据目录固定在仓库根
+   `database/mysql-data`、`redis-data` 并加入 .gitignore（原来跟着当前目录走、未被忽略）。
+10. **文档**：README 十分钟跑通（第 3、4 步的区间说明与实测数字）、`因子.md` / `快速开始.md` 的基础字段口径（`close` / `close_0`
+    是前复权、`*_hfq` 才是后复权——原文写反了）、`命令行参考.md`（三层帮助、kline / mining 的过期「已知问题」）、`数据采集.md`
+    （列表失败的退出码）、测试例数不再写死、帮助文案去掉内部编号（B10）、测试的跳过提示不再指向不存在的 `work/r8_infra.sh`。
+
+**没有修的（如实列出）：** `strategy/` 旧版实盘宿主目录与 `strategies/` 并存（旧宿主仍读前者，删了会断老用户；B173）；
+`getDataAndReplace` 的表替换失败只记 ERROR、下游继续读旧表（B175）；codebased 行情某个年份文件损坏时只打一条 WARNING、
+返回残缺数据（B174）——后两项改法涉及「报错还是降级」的取舍，待用户定；`collector reconcile / count` 只看采集库（设计如此，
+文档已写明）；B124 / B141 / B142 等上一轮留给用户裁决的项不变。
+
+**怎么判定：** 三个测试文件 + 端到端重放（`/tmp/fh-v19/logs/readme_fix2/`：8 步 rc 全 0；6a 均线交叉回测 总收益 80.7818% /
+基准 33.58% / 跟踪误差 26.42% / 516 笔，与修前逐项相同）。
+
+**怎么回滚：** `cp versions/v19-full-review-20261216/*.before 回原路径`（文件名里的 `_` 还原成 `/`），删除新增的
+`finhack/core/cli_spec.py`、`finhack/library/user_error.py`、`tests/test_v19_*.py`，重启 dashboard。
+
+**验证：** 见本条目下方的「验证」行（三版本全量 + 净室端到端 digest 对 12-12 基线）。
+
+---
+
 ## v18-docs-fixes — 2026-12-15（快照于 `versions/v18-docs-fixes-20261215/`）
 
 开源文档全面重写（README + `docs/` 14 篇，素材在 `docs/assets/`：18 张 2x 截图、2 个 GIF，全部来自一份可复现的演示项目），

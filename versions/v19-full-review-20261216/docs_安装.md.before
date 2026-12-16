@@ -1,0 +1,123 @@
+# 安装
+
+本文讲怎么把 FinHack 装起来并验证装对了：环境要求 → 安装 → 数据库与缓存 → 验证 → 各平台会遇到的报错 → 升级与回滚。装好之后接着看 [快速开始.md](快速开始.md)。
+
+## 1. 环境要求
+
+| 项 | 要求 | 说明 |
+|---|---|---|
+| 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 在 GitHub 的 runner 上跑过「安装 + 关键模块导入 + 命令行冒烟 + 全量测试」，真机全流程未实测；已知在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块（POSIX 专有模块） |
+| Python | 3.11 ～ 3.13（3.11 需 ≥ 3.11.5） | `setup.py` 写了 `python_requires>=3.11.5,<3.14`，其它版本 `pip install` 直接拒绝 |
+| 内存 / 磁盘 | 4 GB 以上内存；行情按需，全市场日线约 2 GB/年 | 因子计算会同时把一年的截面装进内存，进程数按可用内存自动封顶（2 GB/进程） |
+| MySQL | 8.x | 框架表（因子分析、模型、训练记录……）；`script/docker.sh` 一键起容器 |
+| Redis | 可选 | 缓存；没有就自动降级为文件缓存 |
+
+**为什么 3.10 不行**：pillow / soupsieve / filelock 的安全修复版本只发 3.11+ 的包，留在 3.10 只能装带已知漏洞的旧版（2026-12-12 起不再支持）。
+**为什么 3.14 暂不行**：锁文件里 17 个带 C 扩展的依赖（numpy / pandas / scipy / matplotlib / lightgbm 依赖等）还没有 3.14 的预编译 wheel，`pip install` 会转源码编译并失败（装了两分半钟才报错）。
+
+> PyPI 上的 `finhack` 是 2024-04 的旧版本，**不要 `pip install finhack`**；从本仓库源码装。
+
+## 2. 安装
+
+```bash
+git clone https://github.com/FinHackCN/finhack.git && cd finhack
+
+# 2.1 建环境（conda 或 venv 任选其一）
+conda create -n finhack python=3.12 -y && conda activate finhack
+#   或：python3.12 -m venv .venv && source .venv/bin/activate
+
+# 2.2 先升 pip（有些发行版自带的 pip 很老，有已知漏洞；太老的 pip 也不认新的 wheel 标签）
+python -m pip install --upgrade pip
+
+# 2.3 安装（依赖按 requirements.txt 的精确版本装，约 2 分钟）
+pip install -e .
+pip install -e ".[dev]"            # 可选：跑仓库自带测试
+
+# 2.4 （可选）数据源
+pip install -e ".[akshare]"        # 免费源（东方财富，经 akshare，无需 token）
+#   另有 yfinance / baostock；".[datasources]" 全装
+```
+
+安装做了什么：
+
+- 按 `requirements.txt` 装 120 个左右的包（`duckdb`、`QuantStats`、`alphalens-reloaded`、`yfinance` 等与长期运行的生产环境一致）；
+- 技术指标库 `TA-Lib==0.8.4` 用 PyPI 的预编译 wheel（自带 C 库，Linux / macOS / Windows、Python 3.10 ～ 3.15 都有包），**不需要另装 C 库**；
+- 源码以可编辑方式装进环境，`finhack` 命令随之可用。
+
+## 3. 数据库与缓存
+
+| 连接 | 用途 | 默认 | 怎么准备 |
+|---|---|---|---|
+| `[tushare]` | 采集库：行情、基础数据 | SQLite 单文件 `data/db/tushare.sqlite` | 不用准备；想换 MySQL / DuckDB 见 [数据库与存储.md](数据库与存储.md) |
+| `[finhack]` / `[finhackcn]` | 框架表：因子分析、因子清单、模型、训练记录、回测记录 | MySQL `127.0.0.1:3307`，root/finhack，库名 `finhack` | **表结构在 `database/finhack_structure.sql`**，两种方式之一导入 |
+| `[redis]` | 缓存 | `127.0.0.1:6380`，口令 finhack | 可选；没有就自动用文件缓存（`core.conf` 的 `[cache] type`） |
+
+```bash
+# 方式一（推荐）：一键起 MySQL + Redis 容器，口令与端口与新项目默认配置一致，自动导表结构
+bash script/docker.sh
+#   → MySQL 已就绪 / 数据库 finhack 已导入 6 张表 / Redis …
+
+# 方式二：自建 MySQL —— 必须先导表结构，再把 db.conf 的 host / port / user / password / db 改成你自己的
+mysql -h 127.0.0.1 -u root -p finhack < database/finhack_structure.sql
+```
+
+忘了导也不要紧：训练 / 因子分析用到框架表时会按 `database/finhack_structure.sql` 自动补建缺失的表（日志「框架库缺表 … 已自动建好」）；但建议还是导一次——一次建齐 6 张表，dashboard 的模型管理 / 因子分析页读的就是它们。
+
+新项目的 `data/config/db.conf` 默认对应方式一；用自建服务就改这几行（取值不要带引号、不要加行内注释）：
+
+```ini
+[finhack]
+type=mysql
+host=127.0.0.1
+port=3307
+user=root
+password=finhack
+db=finhack
+```
+
+## 4. 验证
+
+```bash
+finhack --version
+# finhack 0.0.3.dev2
+
+finhack -h | head -n 20                 # 完整命令帮助
+
+finhack project create -p ~/fh_demo     # 新建一个项目，顺手验证项目内导入
+# 创建完毕！项目路径为 ~/fh_demo
+# 接下来：
+#   1. cd ~/fh_demo          # 框架命令都要在项目目录下执行（或用 -p 指定路径）
+#   …
+cd ~/fh_demo && finhack factor run market=cn_stock task_list=alpha101
+# 【finhack】因子计算中止（退出码 2）：cn_stock/1d 下没有行情基础字段数据（缺：open, high, low, close, volume）。
+# …缺什么、怎么办的指引…
+```
+
+最后一条故意在没有行情的项目里跑：命令以退出码 2 结束并打印「先采集、再 factor init」的指引——这说明环境、配置、模块加载全部正常。
+
+可选：跑仓库自带测试（零网络，不需要 MySQL / Redis / 行情）：
+
+```bash
+python -m pytest tests -q
+# 1286 passed in 108s   （数字随版本变；三个 Python 版本应一致）
+```
+
+## 5. 各平台会遇到的报错
+
+| 现象 | 原因 | 怎么办 |
+|---|---|---|
+| `pip install` 提示 `Requires-Python >=3.11.5,<3.14` | Python 版本不在范围 | 换 3.11 ～ 3.13（3.11 要 ≥ 3.11.5） |
+| 装了两分多钟最后 `error: legacy-install-failure`，日志里在编译 numpy / scipy / lightgbm | Python 3.14 或非常新的小版本，没有预编译 wheel | 换 3.11 ～ 3.13 |
+| macOS：`import lightgbm` → `OSError: dlopen(…/lib_lightgbm.dylib): Library not loaded: @rpath/libomp.dylib` | pip 装的 lightgbm 在 macOS 上要动态加载系统库 libomp | `brew install libomp`（训练模块会给出同样的提示） |
+| macOS：`factor run` / 训练比 Linux 慢很多 | 首次导入要编译 pyc、磁盘索引慢 | 第二次起正常 |
+| Windows：`finhack` 不是内部或外部命令 | 环境没激活，或 Scripts 目录不在 PATH | 激活环境；`python -m finhack.core.command.finhack` 等价 |
+| Windows / macOS：dashboard「停止采集」、tushare 日线采集报错 | POSIX 专有模块（fcntl / 信号） | 已知问题；采集在 Linux 上跑，或用 akshare 路径 |
+| `TA-Lib` 相关 `ImportError` | 没在仓库目录下 `pip install -e .`，或环境里混了别的 TA-Lib | `pip show TA-Lib` 看位置；只保留环境 site-packages 里的 0.8.4 |
+| `ModuleNotFoundError: No module named 'runtime'` | 在项目目录外直接 `import finhack.factor…` | `runtime` 是框架在项目里生成的常量模块；先 `cd` 到项目目录（或用 `-p`），别在项目外 import 引擎模块 |
+| `MySQL 不可达 … 怎么办` | 框架库没起 / db.conf 不对 | 起 MySQL（`script/docker.sh`）或改 `db.conf`；确需旧行为 `FINHACK_DB_FALLBACK_SQLITE=1` |
+
+## 6. 升级与回滚
+
+- 升级：`git pull && pip install -e .`（锁文件变了就再装一次）；已有项目的配置文件不会被覆盖（模板只在新项目时复制），新增的可配参数见 `CHANGELOG.md` 对应条目。
+- 回滚：每次行为性改动在 `versions/<名字>-<日期>/` 留了改动前的文件快照，`CHANGELOG.md` 每条都写「怎么回滚」；代码本身用 git 回退到上一个标签。
+- 项目数据（行情 / 因子 / 模型）与代码版本解耦：回退代码不需要重算，但如果改动涉及因子口径（例如 TA-Lib 升级），按 CHANGELOG 里的说明决定是否重算。

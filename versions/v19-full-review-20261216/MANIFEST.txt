@@ -1,0 +1,39 @@
+# v19 全面复核（2026-12-16）回滚快照：改动前的文件（基线 e7c95e6）。回滚 = 把 .before 拷回原路径（文件名里的 _ 还原成 /）。
+# 新增文件（回滚时删除）：finhack/core/cli_spec.py、finhack/library/user_error.py、tests/test_v19_data_safety.py、tests/test_v19_cli.py、tests/test_v19_oob_flow.py
+# 改动的文件：
+CHANGELOG.md
+docs/安装.md
+docs/快速开始.md
+docs/命令行参考.md
+docs/模型训练.md
+docs/数据采集.md
+docs/因子.md
+finhack/collector/tushare/astockprice.py
+finhack/collector/tushare/helper.py
+finhack/collector/tushare/tushare_collector.py
+finhack/core/core.py
+finhack/core/loader/base_loader.py
+finhack/core/loader/class_loader.py
+finhack/core/loader/collector_loader.py
+finhack/factor/default/baseFields.py
+finhack/factor/default/taskRunner.py
+finhack/library/data.py
+finhack/library/db_adpter/duckdb_adapter.py
+finhack/library/db_adpter/sqlite_adapter.py
+finhack/library/db.py
+finhack/library/monitor.py
+finhack/library/schema.py
+finhack/library/thread.py
+finhack/trader/backtest/backtest_trader.py
+finhack/trader/backtest/core/data_center.py
+finhack/trader/backtest/engine/backtest_engine.py
+finhack/trader/default/default_trader.py
+finhack/trader/unitrader/host.py
+finhack/widgets/templates/empty_project/data/config/args.conf
+.gitignore
+README.md
+script/docker.sh
+tests/test_finhack_check_backends.py
+tests/test_mysql_adapter_select_one.py
+tests/test_oob_factor_unresolved_list.py
+tests/test_v18b_open_items.py
