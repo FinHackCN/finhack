@@ -1,0 +1,155 @@
+# 回测与策略
+
+本文讲内置回测引擎（`finhack trader run --vendor=backtest`）：怎么写策略、策略里能用到什么、A 股规则怎么配、结果在哪、dashboard 里怎么看。模拟盘见 [模拟盘与实盘.md](模拟盘与实盘.md)，外部引擎对账见 [Web界面.md](Web界面.md#多引擎对账)。
+
+- [1. 一个策略长什么样](#1-一个策略长什么样)
+- [2. 生命周期与定时任务](#2-生命周期与定时任务)
+- [3. context：策略看到的世界](#3-context策略看到的世界)
+- [4. 取数：行情、因子、参考数据](#4-取数行情因子参考数据)
+- [5. 下单与查询](#5-下单与查询)
+- [6. 回测规则与参数](#6-回测规则与参数)
+- [7. 日线回测的撮合时点](#7-日线回测的撮合时点)
+- [8. 结果、报告与 dashboard](#8-结果报告与-dashboard)
+- [9. 参数网格与多进程](#9-参数网格与多进程)
+
+## 1. 一个策略长什么样
+
+`strategies/{market}/{name}.py`，一个类 + 模块末尾的 `__strategy__`：
+
+```python
+class MaCrossStrategy:
+    def __init__(self, config=None):
+        self.event_handlers = {}                 # 必须有（dict）：引擎按它分发事件
+        config = config or {}                    # 命令行 key=value / params='{json}' 都在这里
+        ...
+        self.universe = [...]                    # 可选：让引擎只预加载这些标的的行情
+
+    def initialize(self, context):               # 回测开始时调用一次
+        self.run_daily(self.rebalance, time="14:50")
+
+    def rebalance(self, context):                # 自己的方法
+        ...
+        self.order_buy(context, code, volume)
+
+__strategy__ = MaCrossStrategy
+```
+
+- 类解析规则：模块里有 `__strategy__` 就用它；没有就找第一个以 `Strategy` 结尾的类。
+- 命令行 `finhack trader run … strategy=ma_cross fast=10 max_positions=5`：`fast` / `max_positions` 进 `config`（`args.conf [trader] params='{"fast": 10}'` 的 JSON 打底，命令行覆盖）。命令行的值都是字符串，策略里自己 `int()` / `split(',')`。
+- `universe` 属性会被同步到 `context['settings']['universe']`；留空就在 `initialize` 里用 `self.get_stock_list()` 按项目股票列表补——全市场几千只都预加载会很慢，最好给个几十只的池子。
+- 模板自带三份：`buyhold.py`（买入持有，冒烟）、`ma_cross.py`（均线交叉）、`ml_topn.py`（按模型预测值选股，`model_id=` 必传）。
+
+> **项目里还有一个 `strategy/` 目录**：那是**旧版实盘宿主**（不带 `--vendor` 的 `finhack trader run` / `auto`，以及模板 `trader/qmt`、`trader/miniqmt`、`trader/sim`）读的目录，策略是模块级函数，和这里的类接口不是一回事，文件不能互相搬。新项目只管 `strategies/`；两个目录的区别见项目里的 `strategy/README.md`。模板 `trader/rqalpha` 是旧版宿主的项目级副本，会优先于框架自带的新版被加载——`--vendor=rqalpha` 想用新版，删掉项目里的 `trader/rqalpha/`。
+
+## 2. 生命周期与定时任务
+
+| 时机 | 怎么挂 |
+|---|---|
+| 回测开始 | `initialize(self, context)`（没有会告警，策略等于什么都不做） |
+| 每个交易日的固定时刻 | `self.run_daily(func, time="14:50")`，`func(context)` |
+| 每周 / 每月 | `self.run_weekly(func, weekday, time)` / `self.run_monthly(func, monthday, time)` |
+| 间隔 | `self.run_interval(func, seconds)` |
+| 事件 | `self.event_handlers[EventTypeEnum.X] = [handler]`，`handler(context, event)`；或定义 `handle_bar(context, bar)` |
+
+注册只能在 `initialize` 里做（`run_daily` 等方法是引擎绑定到策略实例上的）。
+
+## 3. context：策略看到的世界
+
+`context` 是一个字典，**每个事件分发前都会刷新**（这是 2026-12-15 的修复：之前 `positions` 从不存在、`account` 恒为初始资金）：
+
+| 键 | 内容 |
+|---|---|
+| `current_dt` | 当前回测时间（datetime） |
+| `settings` | `market` / `freq` / `strategy_name` / `start_date` / `end_date` / `benchmark` / `universe` / `model_id` / `initial_capital` / 手续费与滑点（`open_tax` `close_tax` `open_commission` `close_commission` `min_commission` `slip_type` `slip_value` `order_volume_ratio`） |
+| `account` | `cash_available` 可用现金、`total_assets` 总资产、`market_value` 持仓市值、`cash_frozen` 冻结资金、`pnl_unrealized` / `pnl_realized` |
+| `positions` | `{code: {volume, available_volume, cost_price / avg_price, last_price / last_close, market_value / total_value, unrealized_pnl, side}}`，尘埃持仓不列 |
+| `params` | 策略 config（同 `__init__` 收到的） |
+| `g` | 全局变量容器（跨日保存状态） |
+| `trade_center` | 撮合中心（一般不用直接碰） |
+| `scheduled_tasks` / `logs` / `all_trades` / `all_orders` / `daily_history` / `performance` | 引擎在回测过程中填的结果（结束后随 pkl 落盘） |
+
+实时性与资金口径：买单在挂出那一刻就要冻结资金，而卖单要到收盘撮合后钱才回来——所以同一个回调里「先卖后买」时，**当天的卖出所得不能用来买**，买量按 `cash_available` 算（不要把当天的卖出算进去），钱第二天就回来了；按 `cash_available / n` 算买量时留一点余量，否则价格上跳 + 手续费会让订单「资金不足」被拒。买入的持仓当天不能卖（T+1，见第 6 节）。
+
+## 4. 取数：行情、因子、参考数据
+
+全部绑定在策略实例上（`self.xxx`），自动限制在「回测当前时间」之前，不会有未来数据：
+
+| 方法 | 返回 | 说明 |
+|---|---|---|
+| `self.get_quotes(codes, freq=None, time=None, fields=None)` | DataFrame，index=code，列=fields | 某个时刻的行情快照；没给 `time` 用 `current_dt`；当天没有 bar 时给最近一个交易日的数据 |
+| `self.get_klines(codes, freq='1d', start_time=None, end_time=None, fields=None)` | DataFrame，MultiIndex(time, code) | K 线；`end_time` 会被限制到不超过回测当前时间 |
+| `self.get_kline(...)` | 同上 | 别名 |
+| `self.get_factors(factor_names, codes=None, freq='1d', start_date=None, end_date=None)` | DataFrame，MultiIndex(time, code) | 因子库里的因子（含 `pred_<model_id>`）；本地没有的会实时算并回写 |
+| `self.get_price(code, time=None)` | float | `get_quotes` 的单标的版 |
+| `self.get_current_price(code, time=None)` | float | 最新价 |
+| `self.get_stock_list(market=None)` | 列表 | 项目股票列表 |
+| `self.get_trading_calendar()` | 交易日历 | |
+| `self.get_dividend(...)` / `dividend_info` | 分红信息 | |
+| `self.set_signal_adj_type('none' \| 'front' \| 'back')` | | 策略取数的复权口径（默认 `none` 原始价）；撮合、涨跌停、盯市永远用原始价，不受影响 |
+
+`fields` 可选：`open high low close volume amount`（A 股日线文件是「手 / 千元」，取数时已换成「股 / 元」）。
+
+## 5. 下单与查询
+
+| 方法 | 说明 |
+|---|---|
+| `self.order_buy(context, code, volume, price=None)` | 买入；`price=None` 是市价单（日线回测在收盘撮合，成交价 = 当日收盘价 ± 滑点），给 `price` 是限价单。返回 order_id，被拒返回 None |
+| `self.order_sell(context, code, volume, price=None)` | 卖出 |
+| `self.order_short / close_short / close_long` | 期货 / 加密等可做空市场 |
+| `self.sell_all_stocks(context)` | 清仓 |
+| `self.place_order(adapter, symbol, side, order_type, volume, price)` / `cancel_order(order_id)` | 底层下单 / 撤单 |
+| `self.get_positions(symbol=None)` | 持仓对象列表（`.symbol .volume .available_volume .cost_price .last_price`） |
+| `self.get_account()` / `self.get_cash()` | 账户对象（`.cash_available .total_assets …`）/ 可用现金 |
+| `self.get_orders(status=None)` / `self.get_trades()` | 当日委托 / 成交 |
+| `self.set_benchmark(code)` / `set_option(key, value)` / `set_order_cost(...)` / `set_slippage(...)` | 回测中改基准 / 选项 / 费用 / 滑点 |
+
+被拒的单（资金不足、T+1、停牌、涨跌停、科创板不足 200 股等）在日志里是一条 WARNING，策略拿到的返回值是 None。
+
+## 6. 回测规则与参数
+
+内置引擎的规则按市场走 `finhack/library/market_context.py` 的 `MARKET_CONFIG`（cn_stock：`t_plus=1`、`lot_size=100`、涨跌停 10% / ST 5%、科创板 200 股起买、退市 / 停牌不可交易、最小价格变动单位等），**默认全部生效**；`args.conf [trader] rule_list` 是给 QMT 等通道用的规则清单，内置引擎不读它。
+
+可以调的参数（命令行或 `args.conf [trader]`）：
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `cash` | 1000000 | 初始资金 |
+| `benchmark` | `MARKET_CONFIG`（cn_stock 000300.SH） | 基准；行情没入库时不算基准 / 超额 / 跟踪误差 / 信息比率 |
+| `open_tax` / `close_tax` | 0 / 0.001 | 买入税 / 卖出印花税 |
+| `open_commission` / `close_commission` / `close_today_commission` | 0.0003 / 0.0003 / 0 | 佣金 |
+| `min_commission` | 5 | 每笔最低佣金 |
+| `slip` + `sliptype` | 0.005 + pricerelated | 滑点：按成交额比例，或 `fixed` 时每笔固定金额 |
+| `order_volume_ratio` | 0.1 | 单笔成交不超过当日成交量的比例 |
+| `freq` | 1d | 回测频率（1d / 1m） |
+| `universe` | 策略 / 市场默认 | 标的池 |
+| `start_time` / `end_time` | — | 区间 |
+
+动态复权：撮合用原始价、信号按 `set_signal_adj_type` 的口径，分红送股在 `CORPORATE_ACTION` 事件里按复权因子还原持仓——除权日不会有虚假跳变。回测开始前会做数据预校验（复权因子表缺失、行情断档等）并以 WARNING 列出风险。
+
+## 7. 日线回测的撮合时点
+
+日线回测里，策略在某个 `time`（如 14:50）挂的市价单在**当日收盘**撮合（成交价 = 当日收盘价 ± 滑点）；当日收盘后才出的事情（下一根 bar）不会泄漏到当天的决策里——取数接口只给「当前时间之前」的数据。这是有意的「日线收盘守卫」设计，不是缺陷。
+
+## 8. 结果、报告与 dashboard
+
+每条回测落 `data/backtest/<instance_id>.pkl`（含日权益 `daily_history`、成交 `trades`、绩效 `performance`、策略源码）；控制台结束打印：
+
+```
+最大回撤: -29.40%
+回测绩效 - 总收益: 80.78% (净盈亏 +807,818.14 元, 期末权益 1,807,818.14 元), 年化收益: 36.02%, 夏普比率: 1.00
+基准收益率 - 总收益: 33.58%, 年化收益: 19.27%
+超额收益 - 超额收益: 47.21%, 跟踪误差: 26.42%, 信息比率: 1.79
+回测结果已保存: …/data/backtest/20261215_203531_2253074_cn_stock_ma_cross.pkl
+```
+
+`finhack trader show --id=<instance_id>` 打印摘要（总收益、年化、波动、夏普、回撤、超额、跟踪误差、信息比率、胜率、基准、最近 5 笔成交）。
+
+dashboard 里：**回测中心**列全部记录（筛选、对比、删除），点一行进**回测报告**——策略代码与报告并排：净值 / 基准 / 超额曲线、回撤、每日资产 / 持仓 / 盈亏、交易记录、完整绩效指标、quantstats 报告、下载 pkl。**策略中心**按策略聚合回测 / 模拟盘 / 版本 / 对账。
+
+![回测报告](assets/backtest-report-charts.png)
+
+## 9. 参数网格与多进程
+
+- 编辑器控制条「网格」：对策略参数做网格（如 `fast=5,10` × `slow=20,30`），每个组合一次回测，结果在回测中心对比。
+- 命令行一次只跑一个组合；批量用 `finhack trader auto`（多进程）或自己写脚本循环 `trader run`。
+- 回测速度：日线、100 只标的、两年区间约 2 分钟（8 进程机器上单进程）；日志量很大时用 `log_level=WARNING`。

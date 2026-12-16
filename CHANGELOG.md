@@ -11,6 +11,44 @@
 
 ---
 
+## v21-docs-refresh — 2026-12-16（快照于 `versions/v21-docs-refresh-20261216/`）
+
+文档全量重写与截图重拍（用户指令：README 与 `docs/` 全部重写、截图全部换成最新版本），顺带修掉重拍过程中坐实的两处显示 / 打分问题。
+每处都有「修前红 → 修后绿」的测试：`tests/test_v18_dashboard_hub_units.py` +1 例、`tests/test_v18b_open_items.py` +1 例（基线 9979f4d 上 2 红）。
+
+**改了什么（按影响从大到小）：**
+1. **文档**：README 修订 7 处（截图出处、退出码表的 1 / 2 行〔`trainer run` 训练数据为空是 ValueError → 1，不是 2〕、命令一览补 `run` / `helper`、
+   第 6 步回测输出改成重放日志原文〔补「盈利日占比」等〕、缺数据举例、TA-Lib 条目精简并指向 docs）；`docs/` 17 篇按当前代码逐篇重写——
+   命令行参考补「写错了会看到什么」（空项目实测输出）并把 `factor init` 没有产出的退出码从 2 更正为 3；快速开始的数字全部改成 12-16 重放日志原文；
+   模拟盘三张表 schema 按真实落盘的列名核对；数据源接入规范更正「`factor init` 不传区间只处理近年」的过时说法；体检打分口径、整表替换、
+   SQLite 损坏自愈、策略目录等口径与代码对齐。
+2. **截图**：`docs/assets/` 18 张 PNG + 2 个 GIF 全部重拍——演示项目是按 README「十分钟跑通全流程」搭的 100 只项目（库记录补回后数字与 README 逐字相同），
+   dashboard 页面取框架内置的最新版（1440×900 @2x；GIF 1000×625）。
+3. **B177 dashboard 策略中心「全部回测」的回撤单位**：vendor 行（外部引擎 / 模拟盘的 VendorResult）的 `max_drawdown` 与 `total_return` 一样是百分数，
+   B156 只把收益除了 100——回撤大 100 倍（−19.14% 显示成 −1914.59%）。修：同样除以 100，与 native 同口径。
+4. **B178 `finhack check` 健康分**：没有采集库（或库是空的）的文件口径项目，B144 已按行情文件填了矩阵，但打分还按 `status != ok` 扣 30 分、
+   `health_issues` 写「数据库状态异常」——免费源默认落文件的项目恒为 70 分。修：`mode == 'files'` 且文件口径有数据时不扣；真按库口径而库状态不对时照旧扣。
+
+**行为变化：** 只有上面两处的显示 / 打分；回测、因子、训练、采集逻辑不变。生产项目自带的 `data/reports/dashboard.html` 是自己的副本，
+B177 要在那边生效需把框架内置的 `dashboard.html` 拷过去或删掉项目副本（「项目优先」）。
+
+**没有修的（登记在台账）：** 从回测中心直接点行打开报告时编辑器的标题 / 代码停在别的策略（报告本身是对的；文档里已写明绕法）；
+`finhack check` 探测 SQLite 采集库时会把不存在的库文件建出来（0 表）；`trainer run` 训练数据为空走 traceback（退出码 1）而不是 `UserFacingError`；
+`factor calc` 是裸 AttributeError 的旧动作；`factor analys_all` 把 `open` / `close` 这类基础字段也当因子分析。
+
+**验证：**
+- 文档自检 `v21_doc_check.py`：README + 17 篇的相对链接 / 图片 / 作者机器路径 / 已证伪说法 / 守护断言 0 FAIL。
+- 三版本全量：见下方「测试」行。
+
+**测试：** 三版本全量（`/tmp` 副本、净室解释器、PYTHONPATH 指向副本）：**1428 passed / 2 skipped ×3**（3.11 / 3.12 / 3.13；上一版的 1426 + 本轮 2 例新测试）。
+文档相关守护测试（`test_oob_commit_hygiene` 的文档无作者路径、`test_v20_strategy_dirs` 的策略目录说明、`test_fresh_env` / `test_talib_pin` / `test_ci_workflow` 对 README 的断言）都在其中。
+
+**怎么回滚：** 文档与图片在提交前用 `versions/v21-docs-refresh-20261216/` 里的 `.before`（图片的二进制旧版在 git 的上一个提交里）；
+代码两处（`finhack/widgets/dashboard/dashboard.html`、`finhack/check/default/default_check.py`）与两条测试把对应 `.before` 拷回原路径，然后按流程预检、重启 dashboard。
+
+---
+
+
 ## v20-closeout — 2026-12-16（快照于 `versions/v20-closeout-20261216/`）
 
 收尾 v19 留给用户定的三项（B173 / B174 / B175）。每项都有「修前红 → 修后绿」的测试：`tests/test_v20_table_replace.py` 28 例、

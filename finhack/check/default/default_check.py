@@ -2007,7 +2007,10 @@ class DefaultCheck:
 
         # 数据库状态
         data_report = self.report.get('data', {})
-        if data_report.get('status') != 'ok':
+        # 【B178】文件口径不算「数据库状态异常」：采集库不存在 / 没有表时矩阵已按 data/market/kline/ 的行情文件填好（B144），
+        # 免费源默认落文件的项目原来总分恒 70、issues 里写「数据库状态异常」——B144 只改了矩阵没改打分
+        _file_mode = data_report.get('mode') == 'files' and bool(data_report.get('file_mode'))
+        if data_report.get('status') != 'ok' and not _file_mode:
             score -= 30
             issues.append('数据库状态异常')
 

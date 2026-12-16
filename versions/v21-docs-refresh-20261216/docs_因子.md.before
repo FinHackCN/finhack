@@ -1,0 +1,120 @@
+# 因子
+
+FinHack 里「因子」是**每只标的每天一个值**的时间序列，统一存在因子库 `data/factors/matrix/{market}/{freq}/{年}/{代码}/{因子名}.pkl`。三类来源：基础字段（行情整理）、技术指标（指标库）、公式因子（alpha101 / alpha191 式的公式）。本文讲怎么算、怎么写、怎么分析。
+
+- [1. 因子库与基础字段](#1-因子库与基础字段)
+- [2. 公式因子](#2-公式因子)
+- [3. 技术指标库](#3-技术指标库)
+- [4. 单因子分析](#4-单因子分析)
+- [5. 因子挖掘](#5-因子挖掘)
+- [6. dashboard](#6-dashboard)
+
+## 1. 因子库与基础字段
+
+```bash
+finhack factor init market=cn_stock            # 行情 → 基础字段（可选 start_date/end_date/codes/process_num）
+finhack factor list market=cn_stock            # 列出因子库里全部因子名
+finhack factor show --factor=MA_5_0 start_date=20250101 end_date=20250110   # 看一段值 + describe
+```
+
+基础字段（`factor init` 的产物，名字是约定）：
+
+| 名字 | 含义 |
+|---|---|
+| `open` `high` `low` `close` `volume` `amount` | 开高低收 / 量 / 额（量已换成「股」、额「元」）。A 股、场内基金这些有复权因子的市场是**前复权**价；没有复权因子的市场是原始价 |
+| `open_0` `close_0` … | 与上面同名的基础字段同一口径（`factor run` 的基础字段组写出来的那一套，前复权），不是另一种复权 |
+| `open_hfq` `close_hfq` `vwap_hfq` … | **后复权**价（只在有复权因子的市场才有） |
+| `vwap` | 成交额 / 成交量 |
+| `returns` | 日收益率 |
+
+`factor init` 按**项目的股票列表**取标的：列表是全市场、但只有部分标的有行情时（`limit=50` 之后），没行情文件的标的会被跳过并一句汇总（`股票列表 5929 只，其中 5829 只 … 已跳过`），有行情的照常算完。退出码：0 成功，1 有失败的标的，3 没有任何产出（没行情 / 没列表，附「先采集」的指引）。不写 `start_date` / `end_date` = 全部历史（起点取行情里最早的年份）。
+
+## 2. 公式因子
+
+公式清单在 `data/config/factorlist/alphalist/{market}/{freq}/`，一行一条，`factor run task_list=<文件名>` 时按顺序算，因子名 = `<文件名>_<行号>`（如 `alpha101_047`）：
+
+```
+(rank(ts_argmax(signedpower((($returns < 0) ? stddev($returns, 20) : $close), 2), 5)) - 0.5)
+(-1 * correlation(rank(delta(log($volume), 2)), rank((($close - $open) / $open)), 6))
+```
+
+- **字段**：`$close` `$open` `$high` `$low` `$volume` `$amount` `$vwap` `$returns` 引用基础字段；`$因子名` 引用因子库里已有的因子（含 `pred_<model_id>`）。
+- **算子**（`finhack/factor/default/alphaEngine.py`）：
+
+  | 类别 | 算子 |
+  |---|---|
+  | 算术 | `add sub mul div sqrt abs log sign signedpower min max power`（也认 `+ - * /`） |
+  | 时序 | `ts_mean/mean ts_sum/sum ts_std/stddev ts_min/tsmin ts_max/tsmax delta delay_1/3/5/7 shift ts_rank/tsrank/rolling_rank ts_argmax ts_argmin decay_linear/decaylinear wma sma/smean count sumac product/prod regbeta` |
+  | 截面 | `rank scale`（按当天截面） |
+  | 成对 | `corr correlation covariance coviance` |
+  | 条件 | `a ? b : c`、`where(cond, a, b)`、`and`、`< <= > >= == !=` |
+  | 其它 | `sequence`、`lowday highday`、`minp` |
+
+- **执行前静态预检**：语法、算子表外的名字、实参与定义不符、窗口不是常数、`sum` 单参——这些「无论数据怎样都算不出来」的公式在加载数据前就被判掉，不再白耗内存与时间；`vwap` 这类字段引擎会从基础字段派生。
+- 结束时按原因归类汇总失败公式（`未实现算子/未知函数(indclass)：17 条 …`）。退出码：0 成功或部分失败；全部失败 3；缺基础字段 2（指引先 `factor init`）。
+
+**内置清单**：模板带 `alpha101`（`alphalist/cn_stock/x1d/`，101 条，82 条可算；17 条依赖行业中性化 `indclass`、1 条依赖市值 `cap`、1 条是清单笔误 alpha101_079）和 `alpha191`（`data/config/factorlist/alphalist/alpha191`，190 条；要算就把它复制到 `alphalist/cn_stock/x1d/` 再 `factor run task_list=alpha191`，其中依赖 `vwap` 以外的基础数据与行业 / 市值的条目同样算不出来）。标签清单在 `labellist/`（abs / excess_ret / mv / rank_ret）。
+
+**算一遍要多久**：100 只 × 7 年 × 101 条公式约 1 分钟；全市场 5,500 只 × 263 条公式约 25 分钟（进程数按可用内存封顶）。
+
+## 3. 技术指标库
+
+项目 `indicators/{market}/{freq}/` 下的 Python 模块，`factor run` 时与公式一起算（`indicatorlist` 决定算哪些模块）。一个指标就是一个函数：
+
+```python
+from finhack.factor.default.nodeRegistry import factor_node
+
+@factor_node(family='MA', kind='ts',                       # family = 指标名；kind: ts 时序 / cs 截面 / mix 整帧
+             inputs=lambda p: ['close'], outputs=lambda p: ['MA'],   # 依赖列、产出列
+             lookback=lambda p: int(p[1]) if len(p) > 1 else 90)     # 预热天数
+def MA(df, p):
+    """p = ['MA', 周期]（factorlist 里写 MA(5) → p[1]='5'）"""
+    df['MA'] = ta.MA(df['close'], int(p[1]))
+    return df
+```
+
+- 清单（`indicatorlist/{market}/{freq}/`）里一行一个：`MA(5,10,20)` `RSI(14)` `BBANDS(20)` `MFI(14)`；算出来的因子名 = `MA_5_0`、`BBANDS_20_0 / _UPPER_0 / _MIDDLE_0 / _LOWER_0`（`_0` 表示原始价口径）。
+- 模板自带 cn_stock 的全部基础指标（`ts_talib.py`：TA-Lib 全家；`basics.py`：`vwap` / `returns`；`extend.py`、`volumeprice.py`、`financial.py` …）。按模块名的首段判定类型：`ts_*` / `basics` / `extend` 时序，`cs_*` 截面，`mix_*` 整帧。
+- 指标的值随 TA-Lib 版本与缺失值处理变化，口径见 [常见问题.md](常见问题.md)。
+- dashboard「指标管理」页可以看源码、改、带预检保存、批量计算。
+
+## 4. 单因子分析
+
+```bash
+finhack factor analys --factor=alpha101_047 start_date=20230101 end_date=20251231
+finhack factor analys_all start_date=20230101 end_date=20251231
+```
+
+```
+factor_name:alpha101_047,IC=0.0355,IR=0.785,Sharpe=0.288,score=1.428      ← 入 MySQL factors_analysis
+start_date: 20230101, end_date: 20251231
+alphalens 全景：等频分箱失败（max_loss (35.0%) exceeded …）——因子每日并列取值约 95%，已改用等宽 5 档分箱。
+mean_return_by_qt …  ic_by_day …  autocorrelation …  mean_monthly_ic …
+```
+
+- 不给日期取近三年（`end_date=now`）。
+- IC = 每天截面上因子值与未来收益的 Spearman 相关；IR、夏普、score 框架自己的口径；alphalens 全景给出分位收益、IC 序列、自相关、月度 IC。排名类因子（取值大量并列）等频分箱会失败，自动改等宽分箱并写明。
+- 结果进 MySQL `factors_analysis`，dashboard 的因子分析榜、研究首页 Top 因子、因子研究页都读它。
+- `analys_all` 对因子库里全部因子各做一遍（100 只 × 7 年 × 95 个因子约 30 分钟）。
+
+## 5. 因子挖掘
+
+`finhack factor mining --method=gplearn …`（遗传规划）或 `--method=chatgpt|kimi`（LLM，要自己的 API key）：生成公式 → 计算并分析 → 好的入 `factors_mining` 表与因子库。
+
+gplearn 0.4.2 与 scikit-learn ≥ 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁；`stock25` / `stock300` 必须给，不给会报 AttributeError（已知问题）。
+
+## 6. dashboard
+
+![因子分析](assets/factor-analysis.png)
+
+![因子资产](assets/factor-assets.png)
+
+![因子研究](assets/factor-research.png)
+
+- **因子资产**：因子库目录视图（类型、起止年、代码数、大小、IC），新建公式因子、按 alphalist 重算、体检、批量删除。
+- **因子分析**：全部因子每个周期的 IC / IR / 夏普 / 覆盖度 / 换手 / 得分榜，筛选后一键进因子研究。
+- **因子研究**：单因子深度分析（Testing 检查、IS/OS、分位净值、IC 衰减、年度明细、相关性）。
+- **指标管理**：指标模块源码、预检保存、批量计算。
+- **因子挖掘**：页面挖掘与结果留档。
+
+每页的详细说明见 [Web界面.md](Web界面.md)。

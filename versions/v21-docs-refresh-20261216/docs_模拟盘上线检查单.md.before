@@ -1,0 +1,78 @@
+# 模拟盘上线检查单 v1（M8 判据产出）
+
+> 用途：策略从模拟盘（channel=paper）上实盘的 **go/no-go** 输入。
+> 依据：m8-paper-plan（三件套贯穿项）+ 三张表 schema v1。
+> 维护：阈值随样本积累修订；修订必须附 ≥20 交易日新样本的证据，禁止凭单日调参。
+
+## 1. 三张表完整性（硬性）
+
+- [ ] `data/paper/{run_id}/` 下 orders/fills/snapshots 六文件 + run_meta.json 齐全
+- [ ] `paper_replay --validate` 逐日重放校验 PASS（现金/持仓/NAV 容差 0.01 元）
+- [ ] fills 表假设字段（assumption/px_raw/slip_bps/liquidity_capped）无缺失
+- [ ] 订单终态闭合：无永久 PENDING（全部 FILLED/REJECTED/CANCELLED 且有 reason）
+
+## 2. 对账收敛（硬性）
+
+- [ ] 连续 ≥**20 个交易日**对账报表产出（`data/paper/{run_id}/recon/`）
+- [ ] NAV 日差 |diff_bp| 中位数 ≤ 20bp，且超阈日（>50bp）占比 ≤ 10%
+- [ ] 至少一次超阈差异完成**归因闭环**（attribution.md 人工归因栏已填、
+      归因类别非 OTHER_UNATTRIBUTED，或已定性为结构性白名单差异）
+- [ ] 残差（OTHER_UNATTRIBUTED 分量）|均值| ≤ 5bp——超出即存在未解释差异，不上线
+- [ ] 未归因差异期间**禁止**调整撮合/滑点参数凑收敛（先归因再调参）
+
+## 3. 结构性差异白名单（知悉即可，不阻断）
+
+以下差异为 paper 与回测的已知结构差，须在对账报告中显式列出而非掩盖：
+
+| 差异 | 来源 | 处置 |
+|---|---|---|
+| T+1 可用性 | paper 无冻结语义 | bar_replay 次日撮合天然规避日内回转；白名单 |
+| 费用 | paper fees 开关 | bar_replay 默认与回测同参；legacy 零费进白名单 |
+| 部分成交模型 | 量比截量 vs 回测随机比例 | 量比 0.15 同参；分布差异进归因 |
+| 调度视角 | 收盘后统一补放调度任务 | 全策略一致，无相对偏差 |
+
+## 4. 模拟期覆盖面（硬性）
+
+- [ ] 模拟期 ≥ 20 个交易日，且覆盖至少一项：
+  - [ ] 分红除权事件（corporate_actions 非空日 ≥ 1，engine/实盘两侧一致处理）
+  - [ ] 指数调样/停牌复牌日（snapshots 出现持仓 symbol 集变化或 volume=0 日）
+- [ ] 若未覆盖：在报告中声明「事件覆盖缺口」，上线决策人签字确认接受
+
+## 5. 撮合假设校准（bar_replay 模式硬性；legacy 免）
+
+- [ ] `paper_calibration` 对拍报告落 `reports/`：|mean|≤10bp 且 |p95|≤30bp → ACCEPT
+- [ ] REVIEW 结论时：先归因（滑点模型/量比/触达规则），修参数后重跑对账
+- [ ] 实盘通道未接通期间：本项标记 **BLOCKED（无真实成交可对拍）**，
+      禁止用合成数据代替（禁 mock 红线）——此时上线决策须显式接受
+      「未经实盘校准」风险并记录
+
+## 6. 决策规则
+
+```
+go    = 第1、2、4节全部通过 且 第5节 ACCEPT
+no-go = 任一硬性项未通过 或 残差未归因
+有条件 go = 第5节 BLOCKED 时，其余全过 + 决策人签字接受未校准风险
+```
+
+## 附：操作命令速查
+
+```bash
+# 模拟盘运行（legacy / bar_replay）
+finhack trader run --vendor=unitrader --project_path=<demo_project> \
+  market=cn_stock start_time=2024-03-01 end_time=2024-06-30 freq=1d \
+  strategy=ma_cross cash=1000000 channel=paper paper_match=bar_replay
+
+# 回放校验 / 任一日重建
+python -m finhack.trader.unitrader.paper_replay --project <demo_project> \
+  --run_id <id> --validate
+python -m finhack.trader.unitrader.paper_replay --project <demo_project> \
+  --run_id <id> --date 2024-04-15
+
+# 对账（先产回测基线：native_host.run_native 落盘前缀）
+python -m finhack.trader.unitrader.paper_reconcile --project <demo_project> \
+  --run_id <id> --bt_prefix <dir>/bt --threshold_bp 50
+
+# 校准对拍（实盘成交导出后）
+python -c "from finhack.trader.unitrader.paper_calibration import calibrate; \
+calibrate('<paper_run_dir>', '<real_fills.csv>')"
+```

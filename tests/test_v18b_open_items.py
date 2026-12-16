@@ -255,3 +255,33 @@ class TestB144CheckFileMode:
         assert ('warning', 'coverage', 'astock_basic') not in kinds               # 修前：恒报「股票列表仅 0 只」
         assert ('info', 'coverage', 'market_list_files') in kinds
 
+    def test_health_score_in_file_mode_does_not_deduct_for_missing_db(self, tmp_path, monkeypatch):
+        """B178（2026-12-16，重拍文档截图时发现）：上面把矩阵改成文件口径了，但打分还按「status != ok」扣 30 分——
+        没有采集库的项目（免费源默认落文件）`finhack check` 恒为 70 分、health_issues 写「数据库状态异常」。"""
+        import os
+        from types import SimpleNamespace
+        from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
+        from finhack.library.db import DB
+        from finhack.check.default import default_check as DC
+        kline = _kline_layout(tmp_path)
+        cfg = tmp_path / 'config'
+        cfg.mkdir()
+        (cfg / 'db.conf').write_text(f'[tushare]\ntype=sqlite\ndb=tushare\npath={tmp_path}/data/db/tushare.sqlite\n', encoding='utf-8')
+        monkeypatch.setenv('FINHACK_CONFIG_DIR', str(cfg) + os.sep)
+        monkeypatch.setattr(DC, 'BASE_DIR', str(tmp_path))
+        monkeypatch.setattr(DC, 'DATA_DIR', str(tmp_path / 'data'))
+        monkeypatch.setattr(DC, 'KLINE_DIR', str(kline))
+        DbAdapterFactory._adapters.clear()
+        DB._adapters.clear()
+        chk = DC.DefaultCheck(SimpleNamespace())
+        chk._check_database()
+        assert chk.report['data']['status'] == 'not_found' and chk.report['data']['mode'] == 'files'
+        chk.anomalies = getattr(chk, 'anomalies', [])
+        chk._calculate_health_score()
+        assert chk.report['health_score'] == 100 and chk.report['health_issues'] == [], chk.report['health_issues']   # 修前：70 / ['数据库状态异常']
+        # 真按库口径跑而库状态不对时，照旧扣分
+        chk.report['data']['mode'] = 'db'
+        chk.report['data']['file_mode'] = {}
+        chk._calculate_health_score()
+        assert chk.report['health_score'] == 70 and chk.report['health_issues'] == ['数据库状态异常']
+

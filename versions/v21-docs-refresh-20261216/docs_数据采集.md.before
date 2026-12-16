@@ -1,0 +1,107 @@
+# 数据采集
+
+FinHack 把「拿到行情和基础数据」做成三条路，**殊途同归**——最后都落成 `data/market/` 下同一套文件（或项目库里同一套表），后面的因子 → 训练 → 回测完全不区分数据从哪来。
+
+| 路 | 需要什么 | 适合 |
+|---|---|---|
+| 内置采集器 `--vendor=akshare` | `pip install -e ".[akshare]"`，不用 token | 没有 token；A 股日线 + 复权因子 + 列表 / 日历 |
+| 内置采集器 `--vendor=tushare` | tushare token（`data/config/ts.conf`） | 全市场行情 + 基本面 + 财务、基金、期货、港美股；生产级 |
+| 已有文件 / 自己写库 / 自己写适配器 | 按契约放文件或写库 | 数据在手上、或有自己的数据渠道 |
+
+- [1. 文件契约（一句话版）](#1-文件契约一句话版)
+- [2. akshare 免费源](#2-akshare-免费源)
+- [3. tushare](#3-tushare)
+- [4. 修补 / 统计 / 导出 / 对账](#4-修补--统计--导出--对账)
+- [5. 自己写适配器](#5-自己写适配器)
+- [6. 数据管理页](#6-数据管理页)
+
+完整的契约、单位口径、时区刻法、常见坑、校验器见 [数据源接入规范.md](数据源接入规范.md)。
+
+## 1. 文件契约（一句话版）
+
+日线：`data/market/kline/codebased/{market}/{freq}/{年}/{代码}.csv`，列 `time,code,open,high,low,close,volume,amount`，**A 股日线 volume 单位是「手」、amount 是「千元」**（分钟线是「股 / 元」）；列表 `data/market/reference/{market}/{market}_list.csv`；日历 `…_calendar.csv`；复权因子 `cn_stock_adj.csv`（code,date,adj_factor）。采集器写文件时自动按契约换算；自己放文件喂错单位不会报错，只会算出错的结果。`finhack kline cache market=… freq=1d year=…` 把 CSV 转成 parquet 缓存（单年、标的数 >100 时引擎走 parquet 读）。
+
+## 2. akshare 免费源
+
+```bash
+pip install -e ".[akshare]"
+finhack collector run --vendor=akshare limit=50     # 先抓 50 只
+finhack collector run --vendor=akshare              # 全市场（约 1 小时）
+```
+
+做的事：拉全市场股票列表 → 交易日历 → 逐只抓日线（2010-01-01 起，可 `start_date=`）与复权因子 → 写 CSV → 重建 parquet。输出形如：
+
+```
+股票列表 5582 只
+交易日历 7400 行（2010-01-04 ~ 2026-12-14）
+进度 50/50  {'done': 50, 'empty': 0, 'skipped': 0, 'failed': 0, 'adj_rows': 50, 'db_rows': 0}
+akshare 完成: {'done': 50, …}
+```
+
+参数（`args.conf [collector-akshare]`）：`start_date=20100101`、`limit`、`backfill=false`（只增量抓本地最大日之后的新交易日；true 回补历史）、`overwrite=false`（项目里已有 1000 只以上该市场的行情时默认拒绝重跑）、`output=files|db`（写文件还是写进项目库）、`request_interval=0.3`、`retry_waits=2,5,10`、`max_consecutive_failures=10`。
+
+- 东方财富对单 IP 限流：报 `Push2RateLimitError` 时自动退避重试，连续 10 只失败中止（退出码 3，已抓的保留）；等几分钟重跑会从断点续抓。
+- 退出码：0 正常；3 一只都没成功；4 校验未通过。`done / empty / skipped / failed` 四个计数告诉你结果。
+- 取股票列表（深交所接口）失败时不会开始采集：打印原因与办法（稍后重跑 / 把列表文件手工放到 `data/market/list/`），退出码 3，不请求行情、不写文件。
+
+## 3. tushare
+
+把 token 填进 `data/config/ts.conf` 的 `[default] token=`（只填这一行，别加引号），然后：
+
+```bash
+finhack collector run --vendor=tushare                 # 全量采集
+```
+
+十几步、按依赖顺序：股票列表 / 交易日历 / 指数列表 → 日线 / 周线 / 月线 / 复权因子 / 停牌 / 每日指标 / 资金流 → 财务（利润表 / 资产负债表 / 现金流 / 业绩预告 / 快报 / 分红 …）→ 基金 / 期货 / 港股 / 美股（按积分权限）。**空库从 2000-01-04 起逐日补齐，首次要跑很久**（生产环境每天增量约一个半小时）；数据写进采集库（默认 SQLite `data/db/tushare.sqlite`），同时导出行情文件。
+
+- tushare 按积分给接口权限：积分低的 token 有一部分接口报「没有访问该接口的权限」，采集器跳过并在日志里写明是哪些，不影响其它表。
+- 中断后重跑：检查点按「表 × 日期」记录在 `data/cache/checkpoints/`，只补缺口；失败日记进 `collector_failed_dates.json`，不满 3 次不越过检查点，3 次成已知缺口放行并提示 `collector fix`。
+- 退出码：0 正常（部分表失败仍是 0，汇总里写明）；3 一只 / 一步都没成功，或有表整表替换失败；4 校验未通过。
+- 整表替换失败（数据库报错、改名被拒等）会让本次采集以退出码 3 结束，最后列出「有 N 张表这次没有更新」的表名：这些表里仍是上一次的数据，新数据留在对应的 `*_tmp` 表；排除日志里的数据库报错后重跑即可。
+- Windows / macOS 上 tushare 日线采集模块依赖 POSIX 专有模块，会失败（已知问题）。
+
+## 4. 修补 / 统计 / 导出 / 对账
+
+```bash
+finhack collector fix --vendor=tushare                             # 扫缺失 / 异常（只报告）
+finhack collector fix --vendor=tushare auto=true                   # 自动修复
+finhack collector fix --vendor=tushare --start_date=20250601 --end_date=20250630
+finhack collector stop --vendor=tushare                            # 停止在跑的采集
+finhack collector count --vendor=tushare                           # 采集库统计：表、行数、起止日期
+finhack collector save --vendor=tushare                            # 库里的行情导出成 CSV + 重建 parquet
+finhack collector reconcile --vendor=tushare table=astock_price_adj_factor api=adj_factor like=920%.BJ
+                                                                    # 按代码与数据源对账（只报告；apply=true 才改库；since= 只看之后）
+```
+
+`count` / `reconcile` / `save` 看的是采集库；akshare 默认落文件（`output=files`）的项目里它们没有东西可统计——想统一走库就 `output=db`。
+
+## 5. 自己写适配器
+
+`{项目}/collector/{vendor}/{vendor}_collector.py` 里继承 `BaseCollector`（`finhack/collector/baseCollector.py`），只管取数，落盘口径由基类兜底：
+
+```python
+from finhack.collector.baseCollector import BaseCollector
+
+class MyVendorCollector(BaseCollector):
+    board = 'cn_stock'
+
+    def __init__(self, args=None, project_path=None):
+        super().__init__(args, project_path, source='myvendor')
+
+    def run(self) -> bool:
+        df_list = ...                                  # DataFrame: code,name,region,exchange,market,type,category,list_date,delist_date,ext_1,ext_2
+        self.write_list(self.board, df_list)           # 列表（自动校验）
+        cal = ...                                      # DataFrame: exchange,cal_date,is_open,pretrade_date
+        self.write_calendar(self.board, cal)           # 日历
+        k = ...                                        # DataFrame: time,code,open,high,low,close,volume(股),amount(元)
+        self.write_kline(self.board, '1d', k)          # 日线（自动换算成文件契约的手/千元并按年分目录）
+        return self.collect()                          # 收尾校验 + 重建 parquet
+```
+
+然后 `finhack collector run --vendor=myvendor`。字段契约、单位换算、时区、常见坑、校验器全部在 [数据源接入规范.md](数据源接入规范.md)。
+
+## 6. 数据管理页
+
+![数据管理](assets/data-management.png)
+
+dashboard「数据管理」：健康检查（`finhack check` 的 0～100 分）、数据供应（有没有配行情源）、页面上发起 tushare 采集（增量 / 全部、自动修复）、K 线缓存重建、数据异常与同步检查点、市场对比矩阵（每市场每频率的代码数 / 起止日 / 数据量 / 缓存与因子大小）、存储分布。没有采集库（akshare 落文件）的项目按行情文件口径统计，矩阵标签是「行情年目录数 / 行情记录数(估)」。

@@ -4,8 +4,8 @@
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 
-> **当前状态（2026-12-15）**：持续修复中。最近一次在全新的机器环境里按本页实测（Ubuntu）：安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（每次推送 CI 自动跑，macOS / Windows / Ubuntu 三个平台的冒烟 job 全绿）；从新建项目到 Web 界面的全流程在 Python 3.13 走了一遍。
-> 本页所有截图与命令行输出都来自一次真实的演示项目（100 只 A 股、2019～2025 日线），演示数据的做法见 [docs/快速开始.md](docs/快速开始.md)。
+> **当前状态（2026-12-16）**：持续修复中。安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（每次推送 CI 自动跑，macOS / Windows / Ubuntu 三个平台的冒烟 job 都在矩阵里）；从新建项目到 Web 界面的全流程在 Python 3.13 上按本页原样重放（最近一次：2026-12-16，8 步全部退出码 0、日志 0 条 traceback）。
+> 本页的命令行输出与截图都来自同一份演示项目——按下面「十分钟跑通全流程」搭起来的 100 只 A 股项目（外加 8 个主要指数，2019～2025 日线），截图是框架内置的 dashboard 页面。数据不同，数字自然不同；演示数据的来源见 [docs/快速开始.md](docs/快速开始.md)。
 > 2025-04 之前的旧主线保留在标签 `legacy-main-20250402`。
 
 ## 项目介绍
@@ -28,6 +28,7 @@
 - **多进程**：回测、因子计算、训练都支持多进程，能用满服务器。
 - **项目隔离**：每个 `finhack project create` 出来的目录是一套独立的配置、策略、指标与数据，适合多用户、多策略集。
 - **存储可换**：行情 / 基础数据的采集库默认是一个 SQLite 文件（零安装），也可以换成 MySQL 或 DuckDB；框架自己的表在 MySQL。
+- **出了问题会直说**：缺数据、缺服务、配置不对、行情文件损坏，命令打印「缺什么、怎么办」并非零退出，不静默产出空结果或残缺结果。
 
 ## 项目许可
 
@@ -41,7 +42,7 @@
 | 操作系统 | Linux（Ubuntu 实测） | Windows / macOS 在 GitHub 的 runner 上实测过「安装 + 关键模块导入 + 命令行冒烟 + 全量测试（macOS）」，真机上的全流程尚未跑过；已知仍依赖 POSIX 专有模块、在这两个系统上会失败的功能：dashboard 的部分写库接口与「停止采集」、tushare 日线采集模块。**macOS 安装后另需 `brew install libomp`**（见下面「安装」第 1 步的说明） |
 | Python | **3.11 ～ 3.13**，其中 3.11 需 3.11.5 及以上 | 三个版本均实测：安装 + 自带测试 + 全流程。**3.10 及以下不再支持**（2026-12-12 起）：pillow / soupsieve / filelock 的安全修复版本要求 3.11+，留在 3.10 上只能装带已知漏洞的旧版，`pip install` 会直接提示 Python 版本不符 |
 | | 暂不支持 3.14 | 见表下说明 |
-| MySQL | 8.x（`script/docker.sh` 用的是官方 `mysql:latest`） | 框架自己的表（因子分析、模型、训练任务……）。`bash script/docker.sh` 一键起容器；**用自建的 MySQL 要先导入表结构**：`mysql -u root -p <数据库> < database/finhack_structure.sql`，再把 `db.conf` 的端口、口令改成你自己的 |
+| MySQL | 8.x（`script/docker.sh` 用的是官方 `mysql:latest`） | 框架自己的表（因子分析、模型、训练任务……）。`bash script/docker.sh` 一键起容器（只绑定 127.0.0.1）；**用自建的 MySQL 要先导入表结构**：`mysql -u root -p <数据库> < database/finhack_structure.sql`，再把 `db.conf` 的端口、口令改成你自己的 |
 | Redis | 可选 | 缓存。不装也能跑回测，缓存自动降级为文件 |
 
 **暂不支持 Python 3.14**：锁文件里 17 个带 C 扩展的依赖（numpy / pandas / scipy / matplotlib / lightgbm 依赖等）还没有 3.14 的预编译包，`pip install` 会转源码编译并失败。`setup.py` 的 `python_requires` 写了 `<3.14`，会直接提示 Python 版本不符；等依赖补齐 3.14 的包后再放开。
@@ -91,7 +92,7 @@ python -m pytest tests -q              # 可选：仓库自带测试（零网络
 
 ## 十分钟跑通全流程
 
-下面每一条都在真实项目里按原样执行过（2026-12-16，Ubuntu，Python 3.13；演示项目用 100 只 A 股 2019～2025 的日线；8 步全部退出码 0、日志里 0 条 traceback）。耗时取决于机器与数据量，这里只给量级。
+下面每一条都在真实项目里按原样执行过（2026-12-16，Ubuntu，Python 3.13；演示项目用 100 只 A 股 2019～2025 的日线；8 步全部退出码 0、日志里 0 条 traceback）。各步耗时见代码块后面的小表——量级仅供参照，取决于机器与数据量。
 
 ```bash
 # 1) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
@@ -110,7 +111,8 @@ finhack factor init market=cn_stock                 # 不写 start_date/end_date
 
 # 4) 算因子（内置 alpha101 公式集；结果 data/factors/matrix/cn_stock/1d/<年>/<代码>/alpha101_001.pkl …）
 finhack factor run market=cn_stock task_list=alpha101   # 不写区间 = 有基础字段的年份全算
-#    → 【finhack】alpha 公式 101 条：成功 82、失败 19（失败清单按原因归类：未实现算子 indclass 17 条、cap 1 条、清单笔误 1 条）
+#    → 【finhack】alpha 公式 101 条：成功 82、失败 19
+#      （失败清单按原因归类：未实现算子 indclass 17 条、cap 1 条、公式语法错误 1 条——清单里的笔误 alpha101_079）
 
 # 5) 训练一个模型（lightgbm；模型 → data/models/，预测 → 因子 pred_<model_id>，训练记录 → MySQL）
 #    end_date 是「训练 + 验证」的终点；预测段 = [end_date, end_date + 3 年)。
@@ -126,22 +128,38 @@ finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
 # 6) 回测。模板自带三份策略，不用写代码就能跑出有进有出的曲线：
 #    a) 均线交叉（5 日均线上穿 20 日买入、下穿卖出，最多持有 10 只）
 finhack trader run --vendor=backtest strategy=ma_cross start_time=2024-01-02 end_time=2025-12-31
-#      → 回测绩效 - 总收益: 80.78% (净盈亏 +807,818 元, 期末权益 1,807,818 元), 年化收益: 36.02%, 夏普比率: 1.00, 最大回撤: -29.40%
-#        基准收益率 - 总收益: 33.58%   超额收益: 47.21%   跟踪误差 26.42%   信息比率 1.79   成交 516 笔
+#      → 回测绩效 - 总收益: 80.7818% (净盈亏 +807,818.14 元, 期末权益 1,807,818.14 元), 年化收益: 36.02%, 夏普比率: 1.00, 最大回撤: -29.40%, 盈利日占比: 50.93%, 交易次数: 516
+#        基准收益率 - 总收益: 33.58%, 年化收益: 19.27%
+#        超额收益 - 超额收益: 47.21%, 跟踪误差: 26.42%, 信息比率: 1.79
 #    b) 用刚训练的模型选股：每个交易日买预测值最高的 5 只、持有 5 天（model_id 换成第 5 步打出的）
 finhack trader run --vendor=backtest strategy=ml_topn model_id=<model_id> start_time=2024-01-02 end_time=2025-12-31
+#      → 总收益: 1.3194% (净盈亏 +13,193.78 元, 期末权益 1,013,193.78 元), 年化收益: 0.68%, 夏普比率: -0.10, 最大回撤: -20.22%, 盈利日占比: 43.92%, 交易次数: 774（演示用，不是一条值得抄的曲线）
 #    c) 买入持有冒烟（默认买 600036.SH，按资金买满；只验证链路）
 finhack trader run --vendor=backtest start_time=2024-01-02 end_time=2024-06-28
+#      → 总收益: 22.7525% (净盈亏 +227,525.22 元, 期末权益 1,227,525.22 元), 年化收益: 55.51%, 夏普比率: 2.72, 最大回撤: -10.74%, 盈利日占比: 47.86%, 交易次数: 1
 finhack trader show --id=<回测结果已保存: …/<instance_id>.pkl 里的 instance_id>   # 命令行看一份已落盘回测的绩效摘要
 
 # 7) 模拟盘（不对接任何交易网关、不下单；委托 / 成交 / 快照 → data/paper/{run_id}/）
 finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=ma_cross \
     start_time=2025-09-01 end_time=2025-12-31
-#    → [PAPER] run_id=paper_…_cn_stock_ma_cross_1d_legacy   [VERIFY-unitrader] orders_submitted=134 fills=134
+#    → [PAPER] run_id=paper_…_cn_stock_ma_cross_1d_legacy
+#      [VERIFY-unitrader] channel=paper total_return=-12.5407% final_equity=874593.0 orders_submitted=134 fills=134 equity_points=83
 
 # 8) Web 界面
 finhack server run port=5055                       # 浏览器打开 http://localhost:5055/dashboard
 ```
+
+这一遍（100 只标的、2019～2025 日线、8 进程、普通 Linux 服务器）各步的耗时：
+
+| 步 | 做什么 | 耗时 |
+|---|---|---|
+| 1 | 新建项目 | 2 s |
+| 2 | 采行情 | 不计：这一遍直接用演示项目的行情文件（重放当天东方财富对本机限流）；采集器本身的用法见 [docs/数据采集.md](docs/数据采集.md) |
+| 3 | `factor init`（100 只，169,032 行） | 4 s |
+| 4 | `factor run` alpha101（82 条成功） | 96 s |
+| 5 | `trainer run` lightgbm | 64 s |
+| 6a / 6b / 6c | 回测 ma_cross / ml_topn / buyhold（2024-01-02 ～ 2025-12-31） | 177 s / 113 s / 20 s |
+| 7 | 模拟盘（2025-09-01 ～ 2025-12-31） | 1 s |
 
 ![命令行走一遍：版本 → 体检 → 因子列表 → 回测 → 模拟盘](docs/assets/demo-cli.gif)
 
@@ -177,13 +195,63 @@ class MaCrossStrategy:
 
 完整的策略 API（`context` 字段、`get_quotes` / `get_klines` / `get_factors`、下单与查询函数、A 股规则参数、结果文件）见 [docs/回测与策略.md](docs/回测与策略.md)。
 
+**两个策略目录：`strategies/` 与 `strategy/`**。新建的项目里有两个放策略的目录，名字只差一个 `s`，读它们的宿主不同、写法也不同，文件**不能互相搬**：
+
+| 目录 | 谁在读 | 策略怎么写 |
+|---|---|---|
+| `strategies/{market}/{name}.py` | 回测 `--vendor=backtest`、模拟盘 / 实盘 `--vendor=unitrader`，以及 rqalpha / backtrader 等外部引擎宿主——**新项目只用这个** | 一个由 `__strategy__` 导出的类（上面的写法）；模板自带 `strategies/cn_stock/buyhold.py`、`ma_cross.py`、`ml_topn.py` |
+| `strategy/{name}.py` | **旧版实盘宿主**（不带 `--vendor` 的 `finhack trader run` / `auto`，以及模板 `trader/qmt`、`trader/miniqmt`、`trader/sim` 下 2023 年的项目级宿主）——为还在用旧版的项目保留 | 模块级函数 `initialize(context)`、`run_daily(...)`，即其中的 `DemoStrategy.py` 这类 |
+
+在新项目里不带 `--vendor` 直接 `finhack trader run`，命令会提示改用 `--vendor=backtest` / `unitrader`（退出码 2）。细节见项目里的 `strategy/README.md`（建项目时一起拷进去）。
+
+> **已知问题（B176）**：框架自带一个新版 rqalpha 回测引擎的「转接头」（读 `strategies/`），但项目模板里还留着 2023 年的老转接头（`trader/rqalpha/`，读 `strategy/`），而框架的规矩是「项目自己的文件优先于框架自带的」——所以**新建项目里 `finhack trader run --vendor=rqalpha` 实际用的是老转接头**，放在 `strategies/` 里的策略它会找不到。要用框架自带的新版，删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的；已建好的项目同样适用）。
+
 几件上手的头一个小时就会遇到的事：
 
 - **先小范围试**。`limit=50`（采集）、`codes=600036.SH,000001.SZ`（`factor init` / `factor run`，只算这两只）、`start_date` / `end_date`（圈一小段日期）——参数都可以直接跟在命令后面，写法 `key=value`、`--key=value`、`--key value` 三种等价，优先级高于配置文件。
 - **训练用的标的太少时，IC 会显示 `0 个交易日`**。评分只对「同一天截面不少于 10 只」的交易日计算，两三只标的试跑出不来分数是正常的，模型和预测都已经生成（换成几十只标的就有分数）。
 - **基准**：命令行与 dashboard 的默认基准都取 `MARKET_CONFIG`（cn_stock 是 `000300.SH`，其它市场见 `finhack/library/market_context.py`；加密市场是 `BTCUSDT`，采了现货 / 永续行情就能算。港股 / 美股默认写的 `HSI` / `SPX` 目前没有对应的指数行情可采，回测按「基准行情没入库」处理——要算基准得自己把指数日线采进来再指定代码）；要换就在 `data/config/args.conf` 的 `[trader]` 写 `benchmark=<代码>`，或在 dashboard 的回测页里选。基准行情没入库时绩效里不算基准收益 / 跟踪误差 / 信息比率（日志会说）。
-- **缺东西时命令会直说**。缺前置数据（比如没跑 `factor init` 就 `trainer run`）、缺服务（MySQL / Redis 没起），命令会打印「缺什么、怎么办」并非零退出，不会静默产出空结果。
+- **日线回测的撮合时点是有意设计的**：策略在 14:50 挂的市价单在当日收盘撮合（成交价 = 当日收盘价 ± 滑点），取数接口只给「当前时间之前」的数据——这是防未来的「日线收盘守卫」，不是缺陷。
+- **缺东西时命令会直说**。缺前置数据（比如没做 `factor init` 就 `factor run`）、缺服务（MySQL / Redis 没起），命令会打印「缺什么、怎么办」并非零退出（见下面的「退出码」），不会静默产出空结果。
 - 采集器第二次写同一天的数据时是「先删当天、再追加」；删没执行就不写这一天（不会出现同一天两份）。
+
+## 命令行：参数写法、帮助与退出码
+
+参数写法：`finhack trader run --vendor=backtest market=cn_stock strategy=ma_cross`。帮助分三层：`finhack -h`（全部命令）、`finhack <模块> -h`（模块的动作与参数）、`finhack <模块> <动作> -h`（某个动作的参数、必填项、示例、退出码）；模块 / 动作 / `--vendor` 写错会列出可用项（退出码 2），必填参数缺了会说清怎么给。模块能配的全部参数见 `data/config/args.conf`。
+
+**退出码**（写脚本、定时任务时按它判断）：
+
+| 退出码 | 含义 | 典型场景 |
+|---|---|---|
+| 0 | 成功 | 「部分失败」仍是 0，汇总里写明：`factor run` 82 成功 19 失败、tushare 部分接口无权限 |
+| 1 | 一般失败 | 未归类的异常（带 traceback）；`factor init` 有失败的标的；`project create` 时目录已存在；`trainer run` 的训练数据为空（异常消息里写了依次检查什么） |
+| 2 | 用法错误 / 没有开始 | 模块、动作、`--vendor` 写错；必填参数缺失；`factor run` 缺 `task_list` / 清单不存在 / 缺基础字段 |
+| 3 | 采集没有成功，或**整表替换失败** | akshare 一只都没成功 / 熔断中止；tushare token 无效 / 额度用尽；tushare 采集结束时列出「有 N 张表这次没有更新」（见下面「数据采集」）；`factor init` 没有任何产出、`factor run` 全部公式失败 |
+| 4 | 用户侧原因，消息写清怎么办、不出 traceback | **行情文件读不出来**（见下一节）；回测 / 模拟盘区间内一行行情都没有；采集器写后校验未通过 |
+
+每个动作的退出码也可以在 `finhack <模块> <动作> -h` 里看到。
+
+## 行情文件读不出来时怎么办（`core.conf` 的 `[kline] corrupt_policy`）
+
+行情文件**在、但读不出来**（文件损坏、没有读权限、列数不对、写到一半被掐断）不算「没有这段数据」。框架按项目 `data/config/core.conf` 里 `[kline] corrupt_policy` 处理，三种都支持：
+
+| 取值 | 行为 | 退出码 |
+|---|---|---|
+| `error`（**默认**） | 报错中止：消息写明是哪个文件、怎么修（重新采集对应标的这段时间的行情，或从备份恢复）。年份 CSV 坏时先试从整年 parquet 分片把这一年补回来（逐个核对），补上了照常跑、补不上才报错 | **4** |
+| `warn` | 带着缺口继续，每个坏文件记一条 ERROR；命令结束前汇总列出本次读到的坏文件（已补回 / 带着缺口 / 跳过各几个） | 0 |
+| `skip` | 静默跳过（2026-12-16 之前的行为） | 0 |
+
+```ini
+# data/config/core.conf
+[kline]
+corrupt_policy=error        # error / warn / skip；环境变量 FINHACK_KLINE_CORRUPT_POLICY 可临时覆盖
+```
+
+- 判定规则：文件里的行一行都解析不出时间（列数变多的坏文件 `read_csv` 不报错而是整体错位，列数变少则补 NaN，两种都要自己判）。
+- 只有个别坏行（时间解析不出 / 没有收盘价，多半是最后一行写到一半被掐断）的文件不算读不出来：运行时丢弃这些行，并对每个文件告警一次（2026-12-16 之前这些 NaN 行会原样进入行情）。
+- **行为变化（2026-12-16 起）**：带着坏行情文件的项目，回测 / 因子计算从「无声地少一段」变成退出码 4；要旧行为把 `corrupt_policy` 设成 `skip`。
+
+更细的说明见 [docs/数据格式.md](docs/数据格式.md)。
 
 ## 命令一览
 
@@ -199,8 +267,8 @@ class MaCrossStrategy:
 | `trainer` | `run` / `auto` | 训练一个模型 / 自动批量训练 |
 | `trader` | `run` / `auto` / `show` | 回测、模拟盘、实盘（按 `--vendor`）；定时跑；看结果 |
 | `server` | `run` | 起 Flask server + dashboard |
-
-参数写法：`finhack trader run --vendor=backtest market=cn_stock strategy=ma_cross`。帮助分三层：`finhack -h`（全部命令）、`finhack <模块> -h`（模块的动作与参数）、`finhack <模块> <动作> -h`（某个动作的参数、必填项、示例、退出码）；模块 / 动作 / `--vendor` 写错会列出可用项（退出码 2），必填参数缺了会说清怎么给。模块能配的全部参数见 `data/config/args.conf`。
+| `run` | `finhack run --steps=factor,trader …` | 一条命令串起 因子 → 分析 → 训练 → 回测（`finhack run -h`；全局帮助里没列） |
+| `helper` | `finhack helper run --vendor=struct` | 辅助工具（`finhack helper -h`；全局帮助里没列） |
 
 ## Web 界面
 
@@ -229,9 +297,9 @@ class MaCrossStrategy:
 时区刻法、常见坑，全部写在 **[docs/数据源接入规范.md](docs/数据源接入规范.md)**。不想读文档也行：
 `finhack.library.datasource_schema` 里有校验器，数据不合契约会直接告诉你哪不对。
 
-关于 tushare 那条路的两点：`collector run` 是**全量**——十几步、全市场几千只、空库从 2000-01-04 起逐日补齐，首次要跑很久，之后每天只补新交易日（生产环境约一个半小时）；tushare 按积分给接口权限，积分低的 token 会有一部分接口报「没有访问该接口的权限」，采集器会跳过并在日志里写明是哪些，不影响其它表。
+关于 tushare 那条路的四点：`collector run` 是**全量**——十四步、全市场几千只、空库从 2000-01-04 起逐日补齐，首次要跑很久，之后每天只补新交易日（生产环境约一个半小时）；tushare 按积分给接口权限，积分低的 token 会有一部分接口报「没有访问该接口的权限」，采集器会跳过并在日志里写明是哪些，不影响其它表；token 为空 / 无效时开工前就报「怎么办」并以退出码 3 结束，不会逐日空转几个小时；**整表替换失败不再「假成功」**——每张表写完临时表后要换成正式表，替换失败（数据库报错、改名被拒）时命令以**退出码 3** 结束，并列出「有 N 张表这次没有更新」的表名：这些表里仍是上一次的数据，新数据留在对应的 `*_tmp` 表，排除日志里的数据库报错后重跑即可（会先删临时表再来）。
 
-免费源（akshare）的两点：东方财富对单个 IP 限流，报 `Push2RateLimitError` 时等几分钟再跑，采集器支持断点续采；一个项目里已经有 1000 只以上该市场的数据时默认拒绝重跑（防覆盖），确认要覆盖加 `overwrite=true`。
+免费源（akshare）的三点：东方财富对单个 IP 限流，报 `Push2RateLimitError` 时等几分钟再跑，采集器支持断点续采；取股票列表失败时不会开始采集（退出码 3，不请求行情、不写文件）；一个项目里已经有 1000 只以上该市场的数据时默认拒绝重跑（防覆盖），确认要覆盖加 `overwrite=true`。
 
 **没有 token，五分钟跑通**：`pip install -e ".[akshare]"` → `finhack project create -p ~/p && cd ~/p` →
 `finhack collector run --vendor=akshare limit=50` → `finhack factor init market=cn_stock` → `finhack trader run --vendor=backtest strategy=ma_cross`。
@@ -241,7 +309,7 @@ class MaCrossStrategy:
 ## 数据库
 
 - **采集库**（行情、基础数据，`data/config/db.conf` 的 `[tushare]` 节）：新项目默认 **SQLite 单文件** `data/db/tushare.sqlite`，不用装、不用配；采集任务写库的同时 dashboard、因子计算照常读。
-- **框架库**（因子分析、模型、训练任务等，`[finhack]` / `[finhackcn]` 节）：**MySQL**，表结构在 `database/finhack_structure.sql`（`script/docker.sh` 自动导入；自建 MySQL 手动导一次）。
+- **框架库**（因子分析、模型、训练任务等，`[finhack]` / `[finhackcn]` 节）：**MySQL**，表结构在 `database/finhack_structure.sql`（`script/docker.sh` 自动导入；自建 MySQL 手动导一次；库不存在时按 `db.conf` 自动建库，框架表缺失时自动补建）。
 - **缓存**（`[redis]`）：Redis，可选。
 - **DuckDB** 可以当采集库（`type=duckdb`），但不是默认：它同一时间只允许一个进程打开库文件、库文件格式不向下兼容、先删再写会让文件只增不减。已经用 DuckDB 建了库的项目，`python script/migrate_duckdb_to_sqlite.py <项目目录>` 一条命令迁回 SQLite。
 
@@ -251,7 +319,7 @@ class MaCrossStrategy:
 
 ```
 finhack/                      框架源码（pip install -e . 装的就是它）
-├── core/                     命令行入口、参数解析、项目创建、模块加载
+├── core/                     命令行入口、参数解析与帮助（cli_spec.py）、项目创建、模块加载
 ├── library/                  配置、日志、数据库适配器（SQLite / MySQL / DuckDB）、缓存、数据访问
 ├── collector/                采集器：tushare/、akshare/，以及落盘基类 baseCollector.py
 ├── factor/                   因子计算 / 分析 / 挖掘
@@ -275,8 +343,9 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 │   ├── db/                   采集库（默认 tushare.sqlite）
 │   ├── factors/ models/ preds/ reports/ paper/ backtest/   各步骤的产出
 │   └── cache/ logs/
-├── strategies/{market}/      策略（模板自带 buyhold / ma_cross / ml_topn）
-├── strategy/                 旧版实盘宿主的策略目录（新项目不用管，见其中 README.md）
+├── strategies/{market}/      策略（模板自带 buyhold / ma_cross / ml_topn）——回测 / 模拟盘读这里
+├── strategy/                 旧版实盘宿主的策略目录（新项目不用管，区别见其中 README.md）
+├── trader/                   模板带的旧版宿主项目级副本（qmt / miniqmt / sim / rqalpha；见上面 B176）
 └── indicators/               指标库（模板自带 cn_stock 的全部基础指标）
 ```
 
@@ -284,6 +353,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 
 | 文档 | 内容 |
 |---|---|
+| [docs/README.md](docs/README.md) | 文档索引：按顺序读哪几篇、按主题怎么查 |
 | [docs/安装.md](docs/安装.md) | 环境要求、三平台安装步骤与各自会遇到的报错、MySQL / Redis（含自建 MySQL 导表结构）、验证安装、升级与回滚 |
 | [docs/快速开始.md](docs/快速开始.md) | 十分钟全流程逐条讲解与真实输出、演示数据怎么来的、自己写第一份策略 |
 | [docs/命令行参考.md](docs/命令行参考.md) | `finhack` 全部模块与动作：参数、示例、输出、退出码、已知问题 |
@@ -291,11 +361,11 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 | [docs/数据采集.md](docs/数据采集.md) | 三条数据路径、内置采集器的用法（采集 / 修补 / 统计 / 导出 / 对账）、数据管理页 |
 | [docs/因子.md](docs/因子.md) | 因子计算：init / run、公式语法与内置算子、指标库、因子分析 / 研究 / 挖掘、因子资产页 |
 | [docs/模型训练.md](docs/模型训练.md) | trainer run / auto：特征与标签、三个日期、产物（模型 / 预测因子 / 训练记录）、模型训练与管理页 |
-| [docs/回测与策略.md](docs/回测与策略.md) | 策略 API（context / 行情 / 下单）、A 股规则参数、结果与报告、回测中心 / 策略库 / 策略中心 / 多引擎对账 |
+| [docs/回测与策略.md](docs/回测与策略.md) | 策略 API（context / 行情 / 下单）、A 股规则参数、撮合时点、两个策略目录、结果与报告、回测中心 / 策略库 / 策略中心 / 多引擎对账 |
 | [docs/模拟盘与实盘.md](docs/模拟盘与实盘.md) | 模拟盘：怎么跑、三张表、对账、上线前检查单；实盘通道接入 |
 | [docs/数据库与存储.md](docs/数据库与存储.md) | 三个连接各自的角色、换后端、DuckDB 的限制、迁移脚本、`DB` 接口约定、性能参考 |
 | [docs/数据源接入规范.md](docs/数据源接入规范.md) | 接入任何行情的三条路：文件契约、单位口径、时区刻法、落盘基类、常见坑、校验器 |
-| [docs/数据格式.md](docs/数据格式.md) | 项目 `data/` 下各类文件的格式（K 线、因子、模型、预测、报告） |
+| [docs/数据格式.md](docs/数据格式.md) | 项目 `data/` 下各类文件的格式（K 线、因子、模型、预测、报告）；行情文件读不出来时的三种策略 |
 | [docs/架构与扩展.md](docs/架构与扩展.md) | 一条 `finhack` 命令从入口到执行怎么走、模块 / vendor / 项目模板的加载、怎么加自己的模块与数据源 |
 | [docs/常见问题.md](docs/常见问题.md) | 安装、采集、因子、训练、回测、Web 界面的常见问题 |
 | [docs/模拟盘三张表schema.md](docs/模拟盘三张表schema.md) / [模拟盘上线检查单.md](docs/模拟盘上线检查单.md) | 模拟盘委托 / 成交 / 快照三张表的字段与状态机；上线前检查单 |
@@ -308,19 +378,22 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 
 - **`finhack` 命令找不到**：环境没激活，或者没在仓库目录下执行 `pip install -e .`。
 - **`TA-Lib` 装不上**：锁的是 0.8.4，用的是 PyPI 的预编译 wheel，不需要另装 C 库；装不上多半是 Python 版本不在 3.11 ～ 3.13 里。
-- **技术指标的值和以前（TA-Lib 0.6.x）或别的软件对不上**：库从 0.6 升到 0.8 后有五处是算法层面变了，不是算错——`MFI` 的取值、`MAXINDEX` / `MININDEX` / `MINMAXINDEX` 在窗口里最高 / 最低价出现多次时取后出现的那一次（以前取先出现的）、`STOCHRSI` 在 RSI 一段恒定（%K 分母为 0）的那一根给 0（以前给 100）、全平输入上的 `RSI` 给 50（以前给 0）；其余指标只有浮点末位差（相对量级 1e-10 以内）。`APO` / `PPO` 在模板里显式用 SMA，库默认值变成 EMA 不影响它。另外：行情里的缺失值（NaN / ±inf）会让指标变成坏值——输入里一旦有 NaN，`RSI` 从那一根起恒为 50、`ADX` 冻结在最后一个值、`CMO` / `STOCHRSI` 恒为 0（看起来像正常值，其实不是），`EMA` / `MACD` / `MFI` 之后全是 NaN（0.6.x 则是 RSI / ADX / CMO / BETA / CORREL / MFI 从那一根起全是 NaN）。所以时序指标按**缺失率**处理：输出区间内、本指标用到的输入列缺失的 bar 不超过 30% 时，把缺失的 bar 剔除后照常计算、照常入库（那几根不落值，日志 INFO）；超过 30% 时告警（WARNING，逐只 + 一组一条汇总）并拒绝入库——这只股票这组指标不算、不写文件，同组其它股票照常。门槛可用环境变量 `FINHACK_INDICATOR_NAN_RATE_MAX` 改（0～1，默认 0.30）。横截面（cs）与整帧对齐（mix）两类指标不在此规则内。
+- **技术指标的值和以前（TA-Lib 0.6.x）或别的软件对不上**：锁的 `TA-Lib==0.8.4`；库从 0.6 升到 0.8 后有五处是算法层面变了，不是算错。另外行情里的缺失值会让指标变成坏值，所以时序指标按缺失率处理（缺失的 bar 不超过 30% 时剔除后照常算，超过则告警并拒绝入库，门槛 `FINHACK_INDICATOR_NAN_RATE_MAX`）。两件事的细节都写在 [docs/因子.md](docs/因子.md#3-技术指标库)。
 - **`pip install` 提示 Python 版本不符**：见上面「环境要求」——3.10 及以下、3.14 都不支持，`setup.py` 写死了范围。
 - **训练后 `score(IC)=0.0000 (0 个交易日)`**：标的太少（截面不足 10 只的交易日不计分），见上面「十分钟跑通全流程」。
 - **训练记录没进 MySQL / dashboard 的模型管理是空的**：MySQL 里没有表结构。框架表（auto_train / backtest / factors_analysis / …）缺失时训练 / 因子分析会按 `database/finhack_structure.sql` 自动补建（日志里「框架库缺表 … 已自动建好」）；仍为空多半是连错了库（看 `db.conf` 的 `[finhack]`）。
 - **采集报 `Push2RateLimitError`**：东方财富限流了本机 IP，等几分钟再跑（断点续采，不会重抓）。
 - **采集报「目标项目已有 N 只 … 的数据，默认拒绝」**：防覆盖护栏。第一次采集在写完列表后中断、行情文件一个都没有时也会触发，确认要覆盖加 `overwrite=true`。
+- **采集结束说「有 N 张表这次没有更新（整表替换失败…）」，退出码 3**：某几张表写完临时表后没能换成正式表（多半是数据库报错 / 改名被拒）——正式表还是上一次的数据，新数据在 `*_tmp` 表里。看上面日志里的数据库报错，排除后重跑（会先删临时表再来）；空库第一次采集时这些表会是空的。
+- **回测 / 因子计算退出码 4，提示「行情文件读不出来」**：某个行情文件在但读不出来（损坏 / 列数不对 / 没有读权限）。按提示重新采集那段时间的行情，或把文件从备份恢复；确实要带着残缺数据跑，把 `data/config/core.conf` 的 `[kline] corrupt_policy` 设成 `warn`（继续、结束时列出坏文件）或 `skip`（静默跳过），见上面「行情文件读不出来时怎么办」。
 - **日志里出现 `DuckDB 库文件 … 正被另一个进程（PID …）打开`**：只有把采集库配成 DuckDB 才会看到——另一个进程正在用这个库（DuckDB 同一时间只允许一个进程打开）。等它结束，或把 `db.conf` 里 `[tushare]` 改回 `type=sqlite`。
 - **`factor init` 提示「其中 N 只 … 没有任何行情文件，已跳过」**：股票列表是全市场的，但只有部分标的有行情文件（比如 `limit=50` 之后）——这是正常的，有行情的标的照常算完；要算别的标的先把它们的行情采 / 拷进来。
 - **`finhack check` 的矩阵标签是「行情年目录数 / 行情记录数(估)」**：说明项目没有采集库（免费源默认落文件），体检按 `data/market/kline/` 的行情文件统计（记录数是抽样估算），不是数据有问题。
 - **MySQL 不可达**：命令会明确报错并说明怎么办，不再静默回退到内存库（确需旧行为：`FINHACK_DB_FALLBACK_SQLITE=1`）。
 - **想固定用文件缓存**：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
-- **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079 多了一个右括号）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
+- **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
 - **`factor mining --method=gplearn`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁（日志「tags 兼容补丁已应用」）；`stock25` / `stock300` 必须给；GPT / Kimi 两条路需要自己的 API key。
+- **`finhack trader run --vendor=rqalpha` 找不到 `strategies/` 里的策略**：项目模板里的旧转接头 `trader/rqalpha/` 挡住了框架自带的新版（B176，见上面「两个策略目录」）；删掉项目里的 `trader/rqalpha/` 即可。
 
 ## 更新、回滚、参与开发
 
@@ -331,6 +404,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 ## TODO List
 
 - alpha101 中依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 的 gplearn 路径（与 scikit-learn 1.6 的兼容）
+- 项目模板里的旧版 rqalpha 转接头（`trader/rqalpha/`）是否删除（B176）
 - 期货、外汇、美股、数字货币的数据、回测与实盘（数据接入规范已就绪，行情源待补）
 - Windows / macOS 的真机实测与 POSIX 依赖清理
 - Python 3.14（等依赖的预编译 wheel 齐了放开 `setup.py` 的上限）

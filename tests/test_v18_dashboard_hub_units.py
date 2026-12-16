@@ -32,3 +32,15 @@ class TestB156HubUnits:
         paper = [l for l in src.split('\n') if "kind:'paper'" in l][0]
         assert 'ret:b.total_return' in native                 # 回测 pkl 里是小数
         assert 'p.ret_pct/100' in paper                       # 模拟盘 ret_pct 是百分数
+
+    def test_vendor_rows_normalise_max_drawdown_too(self):
+        """B177（2026-12-16，重拍文档截图时发现）：B156 只把 vendor 行的 total_return 除以 100，max_drawdown 漏了——
+        表格那一列按小数用 pct() 渲染，模拟盘 / 外部引擎的回撤大 100 倍（−19.14% 显示成 −1914.59%）。
+        VendorResult.summary 的 total_return 与 max_drawdown 都是 round(x * 100, 4)（vendor_common/base.py）。"""
+        src = _hub_runs_src()
+        vendor = [l for l in src.split('\n') if "kind:'vendor'" in l][0]
+        assert re.search(r"dd:\s*s\.max_drawdown\s*!=\s*null\s*\?\s*s\.max_drawdown\s*/\s*100\s*:\s*null", vendor), \
+            'vendor 行的 max_drawdown 也是百分数，要除以 100 再与 native（小数）同列显示'
+        html = open(HTML, encoding='utf-8').read()
+        cell = [l for l in html.split('\n') if 'r.dd!=null' in l]
+        assert cell and 'pct(ret(r.dd))' in cell[0], 'hub 表格的回撤列按小数渲染（pct）——三类行的 dd 必须同口径'
