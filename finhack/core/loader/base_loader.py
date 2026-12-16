@@ -35,7 +35,21 @@ class BaseLoader():
             
         self.module_path="finhack."+self.module_name+"."+self.vendor+"."+self.vendor+'_'+self.module_name
         self.user_module_path=BASE_DIR+"/"+self.module_name+"/"+self.vendor+"/"+self.vendor+'_'+self.module_name+".py"
-        self.module = ClassLoader.get_module(module_path=self.module_path,user_module_path=self.user_module_path)
+        try:
+            self.module = ClassLoader.get_module(module_path=self.module_path,user_module_path=self.user_module_path)
+        except ModuleNotFoundError as e:
+            # 【v19 2026-12-16】--vendor 写错 / 没写（按 default）而这个模块没有 default 实现 → 列出内置供给侧，
+            # 退出码 2（原来是一段 ModuleNotFoundError 的 traceback）
+            # 缺的是「finhack.<模块>.<vendor>…」路径上的某一段（包或文件）才算供给侧不存在；缺第三方依赖的不算
+            _name = getattr(e, 'name', '') or ''
+            _parts = _name.split('.')
+            if (_name and (_name == self.module_path or self.module_path.startswith(_name + '.'))
+                    and len(_parts) >= 3 and _parts[0] == 'finhack' and _parts[1] == self.module_name):
+                import sys as _sys
+                from finhack.core import cli_spec
+                print(cli_spec.unknown_vendor_message(self.module_name, self.vendor, BASE_DIR), file=_sys.stderr, flush=True)
+                _sys.exit(2)
+            raise
         Log.logger.debug(f"module_path:{self.module_path}")
         Log.logger.debug(f"user_module_path:{self.user_module_path}")
         try:

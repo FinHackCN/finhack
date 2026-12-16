@@ -55,6 +55,40 @@ def _table_exists(table: str, conn: str) -> bool:
         return False
 
 
+def _ensure_mysql_database(conn: str = _CONN, log=print) -> str:
+    """MySQL 的**库**本身不存在（错误 1049）时按 db.conf 里的库名建一个空库；返回 '' 或一句说明（建不了的原因）。
+
+    【v19 2026-12-16】B146 会补建缺的表，但库不存在时每条语句都在连接阶段失败：`trainer run` 开局 75 段 traceback、
+    两千多行，最后以退出码 1 结束（实测：自建 MySQL 忘了先 CREATE DATABASE）。现在能建就建（需要 CREATE 权限，
+    script/docker.sh 起的容器是 root，没问题），建不了就把原因交给后面统一报。口令只在这里进程内使用，不打日志。
+    """
+    try:
+        from finhack.library.config import Config
+        cfg = Config.get_config('db', conn) or {}
+        if str(cfg.get('type', '')).lower() != 'mysql' or not cfg.get('db'):
+            return ''
+        import pymysql
+        kw = dict(host=str(cfg.get('host', '127.0.0.1')), port=int(cfg.get('port', 3306) or 3306),
+                  user=str(cfg.get('user', 'root')), password=str(cfg.get('password', '') or ''),
+                  connect_timeout=5)
+        try:
+            pymysql.connect(database=cfg['db'], **kw).close()
+            return ''                                    # 库在：没事
+        except pymysql.err.OperationalError as e:
+            if not (e.args and e.args[0] == 1049):
+                return ''                                # 别的连接错误（不可达 / 口令错）交给后面统一报
+        c = pymysql.connect(**kw)                        # 不带库名连上去建库
+        try:
+            with c.cursor() as cur:
+                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{cfg['db']}` DEFAULT CHARACTER SET utf8mb4")
+        finally:
+            c.close()
+        log(f"【finhack】框架库 `{cfg['db']}` 还不存在：已按 data/config/db.conf 自动创建（空库，表结构随后自动补建）")
+        return ''
+    except Exception as e:  # noqa: BLE001
+        return f'自动建库失败：{str(e)[:160]}（手动：在 MySQL 里执行 CREATE DATABASE，再导入 database/finhack_structure.sql）'
+
+
 def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
     """把 `database/finhack_structure.sql` 里缺失的表建出来。返回 {'created': [...], 'missing_before': [...]}。
 
@@ -74,6 +108,9 @@ def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
                 stmts = structure_statements(f.read())
         except Exception as e:
             return {'created': [], 'missing_before': [], 'error': str(e)[:160]}
+        _why = _ensure_mysql_database(conn, log=log)            # 【v19】库不存在（1049）先建库；建不了不阻断
+        if _why:
+            log(f"【finhack】{_why}")
         try:
             DB.select_to_df('SELECT 1', conn)                   # 不可达时 DB 层已经打过「怎么办」，这里不再逐表撞 6 次
         except Exception:

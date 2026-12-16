@@ -156,23 +156,59 @@ def _process_worker(code):
     return build_base_fields(di, code, market, freq, start_date, end_date)
 
 
-def _codes_without_klines(market_data_dir, market, freq, codes):
-    """返回 codes 里在 codebased/{market}/{freq}/ 任一年份目录都没有行情文件的标的。
+def _kline_layout(market_data_dir, market, freq):
+    """行情目录概况（【v19】）：{'codebased': bool, 'timebased': bool, 'years': [年份…], 'codes': set | None}。
 
-    目录不存在（timebased 布局 / 还没采过行情）或一个文件都没有时返回 []——不过滤，让原来的「取不到行情」报错路径照常走。
+    codebased 两种布局都认：年份目录下的每标的文件（{年}/{代码}.csv）、年分片（{年}.parquet）；
+    timebased：{年}/{月}/{日}/ 下的日文件。codes 是 codebased 里出现过的标的（年分片读不出 code 列时为 None = 不知道）。
     """
     import os as _os
+    out = {'codebased': False, 'timebased': False, 'years': [], 'codes': None}
     kb = _os.path.join(str(market_data_dir), 'kline', 'codebased', str(market), str(freq))
-    if not _os.path.isdir(kb):
-        return []
     have = set()
-    for year in _os.listdir(kb):
-        yd = _os.path.join(kb, year)
-        if not (year.isdigit() and _os.path.isdir(yd)):
-            continue
-        for f in _os.listdir(yd):
-            if f.endswith(('.csv', '.parquet')):
-                have.add(f.rsplit('.', 1)[0])
+    if _os.path.isdir(kb):
+        for name in _os.listdir(kb):
+            p = _os.path.join(kb, name)
+            if name.isdigit() and _os.path.isdir(p):
+                files = [f for f in _os.listdir(p) if f.endswith(('.csv', '.parquet'))]
+                if files:
+                    out['codebased'] = True
+                    out['years'].append(name)
+                    have.update(f.rsplit('.', 1)[0] for f in files)
+            elif len(name) == 12 and name[:4].isdigit() and name.endswith('.parquet'):   # {YYYY}.parquet
+
+                out['codebased'] = True
+                out['years'].append(name[:4])
+                if have is not None:                             # 已有一个分片读不出 code 列 → 整体按「不知道」处理
+                    try:
+                        import pandas as _pd
+                        have.update(str(c) for c in _pd.read_parquet(p, columns=['code'])['code'].unique())
+                    except Exception:
+                        have = None                               # 读不出 code 列：不知道有哪些标的
+    out['codes'] = None if have is None else have
+    tb = _os.path.join(str(market_data_dir), 'kline', 'timebased', str(market), str(freq))
+    if _os.path.isdir(tb):
+        ys = [n for n in _os.listdir(tb) if n.isdigit() and _os.path.isdir(_os.path.join(tb, n))]
+        if ys:
+            out['timebased'] = True
+            out['years'].extend(ys)
+    out['years'] = sorted(set(out['years']))
+    return out
+
+
+NO_KLINE_HINT = ('【finhack】factor init 没有开始：data/market/kline/ 下没有 {market}/{freq} 的行情文件'
+                 '（codebased / timebased 两个目录都是空的）。\n'
+                 '  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n'
+                 '  已有行情文件就直接拷到 data/market/kline/（格式见 docs/数据格式.md），再重跑 finhack factor init')
+
+
+def _codes_without_klines(market_data_dir, market, freq, codes):
+    """返回 codes 里在 codebased/{market}/{freq}/ 下没有行情文件的标的（两种布局：年份目录 / 年分片 parquet）。
+
+    目录不存在（timebased 布局 / 还没采过行情）、一个文件都没有、或年分片读不出 code 列时返回 []——不过滤。
+    """
+    layout = _kline_layout(market_data_dir, market, freq)
+    have = layout['codes']
     if not have:
         return []
     return [c for c in codes if c not in have]
@@ -196,6 +232,22 @@ def init_base_fields(market, freq='1d', start_date=None, end_date=None, code_lis
            if not str(getattr(di0, name, '')).startswith(project_path)]
     if bad:
         raise ValueError(f"数据目录不在项目内（{bad}），已中止以免写到别处")
+    layout = _kline_layout(di0.market_data_dir, market, freq)
+    if not layout['codebased'] and not layout['timebased']:
+        # 【v19 2026-12-16】一行行情都没有时原来照常把股票列表里的几千只逐只逐年跑一遍：24 万行「读取…失败 /
+        # 文件不存在」、几十秒、最后一行「ok=0 err=0 empty=5582」+ 退出码 3——没说该怎么办。现在开工前就看一眼目录。
+        hint = NO_KLINE_HINT.format(market=market, freq=freq)
+        log(hint)
+        return {'ok': 0, 'empty': 0, 'err': 0, 'rows': 0, 'seconds': 0.0, 'errors': [], 'codes': 0,
+                'processes': 0, 'hint': hint}
+    # 【v19】不带 start_date = 全部历史。原来「不限」实际只入库 2024 年起（DataInterface.get_klines 的缺省起点写死
+    # 2024-01-01）：100 只 × 2019～2025 的行情只入库 2024、2025 两年（48,450 行），README 的第 3 步因此对不上第 4 步。
+    # 现在从行情里最早的年份开始；header 里写明。
+    start_note = ''
+    if not start_date:
+        y0 = layout['years'][0] if layout['years'] else ''
+        start_date = f'{y0}0101' if y0 else '19900101'
+        start_note = f'（{y0} 是行情里最早的年份；不写 start_date = 全部历史）' if y0 else ''
     if code_list:
         codes = [str(c) for c in code_list]
     else:
@@ -216,11 +268,18 @@ def init_base_fields(market, freq='1d', start_date=None, end_date=None, code_lis
             log(f"[factor init] 股票列表 {len(codes) + len(missing)} 只，其中 {len(missing)} 只在 "
                 f"data/market/kline/codebased/{market}/{freq}/ 下没有任何行情文件，已跳过 "
                 f"（要算它们先把行情采 / 拷进来）")
+        elif missing and len(missing) == len(codes) and len(codes) > 0:
+            # 【v19】列表里的标的一个都没有行情文件（年分片 parquet 读不出 code 列时不会走到这里）：
+            # 等于「没有这个市场的行情」，不再逐只去跑
+            hint = NO_KLINE_HINT.format(market=market, freq=freq)
+            log(hint)
+            return {'ok': 0, 'empty': 0, 'err': 0, 'rows': 0, 'seconds': 0.0, 'errors': [], 'codes': 0,
+                    'processes': 0, 'hint': hint}
 
     nproc = default_process_num(process_num)
     log(f"[factor init] project={project_path}")
     log(f"[factor init] {market}/{freq}: {len(codes)} 个标的, "
-        f"start_date={start_date or '不限'} end_date={end_date or '不限'}, {nproc} 进程")
+        f"start_date={start_date or '不限'}{start_note} end_date={end_date or '不限'}, {nproc} 进程")
     t0 = time.time()
     ok = empty = err = rows = 0
     errors = []

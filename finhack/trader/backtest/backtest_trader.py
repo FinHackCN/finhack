@@ -47,6 +47,7 @@ import finhack.library.log as Log
 
 # 导入我们的事件驱动架构组件
 from .engine.backtest_engine import BacktestEngine
+from finhack.library.user_error import UserFacingError
 from .engine.context_manager import ContextManager
 from .core.data_center import DataCenter
 from .core.event_center import EventCenter
@@ -195,6 +196,9 @@ class BacktestTrader:
             except Exception as e:
                 Log.logger.warning(f"[VENDOR_DUMP] 落盘失败（不影响回测）: {e}")
 
+        except UserFacingError:
+            # 【v19】缺行情这类「用户侧原因」由命令行层打印消息并给退出码 4，这里不再重复记一遍
+            raise
         except Exception as e:
             Log.logger.error(f"回测运行失败: {e}")
             raise

@@ -80,65 +80,70 @@ class DB:
             raise
         except Exception as e:
             # 处理可能的SQLite错误
-            if "disk i/o error" in str(e).lower() or "database disk image is malformed" in str(e).lower():
-                Log.logger.error(f"连接数据库时遇到磁盘I/O错误: {str(e)}")
-                
-                # 获取数据库文件路径
-                try:
-                    from finhack.library.config import Config
-                    import os
-                    
-                    db_config = Config.get_config('db', db)
-                    if db_config and 'type' in db_config and db_config['type'].lower() == 'sqlite' and 'path' in db_config:
-                        db_path = db_config['path']
-                        # 如果路径是相对路径，转换为绝对路径
-                        if not os.path.isabs(db_path):
-                            db_path = os.path.abspath(os.path.join(os.getcwd(), db_path))
-                        
-                        # 检查并删除可能的WAL文件
-                        wal_path = db_path + "-wal"
-                        shm_path = db_path + "-shm"
-                        
-                        if os.path.exists(wal_path):
-                            try:
-                                os.remove(wal_path)
-                                Log.logger.warning(f"已删除可能损坏的WAL文件: {wal_path}")
-                            except:
-                                pass
-                                
-                        if os.path.exists(shm_path):
-                            try:
-                                os.remove(shm_path)
-                                Log.logger.warning(f"已删除可能损坏的SHM文件: {shm_path}")
-                            except:
-                                pass
-                
-                        # 备份并尝试重新创建数据库
-                        if os.path.exists(db_path):
-                            import time
-                            backup_path = f"{db_path}.bak.{int(time.time())}"
-                            try:
-                                import shutil
-                                shutil.copy2(db_path, backup_path)
-                                Log.logger.warning(f"已备份数据库文件: {db_path} -> {backup_path}")
-                                
-                                # 删除原数据库文件
-                                os.remove(db_path)
-                                Log.logger.warning(f"已删除损坏的数据库文件，将重新创建: {db_path}")
-                                
-                                # 重新获取适配器
-                                from finhack.library.db_adpter.adapter_factory import AdapterFactory
-                                adapter = AdapterFactory.get_adapter(db)
-                                if adapter:
-                                    # 缓存适配器
-                                    DB._adapters[db] = adapter
-                                    return adapter
-                            except Exception as backup_error:
-                                Log.logger.error(f"备份数据库文件失败: {str(backup_error)}")
-                except Exception as config_error:
-                    Log.logger.error(f"处理数据库文件时出错: {str(config_error)}")
+            msg = str(e).lower()
+            if "disk i/o error" in msg or "database disk image is malformed" in msg:
+                # 【v19 2026-12-16】原来的「自愈」会先删 -wal / -shm、再删库文件重建，而且两种错误一视同仁：
+                #  · "disk i/o error" 多数是瞬时的（网络盘 / 杀毒 / 临时目录），库并没有坏——删掉 WAL 等于丢掉
+                #    尚未 checkpoint 的已提交事务，删掉库文件等于整个库被清空（旧数据只剩一份不含 WAL 的拷贝）；
+                #  · 重建适配器那行 import 的是不存在的 AdapterFactory（类名是 DbAdapterFactory），必然 ImportError，
+                #    被外层 except 吞成「备份数据库文件失败」，库文件却已经删了。
+                # 现在只有确证损坏（malformed）才恢复，且是整组挪走备查（不删任何文件）；IO 错误不动文件、返回 None。
+                if "database disk image is malformed" in msg:
+                    return DB._recover_sqlite(db, e)
+                Log.logger.error(f"连接数据库时遇到磁盘I/O错误（库文件未改动，稍后重试）: {str(e)}")
             
             Log.logger.error(f"获取数据库适配器时出错: {str(e)}")
+            return None
+
+    @staticmethod
+    def _recover_sqlite(db, err):
+        """SQLite 库确证损坏（database disk image is malformed）时的恢复：
+        把 db / -wal / -shm 整组挪到 <db>.corrupt.<时间戳>（*）备查，再新建一个空库。
+
+        （*）-wal 里可能有尚未 checkpoint 的已提交事务，所以必须跟主文件一起挪、不能删；
+        挪不动（文件被占用 / 权限）就什么都不动、返回 None——宁可不可用，也不替用户删数据。
+        """
+        import os
+        import time
+        try:
+            from finhack.library.config import Config
+            db_config = Config.get_config('db', db)
+            if not (db_config and db_config.get('type', '').lower() == 'sqlite' and db_config.get('path')):
+                Log.logger.error(f"数据库 {db} 确证损坏，但配置不是 sqlite / 没有 path，无法自动恢复: {str(err)}")
+                return None
+            db_path = db_config['path']
+            if not os.path.isabs(db_path):
+                db_path = os.path.abspath(os.path.join(os.getcwd(), db_path))
+            if not os.path.exists(db_path):
+                return None
+            stamp = time.strftime('%Y%m%d_%H%M%S')
+            moved = []
+            try:
+                for suffix in ('', '-wal', '-shm'):
+                    src = db_path + suffix
+                    if os.path.exists(src):
+                        dst = f"{db_path}.corrupt.{stamp}{suffix}"
+                        os.replace(src, dst)
+                        moved.append((src, dst))
+            except Exception:
+                # 整组挪到一半失败：把已经挪走的挪回去，保持原状（宁可不可用，也不留半截）
+                for src, dst in reversed(moved):
+                    try:
+                        os.replace(dst, src)
+                    except Exception:
+                        Log.logger.error(f"回滚失败，文件留在: {dst}")
+                raise
+            Log.logger.critical(
+                f"SQLite 库确证损坏，已把原文件整组挪走备查（没有删除任何数据）: {', '.join(d for _s, d in moved)}；"
+                f"接下来会新建一个空库。恢复方法：把上面这组文件挪回原路径（或用 sqlite3 .recover 导出），"
+                f"原始错误: {str(err)}")
+            from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
+            adapter = DbAdapterFactory.get_adapter(db)
+            if adapter:
+                DB._adapters[db] = adapter
+            return adapter
+        except Exception as rec_err:
+            Log.logger.error(f"恢复损坏的 SQLite 库失败（原文件未改动）: {str(rec_err)}")
             return None
     
     @staticmethod
@@ -194,6 +199,9 @@ class DB:
             return adapter.select_to_list(sql)
         except Exception as e:
             Log.logger.error(f"执行查询异常: {str(e)}")
+            # 【v19 R4】咽掉之前记下原因：调用方用 finhack.library.monitor.last_db_error() 区分「查询出错」与「没有行」
+            from finhack.library.monitor import note_swallowed_error
+            note_swallowed_error(e)
             return []
     
     @staticmethod

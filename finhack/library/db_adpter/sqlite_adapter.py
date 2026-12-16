@@ -8,7 +8,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import finhack.library.log as Log
 from finhack.library.db_adpter.base import DbAdapter
-from finhack.library.monitor import dbMonitor
+from finhack.library.monitor import dbMonitor, note_swallowed_error, clear_db_error
 
 
 class SQLiteAdapter(DbAdapter):
@@ -143,27 +143,12 @@ class SQLiteAdapter(DbAdapter):
                         break
                 elif "disk i/o error" in str(e).lower() or "database disk image is malformed" in str(e).lower():
                     Log.logger.error(f"数据库文件损坏或磁盘错误: {str(e)}")
-                    # 尝试恢复数据库或创建新的数据库
-                    try:
-                        if os.path.exists(self.db_path):
-                            backup_path = f"{self.db_path}.bak.{int(time.time())}"
-                            Log.logger.warning(f"尝试创建数据库备份: {backup_path}")
-                            # 尝试复制而不是移动文件
-                            try:
-                                import shutil
-                                shutil.copy2(self.db_path, backup_path)
-                            except:
-                                # 如果复制失败，尝试移动
-                                os.rename(self.db_path, backup_path)
-                            # 删除可能存在的WAL文件
-                            if os.path.exists(self.db_path + "-shm"):
-                                os.remove(self.db_path + "-shm")
-                            if os.path.exists(self.db_path + "-wal"):
-                                os.remove(self.db_path + "-wal")
-                            Log.logger.info(f"已备份损坏的数据库文件，将创建新文件")
-                    except Exception as recovery_error:
-                        Log.logger.error(f"尝试恢复数据库时出错: {str(recovery_error)}")
-                    
+                    # 【v19 2026-12-16】这里不再自己动手「备份 + 删 WAL/SHM」：
+                    #  ① -wal 里可能存着尚未 checkpoint 的已提交事务，删掉就是丢数据（主文件里没有）；
+                    #  ② "disk i/o error" 多数是瞬时的（网络盘 / 杀毒 / 临时目录），并不是库坏了；
+                    #  ③ 上层 DB.get_adapter 对同一类错误还有一段恢复逻辑，两处各删一半更乱。
+                    # 恢复统一放在 DB.get_adapter._recover_sqlite：只有确证损坏（malformed）才把
+                    # db / -wal / -shm 整组挪到 .corrupt.<时间戳> 备查后重建；IO 错误不动任何文件。
                     # 返回None，让上层代码处理
                     raise
                 else:
@@ -261,6 +246,8 @@ class SQLiteAdapter(DbAdapter):
         sql = self._adapt_sql_for_sqlite(sql)
         
         result_list = []
+        # 【v19 R4】这条路径没挂 dbMonitor、异常在这里被咽掉：记下来，调用方用 last_db_error() 区分「出错」与「没有行」
+        clear_db_error()
         conn, cursor = self.get_connection()
         try:
             cursor.execute(sql)
@@ -270,6 +257,7 @@ class SQLiteAdapter(DbAdapter):
                 result_list.append(result_dict)
         except Exception as e:
             Log.logger.error(f"SQLite查询错误: {str(e)}\nSQL: {sql}")
+            note_swallowed_error(e)
         finally:
             conn.close()
         return result_list

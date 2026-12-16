@@ -24,8 +24,10 @@ class collectThread(threading.Thread):
             def check_timeout():
                 while True:
                     if time.time() - start_time > self.max_runtime:
-                        Log.logger.warning(f"线程 {self.functionName} 已超过最大运行时间 {self.max_runtime/3600} 小时，强制终止")
-                        # 在Python中无法直接终止线程，但可以设置一个标志
+                        # 【v19 S2】Python 里没法从外面终止线程：这里只立标志；主线程（TushareCollector.run）
+                        # 等到时限后不再等待。原来这行日志写的是「强制终止」，实际什么都没终止。
+                        Log.logger.warning(f"线程 {self.functionName} 已超过最大运行时间 {self.max_runtime/3600} 小时"
+                                           f"（线程不会被强制结束；主线程等到时限后不再等待它）")
                         self.timeout = True
                         break
                     time.sleep(10)  # 每10秒检查一次

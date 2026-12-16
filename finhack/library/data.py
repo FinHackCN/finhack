@@ -932,7 +932,8 @@ class DataInterface:
                 logger.debug(f"[LoadMonth] 合并后: {len(result)}条记录")
                 return result
             else:
-                logger.warning(f"[LoadMonth] {year}-{month:02d} 没有加载到任何数据")
+                # 【v19】同上：该月没有日文件是常态，不算告警
+                logger.debug(f"[LoadMonth] {year}-{month:02d} 没有加载到任何数据")
                 return pd.DataFrame()
 
         except Exception as e:
@@ -1073,8 +1074,10 @@ class DataInterface:
                 logger.debug(f"[Parquet] [{year}] 检查文件: {parquet_file}")
 
                 # 检查Parquet文件是否存在
+                # 【v19】某一年没有分片文件是常态（还没上市 / 还没采到那一年），不是告警：原来 WARNING，
+                # 全市场逐只逐年查一遍就是几万行「文件不存在」（空项目 factor init 实测 24 万行输出）。
                 if not os.path.exists(parquet_file):
-                    logger.warning(f"[Parquet] [{year}] 文件不存在")
+                    logger.debug(f"[Parquet] [{year}] 文件不存在")
                     continue
 
                 file_size = os.path.getsize(parquet_file) / 1024 / 1024 / 1024
@@ -1353,6 +1356,11 @@ class DataInterface:
                 if symbol_file is None:
                     continue
 
+                # 【v19】这个年份没有该标的的文件是常态（还没上市 / 只采了部分年份）：直接跳过。
+                # 原来走到下面 open() 才抛 FileNotFoundError，再以 WARNING 打出「读取 X 的 YYYY 年数据失败」。
+                if market != 'cn_future' and not os.path.exists(symbol_file):
+                    continue
+
                 # 【性能】区间外快速跳过：若查询区间完全在该文件数据范围之外，直接跳过
                 # （部分数据币如小币晚于查询期才上线，对早期区间逐行扫描必为空却反复执行，卡死回测）。
                 try:
@@ -1497,11 +1505,15 @@ class DataInterface:
             # 对于日线数据，向前回溯30天以确保停牌股票也能获取最近价格
             # 对于分钟数据，查询当日00:00到23:59
             if freq == '1d':
-                # 日线：向前回溯30天 + 未来7天，确保停牌股票也能获取最近价格
+                # 【v19 R5 2026-12-16】日线只向过去回溯 30 天，不再向后多取 7 天。
+                # 原来「目标日全部代码都没有行情」时取窗口内每个 code 的最后一根——窗口含未来 7 天，
+                # 停牌 / 尚未上市的标的因此拿到复牌后（未来）的价格。回测引擎 DataCenter.get_quotes 的
+                # 缓存路径为空时会落到这里，而返回值 index=code、绕过引擎尾部的「双重保险」过滤
+                # （实证：回测停在 12-10，返回 12-14 的收盘价）。本函数的契约是「目标时刻没有数据时
+                # 用最近的历史数据」，所以窗口与回退都只看目标时刻之前（含当日）。
                 start_time_dt = time - timedelta(days=30)
                 start_time = start_time_dt.strftime('%Y-%m-%d 00:00:00')
-                end_time_dt = time + timedelta(days=7)
-                end_time = end_time_dt.strftime('%Y-%m-%d 23:59:59')
+                end_time = time.strftime('%Y-%m-%d 23:59:59')
             else:
                 # 分钟数据：查询当天整个交易时段
                 start_time = time.strftime('%Y-%m-%d 00:00:00')
@@ -1562,8 +1574,13 @@ class DataInterface:
                                         matching_data = pd.concat([matching_data, latest])
                                         logger.debug(f"[get_quotes] {code} 使用回溯价格: 日期={latest.index.get_level_values('time')[0]}")
                     else:
-                        # 目标日期完全没有数据，取所有数据中每个code最新的
-                        matching_data = klines_df.groupby(level='code').tail(1)
+                        # 目标日期完全没有数据：每个 code 取「目标日期之前（含当日）」的最后一根。
+                        # 【v19 R5】原来直接取整个窗口的最后一根——窗口含未来 7 天时这就是未来 bar。
+                        if hasattr(time_index, 'date'):
+                            upto = klines_df[time_index.date <= target_date]
+                        else:
+                            upto = klines_df[time_index <= target_time]
+                        matching_data = upto.sort_index(level='time', sort_remaining=False).groupby(level='code').tail(1)
                         logger.debug(f"[get_quotes] 目标日期无数据，使用最近历史数据: {matching_data.shape}")
 
                     logger.debug(f"[get_quotes] 日线匹配后: matching_data.shape={matching_data.shape}")
@@ -1623,10 +1640,8 @@ class DataInterface:
                                     if not before_target.empty:
                                         latest_row = before_target.groupby(level='code').tail(1).iloc[0]
                                         closest_data.append((code, latest_row))
-                                    elif not code_data.empty:
-                                        # 如果没有<=目标时间的，取所有数据中最新的
-                                        latest_row = code_data.groupby(level='code').tail(1).iloc[0]
-                                        closest_data.append((code, latest_row))
+                                    # 【v19 R5】没有不晚于目标时刻的数据就不给（原来退回「全部数据里最新的一条」，
+                                    # 可能是目标时刻之后的 bar）；调用方按空结果处理。
 
                             if closest_data:
                                 quotes_df = pd.DataFrame([row for _, row in closest_data])
@@ -1640,9 +1655,11 @@ class DataInterface:
                                 logger.debug(f"日线向前回溯找到最近数据: {found_codes}")
                                 return quotes_df
                     else:
-                        # 分钟数据：扩大时间范围到前后5分钟
+                        # 分钟数据：只向过去回看 5 分钟，取每个 code 不晚于目标时刻的最近一根。
+                        # 【v19 R5】原来按「与目标时刻的绝对时间差最小」在 ±5 分钟里找——当日此前一根 bar 都
+                        # 没有（盘前 / 停牌）时会取到目标时刻之后的 bar（实证：09:30 查询返回 09:34 的收盘价）。
                         start_time = (time - timedelta(minutes=5)).strftime('%Y-%m-%d %H:%M:%S')
-                        end_time = (time + timedelta(minutes=5)).strftime('%Y-%m-%d %H:%M:%S')
+                        end_time = time.strftime('%Y-%m-%d %H:%M:%S')
 
                         klines_df = self.get_klines(
                             codes=codes,
@@ -1656,18 +1673,19 @@ class DataInterface:
                         )
 
                         if not klines_df.empty:
-                            target_timestamp = time.timestamp()
                             closest_data = []
 
                             for code in codes:
                                 code_data = klines_df[klines_df.index.get_level_values('code') == code]
-                                if not code_data.empty:
-                                    time_values = code_data.index.get_level_values('time')
-                                    time_diffs = abs(time_values.astype('int64') // 10**9 - target_timestamp)
-                                    closest_idx = time_diffs.argmin()
-                                    closest_timestamp = time_values[closest_idx]
-                                    closest_row = code_data.loc[(closest_timestamp, code)]
-                                    closest_data.append(closest_row)
+                                if code_data.empty:
+                                    continue
+                                seen = time_values = code_data.index.get_level_values('time')
+                                seen = seen[seen <= time]
+                                if seen.empty:
+                                    continue
+                                closest_timestamp = seen[seen.argmax()]
+                                closest_row = code_data.loc[(closest_timestamp, code)]
+                                closest_data.append(closest_row)
 
                             if closest_data:
                                 quotes_df = pd.DataFrame(closest_data)

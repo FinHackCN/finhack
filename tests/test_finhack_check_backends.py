@@ -67,7 +67,7 @@ def backend(request, tmp_path, monkeypatch):
     else:
         pytest.importorskip('pymysql', reason='MySQL 是可选的采集库后端；未装则跳过')
         if os.environ.get('FINHACK_TEST_MYSQL') == '0' or not _mysql_reachable():
-            pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（bash work/r8_infra.sh up 可建）')
+            pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（在仓库根目录运行 bash script/docker.sh 可建）')
         import pymysql
         root = pymysql.connect(host=HOST, port=PORT, user=USER, password=PASSWORD, charset='utf8mb4', autocommit=True)
         with root.cursor() as c:
@@ -162,7 +162,7 @@ class TestMysqlTableExistsLooksOnlyInTheConfiguredSchema:
     def test_same_name_in_another_schema_does_not_count(self, tmp_path, monkeypatch):
         pytest.importorskip('pymysql', reason='MySQL 是可选的采集库后端；未装则跳过')
         if os.environ.get('FINHACK_TEST_MYSQL') == '0' or not _mysql_reachable():
-            pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（bash work/r8_infra.sh up 可建）')
+            pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（在仓库根目录运行 bash script/docker.sh 可建）')
         import pymysql
         from finhack.library.db_adpter.mysql_adapter import MySQLAdapter
         root = pymysql.connect(host=HOST, port=PORT, user=USER, password=PASSWORD, charset='utf8mb4', autocommit=True)

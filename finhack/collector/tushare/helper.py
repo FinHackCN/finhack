@@ -588,6 +588,13 @@ class tsSHelper:
                     sql = f"SELECT MAX({filed}) as max_date FROM {table} WHERE ts_code='{ts_code}'"
                     
                 result = DB.select_to_list(sql, db)
+                # 【v19 R4 2026-12-16】select_to_list 出错时不抛异常、只返回 []（dbMonitor 把异常咽掉了）：原来把它
+                # 当成「空表」返回 20000104，下面「查询出错绝不退回 2000」的保护（bug 3）成了死代码——日期列名写错 /
+                # 查询出错就从 2000-01-04 全量重抓。现在先看这次调用有没有被咽掉的异常，有就按「查询出错」走兜底。
+                from finhack.library.monitor import last_db_error
+                _swallowed = last_db_error()
+                if _swallowed is not None:
+                    raise RuntimeError(f"查询被数据库适配器咽掉: {_swallowed}")
                 
                 if not result or result[0].get('max_date') is None or result[0].get('max_date') == '':
                     return '20000104'  # 如果没有数据，返回2000年1月4日(A股最早可获取的数据日期)

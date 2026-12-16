@@ -8,6 +8,7 @@ import finhack.library.log as Log
 from finhack.library.utils import Utils
 from finhack.core.loader.class_loader import ClassLoader
 from finhack.core.version import get_version
+from finhack.library.user_error import UserFacingError
 import sys
 
 
@@ -108,7 +109,7 @@ def _coerce_bool_like(v):
     return v
 
 
-def build_namespace(parser, argv, cfg_items):
+def build_namespace(parser, argv, cfg_items, extra_value_keys=None):
     """把「配置默认值 + 命令行覆盖项」合成最终参数命名空间（纯函数，可单测）。
 
     - 配置键注册为 --key（default=配置值），命令行没给的键最终取配置值；
@@ -122,6 +123,8 @@ def build_namespace(parser, argv, cfg_items):
         parser: generate_args 建好的 parser（含 module/action 位置参数与保留选项；会被追加参数组）
         argv: 不含程序名的完整参数列表（含裸 key=value）
         cfg_items: [(key, default)]，按配置叠加顺序（后者覆盖前者）
+        extra_value_keys: 额外允许「--key value」写法的键（【v19】动作登记过的参数，见 cli_spec.value_options）——
+            没进配置的键原来不认空格写法（`factor show --factor pe_0` → AttributeError），与「三种写法等价」的承诺不符
 
     Returns:
         (args, cmdline_args)
@@ -130,7 +133,7 @@ def build_namespace(parser, argv, cfg_items):
     registered = registered_value_options(parser)
     # 第一遍只认等号写法（裸 / -- 均无歧义），据此得到「取值的键」，再认「--key value」
     eq_keys = {k for _p, k, _v in collect_cli_overrides(argv, set())}
-    value_keys = registered | {k for k, _d in cfg_items} | eq_keys
+    value_keys = registered | {k for k, _d in cfg_items} | eq_keys | set(extra_value_keys or ())
     cmdline_args = {}
     for _pos, key, value in collect_cli_overrides(argv, value_keys):
         cmdline_args[key] = _coerce_bool_like(value)   # 按出现顺序，后者覆盖前者
@@ -271,7 +274,10 @@ class Core:
 
         # 合成最终参数：配置默认值注册为 --key；三种命令行写法统一进 cmdline_args
         # 并以最高优先级落到 args（细节见 build_namespace）
-        self.args, cmdline_args = build_namespace(self.parser, _argv, cfg_items)
+        from finhack.core import cli_spec
+        self.args, cmdline_args = build_namespace(
+            self.parser, _argv, cfg_items,
+            extra_value_keys=cli_spec.value_options(model, args.action))
         args = self.args
         if debug:
             print(f"[append_args] cmdline_args={cmdline_args}", flush=True)
@@ -381,6 +387,16 @@ class Core:
 
     
     def check_env(self):
+        # 【v19】模块名写错 → 先说清有哪些模块（原来一路走到 import 才甩 ModuleNotFoundError 的 traceback）
+        from finhack.core import cli_spec
+        _m = getattr(self.args, 'module', None)
+        if _m and _m not in cli_spec.MODULES:
+            _user_loader = os.path.join(str(getattr(self.args, 'project_path', None) or os.getcwd()),
+                                        'loader', f'{_m}_loader.py')
+            if not os.path.exists(_user_loader):
+                print(cli_spec.unknown_module_message(_m, getattr(self.args, 'project_path', None) or os.getcwd()),
+                      file=sys.stderr)
+                sys.exit(2)
         if self.project_path!='':
             return True
         args, unknown = self.parser.parse_known_args() 
@@ -405,7 +421,13 @@ class Core:
 
         # 检查是否有 -h/--help 参数（在解析前检查）
         if '-h' in sys.argv or '--help' in sys.argv:
-            self._show_full_help()
+            # 【v19 2026-12-16】模块级 / 动作级帮助：`finhack factor -h`、`finhack factor run -h`。
+            # 原来 8 个模块的 -h 打印的是同一份全局帮助；模块 / 动作没登记（或用户自定义模块）时仍是完整帮助。
+            text = self._scoped_help(sys.argv[1:])
+            if text:
+                print(text)
+            else:
+                self._show_full_help()
             sys.exit(0)
 
         parser = argparse.ArgumentParser(description='',usage=self.usage, add_help=False)
@@ -432,6 +454,25 @@ class Core:
         args, unknown = self.parser.parse_known_args(argv)
         self.args = args
         return args
+
+    @staticmethod
+    def _scoped_help(argv):
+        """【v19】`-h` 之前的位置参数里带了模块 / 动作时，给模块级 / 动作级帮助；没登记返回 ''（调用方给完整帮助）。"""
+        from finhack.core import cli_spec
+        positional = []
+        for tok in argv:
+            if tok in ('-h', '--help'):
+                continue
+            if tok.startswith('-') or '=' in tok:
+                continue
+            positional.append(tok)
+        module = positional[0] if positional else None
+        action = positional[1] if len(positional) > 1 else None      # 只写了模块 → 模块级帮助
+        if module in cli_spec.MODULES:
+            if action and action in cli_spec.MODULES[module]['actions']:
+                return cli_spec.render_action_help(module, action)
+            return cli_spec.render_module_help(module)
+        return ''
 
     def _show_full_help(self):
         """显示完整的帮助信息"""
@@ -483,9 +524,8 @@ finhack check --target=data                             # 只检查数据（可�
 ================================
 K线模块 (kline)
 ================================
-finhack kline cache --market=cn_stock --freq=1d         # 缓存指定市场与频率
+finhack kline cache --market=cn_stock --freq=1d         # 缓存指定市场与频率（不带 market/freq 时处理全部）
 finhack kline stop                                      # 停止任务
-# 注意: 不带 market/freq（缺省 all）时当前版本会报 AttributeError（已知问题 B10，未修），请显式指定
 
 ================================
 因子模块 (factor)
@@ -499,7 +539,9 @@ finhack factor analys --factor=pe_0                     # 分析因子
 finhack factor analys_all                               # 分析所有因子
 finhack factor mining --method=gplearn                  # 使用gplearn因子挖掘
 finhack factor mining --method=chatgpt --prompt=autoalpha --model=gpt-4-1106-preview
-# 未列出: factor compute（未实现，抛 NotImplementedError）、factor calc（当前版本参数解析报错）
+# 未实现: factor compute（抛 NotImplementedError）
+
+每个模块 / 动作有自己的帮助: finhack factor -h、finhack factor run -h、finhack collector fix -h ……
 
 ================================
 交易模块 (trader)
@@ -569,20 +611,85 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
             self.class_name=class_name
         self.action=action
         
-    def do_action(self):    
+    def do_action(self):
+        from finhack.core import cli_spec
         loader = getattr(self.module, self.class_name)
-        loader_obj = loader(self.args)
+        try:
+            loader_obj = loader(self.args)
+        except ModuleNotFoundError as e:
+            # 【v19】供给侧不存在 / 依赖没装：所有加载器（含没走 BaseLoader 的 kline / server）在这里统一接住
+            self._module_import_failed(e)
+            raise
 
-
-        if hasattr(loader_obj, self.action):
-            method = getattr(loader_obj, self.action)
+        klass = None
+        target = None
+        if callable(getattr(loader_obj, self.action, None)):
+            target = loader_obj
         else:
-            klass=loader_obj.klass
-            klass.args=self.args
-            method = getattr(klass, self.action)
+            klass = loader_obj.klass
+            klass.args = self.args
+            if callable(getattr(klass, self.action, None)):
+                target = klass
+        if target is None:
+            # 【v19 2026-12-16】动作写错 → 列出可用动作并退出码 2（原来 AttributeError 的 traceback）
+            self._unknown_action(loader_obj, klass)
 
-        rc = method()
+        # 【v19】登记为必填的参数缺失 → 说清缺什么、怎么给（原来 Attribute 时才是 traceback）
+        for key in cli_spec.required_params(self.args.module, self.action):
+            if getattr(self.args, key, None) in (None, ''):
+                print(f"【finhack】{self.args.module} {self.action} 需要参数 {key}"
+                      f"（{cli_spec.param_desc(self.args.module, self.action, key)}）\n"
+                      f"  三种写法等价：--{key}=值   {key}=值   --{key} 值\n"
+                      f"  例: {cli_spec.action_example(self.args.module, self.action, getattr(self.args, 'vendor', None))}\n"
+                      f"  更多: finhack {self.args.module} {self.action} -h", file=sys.stderr, flush=True)
+                sys.exit(2)
+
+        method = getattr(target, self.action)
+        try:
+            rc = method()
+        except UserFacingError as e:
+            print(f"【finhack】{e}", file=sys.stderr, flush=True)
+            sys.exit(e.exit_code)
         # 【12-14 B89】run 动作返回非 0 的 int → 进程退出码（采集全部失败 / 熔断 = 3、校验未通过 = 4）；
-        # bool 不算（True/False 是各动作自己的返回语义），非 run 动作的 int 也不算。
+        # bool 不算（True/False 是各动作自己的返回语义），非 run 动作的 int 也不算（它们各有各的语义）——
+        # 需要退出码的其他动作由各自的加载器自己 sys.exit（如 CollectorLoader.fix）。
+        # 【v19】库代码抛 UserFacingError（缺数据 / 缺服务 / 配置不对，消息写清怎么办）→ 原样打印、退出码 4、不出 traceback。
         if self.action == 'run' and isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
             sys.exit(rc)
+
+    def _module_import_failed(self, e):
+        """【v19】加载器 import 失败的分流：模块的供给侧不存在 → 列内置供给侧；第三方依赖没装 → 给 pip 命令。"""
+        from finhack.core import cli_spec
+        name = getattr(e, 'name', '') or ''
+        parts = name.split('.')
+        module = getattr(self.args, 'module', None)
+        if len(parts) >= 3 and parts[0] == 'finhack' and parts[1] == module:
+            print(cli_spec.unknown_vendor_message(module, getattr(self.args, 'vendor', None) or 'default', self.project_path),
+                  file=sys.stderr, flush=True)
+            sys.exit(2)
+        if parts and parts[0] != 'finhack':
+            print(f"【finhack】模块 {module} 依赖的包 {parts[0]!r} 没有安装：pip install {parts[0]}"
+                  f"（可选依赖见 setup.py 的 extras_require，例如 pip install -e '.[akshare]'）",
+                  file=sys.stderr, flush=True)
+            sys.exit(2)
+
+    def _unknown_action(self, loader_obj, klass):
+        """【v19】动作不存在：内置模块按登记列可用动作，用户自定义模块列加载器 / 实现类上的公开方法。"""
+        import difflib
+        from finhack.core import cli_spec
+        module = self.args.module
+        names = list(cli_spec.MODULES.get(module, {}).get('actions', {}))
+        for obj in (loader_obj, klass):
+            for n in dir(obj or ()):
+                if not n.startswith('_') and n not in names and callable(getattr(type(obj), n, None)):
+                    if n in ('background', 'run_trader'):
+                        continue
+                    names.append(n)
+        lines = [f"【finhack】{module} 模块没有动作 {self.action!r}（没写动作时按 run 处理）。"]
+        near = difflib.get_close_matches(str(self.action), names, n=1)
+        if near:
+            lines.append(f"  你是不是想输入 {near[0]!r}？  finhack {module} {near[0]}")
+        lines.append(f"  可用动作: {' / '.join(names) if names else '（一个都没有）'}")
+        lines.append(f"  查看参数与示例: finhack {module} -h   /   finhack {module} <动作> -h")
+        print('\n'.join(lines), file=sys.stderr, flush=True)
+        sys.exit(2)

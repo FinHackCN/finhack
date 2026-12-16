@@ -5,6 +5,12 @@
 （策略调度由 EventCenter 的 scheduled_tasks + _handle_on_time_sync 驱动）
 """
 
+from finhack.library.user_error import UserFacingError
+
+
+class NoMarketDataError(UserFacingError):
+    """回测区间内没有任何行情文件（【v19】）：命令行按退出码 4 结束并打印「怎么办」，不再「成功」跑完一条空曲线。"""
+
 import os
 import pickle
 from datetime import datetime, timedelta, date
@@ -428,9 +434,21 @@ class BacktestEngine:
         tag = "[数据预校验]"
         try:
             mdir = getattr(self.data_center, 'market_data_dir', None)
-            if not mdir or not _os.path.isdir(mdir):
+            if not mdir:
+                Log.logger.warning(f"{tag} 取不到数据目录，跳过预校验")
+                return
+            _src = str((self.context.get('settings') or {}).get('data_source') or 'file')
+            if not _os.path.isdir(mdir) and _src != 'file':
                 Log.logger.warning(f"{tag} 取不到数据目录({mdir})，跳过预校验")
                 return
+            if not _os.path.isdir(mdir):
+                # 【v19】行情目录本身都不存在（新项目还没采过行情）= 零行情，按下面同一句指引处理，不能「跳过预校验」后跑一条空曲线
+                Log.logger.error(f"{tag} 行情目录不存在: {mdir}")
+                return ("回测区间 {0}～{1} 内 {2}/{3} 没有任何行情文件（行情目录 {4} 都还不存在——项目还没采过行情）。\n"
+                        "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
+                        "  已有行情文件就拷到 data/market/kline/（格式见 docs/数据格式.md）；\n"
+                        "  或者区间写错了：核对 start_time / end_time。"
+                        ).format(str(start_date)[:10], str(end_date)[:10], market, frequency, mdir)
             # 解析年份范围
             try:
                 sy = int(str(start_date)[:4]); ey = int(str(end_date)[:4])
@@ -438,6 +456,33 @@ class BacktestEngine:
             except Exception:
                 years = []
             risks = []
+
+            # ---- 0. 零行情（【v19 2026-12-16】致命，不再只是告警）----
+            # 整个回测区间在行情目录下一行数据都没有时，回测原来会「成功」跑完一条全是初始资金的空曲线、
+            # 结果落盘、退出码 0——脚本 / 定时任务 / 新用户都看不出有问题（实测：空项目 trader run）。
+            # 两种 codebased 布局（{年}/{代码}.csv、{年}.parquet）与 timebased（{年}/{月}/{日}/）都看。
+            if years and _src == 'file':
+                cb_base0 = _os.path.join(mdir, 'kline', 'codebased', str(market), str(frequency))
+                tb_base0 = _os.path.join(mdir, 'kline', 'timebased', str(market), str(frequency))
+                _has_any = False
+                for y in years:
+                    if _os.path.exists(_os.path.join(cb_base0, f"{y}.parquet")):
+                        _has_any = True
+                        break
+                    _yd = _os.path.join(cb_base0, str(y))
+                    if _os.path.isdir(_yd) and any(fn.endswith(('.csv', '.parquet')) for fn in _os.listdir(_yd)):
+                        _has_any = True
+                        break
+                    if _os.path.isdir(_os.path.join(tb_base0, str(y))):
+                        _has_any = True
+                        break
+                if not _has_any:
+                    Log.logger.error(f"{tag} 回测区间内没有任何行情文件")
+                    return ("回测区间 {0}～{1} 内 {2}/{3} 没有任何行情文件（{4} 与 timebased 目录下都没有这些年份的数据）。\n"
+                            "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
+                            "  已有行情文件就拷到 data/market/kline/（格式见 docs/数据格式.md）；\n"
+                            "  或者区间写错了：核对 start_time / end_time。"
+                            ).format(str(start_date)[:10], str(end_date)[:10], market, frequency, cb_base0)
 
             # ---- 1. universe 覆盖率 ----
             if universe and years:
@@ -571,8 +616,9 @@ class BacktestEngine:
         frequency = self.context.get('settings', {}).get('freq', '1d')
 
         # ===== 数据预校验（warning 模式）：回测前体检，坏数据只告警不阻断 =====
+        # 【v19】唯一的例外是「区间内一行行情都没有」：那不是数据质量存疑，是根本没法回测 → NoMarketDataError。
         try:
-            self._precheck_data(
+            _fatal = self._precheck_data(
                 market=market,
                 frequency=frequency,
                 universe=self.context.get('universe', None),
@@ -582,6 +628,9 @@ class BacktestEngine:
             )
         except Exception as _e:
             Log.logger.warning(f"[数据预校验] 预校验调用异常(已忽略，不影响回测)：{_e}")
+            _fatal = ''
+        if _fatal:
+            raise NoMarketDataError(_fatal)
 
         # 如果是1分钟频率，预加载前两个月的数据
         if frequency == '1m':

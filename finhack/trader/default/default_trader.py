@@ -180,6 +180,22 @@ class DefaultTrader:
         else:
             args=self.args.__dict__
 
+        # 【v19 2026-12-16】default 供给侧是旧版实盘宿主：读 strategy/<策略名>.py、需要 [trader] 里的 benchmark 等完整
+        # 配置。新项目（模板只有 strategies/{市场}/ 与不带 benchmark 的配置）直接 `finhack trader run` 原来是
+        # KeyError: 'benchmark' 的 traceback——这里说清该用哪个 --vendor。
+        _strategy = getattr(self.args, 'strategy', None)
+        _need_legacy = (not _strategy
+                        or not os.path.exists(os.path.join(str(globals().get('BASE_DIR', '')), 'strategy', f'{_strategy}.py'))
+                        or getattr(self.args, 'benchmark', None) in (None, ''))
+        if _need_legacy:
+            print("【finhack】trader 不写 --vendor 时用的是旧版实盘宿主，它需要 strategy/<策略名>.py 与 args.conf [trader] 里的 "
+                  "benchmark 等完整配置，当前项目没有。\n"
+                  "  · 回测：    finhack trader run --vendor=backtest market=cn_stock strategy=buyhold start_time=2024-01-02 end_time=2024-06-28\n"
+                  "  · 模拟盘：  finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=buyhold …\n"
+                  "  · 确要用旧版宿主：把策略放到 strategy/<策略名>.py，并在 data/config/args.conf 的 [trader] 里补上 benchmark",
+                  file=sys.stderr, flush=True)
+            sys.exit(2)
+
         t1=time.time()
         starttime=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         init_context(self.args)

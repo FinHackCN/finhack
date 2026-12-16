@@ -73,6 +73,9 @@ class ClassLoader:
                             f"pip install {missing}（本项目的可选依赖见 setup.py 的 extras_require）")
                     else:
                         logger.critical(f"模块不存在: 用户路径={user_module_path}, 系统路径={module_path}")
+                        # 【v19】「模块本身不存在」由调用方给出友好提示（BaseLoader / Core 会接住并说明可用项），
+                        # 这里不再先刷一段 traceback；缺依赖的情况仍照旧打印。
+                        raise
                 traceback.print_exc()
                 raise
 

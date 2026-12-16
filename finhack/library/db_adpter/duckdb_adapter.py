@@ -7,7 +7,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import finhack.library.log as Log
 from finhack.library.db_adpter.base import DbAdapter
-from finhack.library.monitor import dbMonitor
+from finhack.library.monitor import dbMonitor, note_swallowed_error, clear_db_error
 
 
 class DuckDBLockConflictError(Exception):
@@ -198,6 +198,8 @@ class DuckDBAdapter(DbAdapter):
         原来 select / select_to_list 是在「每一行」的循环里又执行一遍整句 SQL 来取列名——
         行数越多越慢（5,370 行的截面查询 4.95 秒，SQLite 适配器 12 毫秒）。
         """
+        # 【v19 R4】异常在这里被咽掉（外层 dbMonitor 看不到）：记下来，调用方用 last_db_error() 区分「出错」与「没有行」
+        clear_db_error()
         db = self._connect()
         try:
             cursor = db.execute(self._adapt_sql_for_duckdb(sql))
@@ -205,6 +207,7 @@ class DuckDBAdapter(DbAdapter):
             return [dict(zip(columns, row)) for row in cursor.fetchall()]
         except Exception as e:
             Log.logger.error(f"DuckDB查询错误: {str(e)}\nSQL: {sql}")
+            note_swallowed_error(e)
             return []
         finally:
             db.close()

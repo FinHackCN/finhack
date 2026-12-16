@@ -27,12 +27,32 @@ import traceback
 import pandas as pd
 import os
 import sqlite3
+import re
 from runtime.constant import *
+
+# 【v19 N1 2026-12-16】tushare 的鉴权 / 额度类报错：重试多少次结果都一样，逐日重试只会刷屏、白跑几个小时。
+_TOKEN_ERR_RE = re.compile(r'token|权限|积分|身份|\bauth\b|not\s*allow|登录|login', re.I)
+_DAILY_QUOTA_RE = re.compile(r'每天最多|每日最多|访问次数已达|daily.{0,12}limit', re.I)
+
+
+def is_token_error(msg):
+    """token 为空 / 无效 / 没有接口权限——重试无意义，应当立刻停。"""
+    return bool(_TOKEN_ERR_RE.search(str(msg or '')))
+
+
+def is_daily_quota_error(msg):
+    """当天额度用尽（如「每天最多访问该接口 100 次」）——当天重试无意义。"""
+    return bool(_DAILY_QUOTA_RE.search(str(msg or '')))
+
 
 class TushareCollector:
     def __init__(self,args):
         self.thread_list = []
+        self.abort_reason = ''              # 【v19 N1】fix / run 因鉴权、额度中止时的原因（给加载器打印）
+        self.aborted = False                # 【v19 N1】token 为空 / 无效时采集没有开始 → 加载器据此给退出码 3
         self.max_thread_runtime = 12 * 60 * 60  # 12小时，单位为秒
+        self.max_concurrent_threads = 20    # 【v19 S1】同时在跑的采集线程上限（mTread 与 run 共用）
+        self._join_grace = 300              # 【v19 S2】过了最大运行时间后再等这么多秒（单测可调小）
         # 用于跟踪各个数据表的获取状态
         self.dependency_status = {
             'astock_basic': False,           # 股票基本信息
@@ -196,6 +216,44 @@ class TushareCollector:
             Log.logger.error(f"检查数据库目录时出错: {str(e)}")
             return False
 
+    def _run_threads(self):
+        """启动 thread_list 里的采集线程并等它们结束，返回 [(函数名, 异常)]。
+
+        【v19 S1 2026-12-16】并发上限原来从未生效：mTread 按 is_alive() 数活动线程，可那时线程还没 start()
+        （统一在这里启动），88 个采集线程被一次全部启动，同时打 tushare 与同一个库。现在滑动窗口：活着的不超过
+        self.max_concurrent_threads 才启动下一个。
+        【v19 S2 2026-12-16】collectThread 的「最大运行时间」只立了一个没人读的标志（日志还写着「强制终止」）：
+        某个线程卡死（网络挂起 / 死锁）时 join() 会永远等下去，采集进程既不结束也不退出。现在每个线程最多等到
+        「最大运行时间 + _join_grace 秒」，到点还在跑的就不再等（守护线程随主进程退出），并算作失败。
+        """
+        _cap = max(1, int(self.max_concurrent_threads))
+        Log.logger.info(f"启动 {len(self.thread_list)} 个数据采集线程（并发上限 {_cap}）...")
+        started = []
+        for t in self.thread_list:
+            t.setDaemon(True)
+            while sum(1 for x in started if x.is_alive()) >= _cap:
+                time.sleep(0.5)
+            t.start()
+            started.append(t)
+
+        failed_threads = []
+        _deadline = time.time() + self.max_thread_runtime + self._join_grace
+        stuck = []
+        for t in self.thread_list:
+            t.join(timeout=max(0.0, _deadline - time.time()))
+            if t.is_alive():
+                stuck.append(getattr(t, 'functionName', '?'))
+                continue
+            if hasattr(t, 'has_error') and t.has_error():
+                error = t.get_error()
+                Log.logger.error(f"线程 {t.functionName} 执行失败: {str(error)}")
+                failed_threads.append((t.functionName, error))
+        if stuck:
+            Log.logger.error(f"以下采集线程超过最大运行时间（{self.max_thread_runtime / 3600:.0f} 小时）仍未结束，"
+                             f"不再等待（进程退出时随之结束），本次采集按失败处理: {stuck}")
+            failed_threads.extend((name, RuntimeError('超过最大运行时间仍未结束')) for name in stuck)
+        return failed_threads
+
     def run(self):
         """按照依赖关系顺序执行数据采集"""
         Log.logger.info("开始执行Tushare数据采集...")
@@ -209,6 +267,18 @@ class TushareCollector:
         # 确保数据库目录存在
         if not self.ensure_db_directory(self.db):
             Log.logger.error("数据库目录检查失败，终止数据采集")
+            return False
+
+        # 【v19 N1 2026-12-16】先验证 token。原来不验证：token 为空 / 无效时，88 个采集线程每个都要在 tsMonitor 里
+        # 「未知异常」重试 10 次 × 15 秒才罢休，刷几百行 traceback 之后才以退出码 3 结束。
+        why = self._token_problem()
+        if why:
+            self.abort_reason = why
+            self.aborted = True
+            print(f"【finhack】采集没有开始：{why}\n"
+                  "  · 把有效的 tushare token 填进 data/config/ts.conf 的 [default] token=（只填这一行，别加引号）\n"
+                  "  · 没有 token：用免费数据源 finhack collector run --vendor=akshare（无需 token）",
+                  file=sys.stderr, flush=True)
             return False
         
         # 第一步：获取基础数据（股票、交易日历等）
@@ -283,21 +353,7 @@ class TushareCollector:
         Log.logger.info("第十四步：获取外汇数据...")
         self.getFX()
         
-        # 启动所有线程
-        Log.logger.info(f"启动 {len(self.thread_list)} 个数据采集线程...")
-        for t in self.thread_list:
-            t.setDaemon(True)
-            t.start()
-
-        # 等待所有线程完成
-        failed_threads = []
-        for t in self.thread_list:
-            t.join()
-            # 检查子线程是否出错
-            if hasattr(t, 'has_error') and t.has_error():
-                error = t.get_error()
-                Log.logger.error(f"线程 {t.functionName} 执行失败: {str(error)}")
-                failed_threads.append((t.functionName, error))
+        failed_threads = self._run_threads()
 
         # 如果有线程失败，记录并返回失败状态
         if failed_threads:
@@ -942,7 +998,9 @@ class TushareCollector:
             return
         
         # 控制并发线程数量 - 检查当前活动线程数
-        max_concurrent_threads = 20  # 最大并发线程数
+        # 【v19 S1】注意：这里的线程都还没 start()（统一在 run() 里启动），is_alive() 恒为 False，
+        # 所以上限在这一步从不触发——真正的并发控制在 run() 的启动环节。
+        max_concurrent_threads = self.max_concurrent_threads  # 最大并发线程数
         active_threads = sum(1 for t in self.thread_list if t.is_alive())
         
         if active_threads >= max_concurrent_threads:
@@ -1048,6 +1106,20 @@ class TushareCollector:
             if not self.ensure_db_directory(self.db):
                 Log.logger.error("数据库目录检查失败，终止数据修复")
                 return False
+
+            # 【v19 N1 2026-12-16】先验证 token。原来不验证：空库 / token 无效时下面按「近 10 年 × 每个自然日」
+            # 逐日去修，每天重试 3 次、刷几千行 traceback、要跑几个小时才停（实证：新项目不带 token 执行本命令）。
+            why = self._token_problem()
+            if why:
+                self.abort_reason = why
+                print(f"【finhack】collector fix 没有开始：{why}\n"
+                      "  · 把有效的 tushare token 填进 data/config/ts.conf 的 [default] token=（只填这一行，别加引号）\n"
+                      "  · 没有 token：用免费数据源 finhack collector run --vendor=akshare（不需要修复动作）\n"
+                      "  · fix 只补「已经采过的表」里缺的交易日；表还不存在时先 finhack collector run --vendor=tushare",
+                      file=sys.stderr, flush=True)
+                return False
+            self.abort_reason = ''
+            self._fix_fail_streak = 0
             
             # 定义数据映射关系
             data_mappings = {
@@ -1107,6 +1179,11 @@ class TushareCollector:
             # 遍历每种数据类型进行检测和修复
             total_markets = len(data_mappings)
             for i, (market_type, config) in enumerate(data_mappings.items(), 1):
+                if self.abort_reason:
+                    # 【v19 N1】鉴权 / 额度已经失效：后面的市场不再发请求，只记「未检测」
+                    fix_results[market_type] = {'total_trading_days': 0, 'missing_days': [], 'fixed_days': [],
+                                               'failed_days': [], 'quality_warnings': [], 'skipped': self.abort_reason}
+                    continue
                 Log.logger.info(f"开始检测 {market_type} 数据... ({i}/{total_markets})")
                 print(f"\n{'='*60}")
                 print(f"正在处理: {market_type.upper()} ({i}/{total_markets})")
@@ -1118,35 +1195,73 @@ class TushareCollector:
                 
                 # 显示当前市场的简要结果
                 result = fix_results[market_type]
+                if result.get('skipped'):
+                    print(f"⏭  {market_type} 未检测：{result['skipped']}")
+                    continue
                 print(f"✓ {market_type} 处理完成:")
                 print(f"  - 总交易日: {result['total_trading_days']}")
                 print(f"  - 缺失日期: {len(result['missing_days'])}")
                 print(f"  - 修复成功: {len(result['fixed_days'])}")
                 print(f"  - 修复失败: {len(result['failed_days'])}")
                 print(f"  - 质量警告: {len(result['quality_warnings'])}")
+                for t in result.get('missing_tables', []):
+                    print(f"  - 表 {t} 还不存在（从未采集）：先 finhack collector run --vendor=tushare")
                 
                 if i < total_markets:
                     Log.logger.info(f"即将开始下一个市场数据检测...")
             
             # 输出修复结果
             self._print_fix_summary(fix_results)
+            if self.abort_reason:
+                print(f"\n⚠️  修复过程中止：{self.abort_reason}\n"
+                      f"   （之后的市场 / 表没有检测；换有效的 token 或等额度恢复后重跑）")
             
             Log.logger.info("数据修复检测完成")
-            return True
-            
+            return not self.abort_reason
         except Exception as e:
             Log.logger.error(f"数据修复检测失败: {str(e)}")
             Log.logger.error(traceback.format_exc())
+            self.abort_reason = str(e)
             return False
+
+    def _token_problem(self):
+        """【v19 N1】token 为空 / 无效 / 没权限时返回一句原因，正常返回 ''。用一次最基础的 trade_cal 请求探测；
+        网络 / 限流之类的其他错误不下结论（照常进入检测，由后面的逐日修复去重试）。"""
+        try:
+            token = str((Config.get_config('ts') or {}).get('token', '') or '').strip()
+        except Exception:
+            token = ''
+        if not token:
+            return 'data/config/ts.conf 里没有填 token'
+        try:
+            end = datetime.now().strftime('%Y%m%d')
+            start = (datetime.now() - timedelta(days=10)).strftime('%Y%m%d')
+            self.pro.trade_cal(exchange='SSE', start_date=start, end_date=end)
+            return ''
+        except Exception as e:
+            if is_token_error(str(e)) or is_daily_quota_error(str(e)):
+                return f'tushare 拒绝了请求（{str(e).strip()[:120]}）'
+            Log.logger.warning(f"验证 token 时请求失败（不算鉴权问题，继续检测）：{e}")
+            return ''
+
+    def _note_api_error(self, err):
+        """【v19 N1】修复过程中的异常若属鉴权 / 当天额度类，记下原因——外层循环据此立刻停，不再逐日重试。"""
+        msg = str(err)
+        if not self.abort_reason and (is_token_error(msg) or is_daily_quota_error(msg)):
+            self.abort_reason = f'tushare 拒绝了请求（{msg.strip()[:120]}）'
+            Log.logger.error(f"{self.abort_reason}——剩余日期不再重试")
+        return err
 
     def _get_trading_dates(self, calendar_table, start_date, end_date):
         """获取指定时间范围内的交易日日期集合"""
         if calendar_table is None:
-            # 外汇数据每天都有，生成所有日期
+            # 外汇没有日历：按工作日生成（【v19 N1】原来连周末一起算——周末永远没有行情，
+            # 每次都会被当成「缺失」去修，十年里白请求一千多天）
             dates = []
             current_date = start_date
             while current_date <= end_date:
-                dates.append(current_date.strftime('%Y%m%d'))
+                if current_date.weekday() < 5:
+                    dates.append(current_date.strftime('%Y%m%d'))
                 current_date += timedelta(days=1)
             return dates
         
@@ -1189,6 +1304,19 @@ class TushareCollector:
             
             # 检查每个表的数据完整性，使用正确的表和方法映射
             for table_name, method_name in config['table_method_mappings'].items():
+                if self.abort_reason:
+                    fix_result.setdefault('skipped', self.abort_reason)
+                    break
+                # 【v19 N1】表还不存在 = 从未采集：只报告、跳过（原来把全部交易日当成缺失、逐日去修）
+                try:
+                    _exists = DB.get_adapter(self.db).table_exists(table_name)
+                except Exception as _e:
+                    _exists = True
+                    Log.logger.debug(f"检查表 {table_name} 是否存在失败（按存在处理）: {_e}")
+                if not _exists:
+                    fix_result.setdefault('missing_tables', []).append(table_name)
+                    print(f"  ⚠ 表 {table_name} 还不存在：先做一次全量采集（finhack collector run --vendor=tushare），之后再用 fix 补缺口")
+                    continue
                 Log.logger.info(f"{market_type}: 检查表 {table_name}（对应方法：{method_name}）")
                 
                 missing_dates = self._check_missing_data(table_name, trading_dates)
@@ -1250,8 +1378,10 @@ class TushareCollector:
             # 检查表是否存在
             adapter = DB.get_adapter(self.db)
             if not adapter.table_exists(table_name):
-                Log.logger.warning(f"表 {table_name} 不存在，所有交易日都缺失")
-                return trading_dates
+                # 【v19 N1】表不存在 = 从来没采过，不是「缺几天」：返回空（调用方单独报告），
+                # 不再把全部交易日当成缺失逐日去修（空库 + 近 10 年 = 几千次无效请求）
+                Log.logger.warning(f"表 {table_name} 不存在（从未采集）——先 finhack collector run --vendor=tushare 做首次全量")
+                return []
             
             # 检查每个交易日是否有数据 - 批量处理提高效率
             Log.logger.info(f"开始检查 {len(trading_dates)} 个交易日的数据...")
@@ -1453,6 +1583,9 @@ class TushareCollector:
         
         for warning in quality_warnings:
             trade_date = warning['date']
+            if self.abort_reason:
+                failed_dates.append(trade_date)
+                continue
             retry_count = 0
             max_retries = 2  # 质量异常修复减少重试次数
             success = False
@@ -1525,6 +1658,10 @@ class TushareCollector:
         Log.logger.info(f"开始修复 {len(valid_missing_dates)} 个历史缺失日期")
         
         for trade_date in valid_missing_dates:
+            if self.abort_reason:
+                # 【v19 N1】鉴权 / 额度已失效：剩下的日期不再请求，记为失败让汇总看得见
+                failed_dates.append(trade_date)
+                continue
             retry_count = 0
             max_retries = 3
             success = False
@@ -1572,7 +1709,17 @@ class TushareCollector:
             if not success:
                 failed_dates.append(trade_date)
                 Log.logger.error(f"修复日期 {trade_date} 失败，已重试 {max_retries} 次，跳过此日期")
-            
+                # 【v19 N1】采集类的方法会自己吞掉异常、只返回 False：失败后用一次最基础的请求确认
+                # token / 额度是否还可用，不可用就立刻停（不再对剩下的几千个日期各重试 3 次）；
+                # 网络 / 数据源持续异常（连续 10 个日期失败）也停，与 akshare 采集器的熔断阈值一致。
+                self._fix_fail_streak += 1
+                if not self.abort_reason:
+                    self.abort_reason = self._token_problem()
+                if not self.abort_reason and self._fix_fail_streak >= 10:
+                    self.abort_reason = f'连续 {self._fix_fail_streak} 个日期修复失败（数据源 / 网络持续异常）'
+            else:
+                self._fix_fail_streak = 0
+
             # 短暂等待，避免API限制
             time.sleep(0.5)
         
@@ -1606,6 +1753,7 @@ class TushareCollector:
                             return False
                     except Exception as e:
                         Log.logger.error(f"获取日期 {trade_date} 的外汇数据时出错: {str(e)}")
+                        self._note_api_error(e)
                         return False
                 else:
                     # 对于支持单日期修复的方法，使用新的target_date参数进行单日期修复
@@ -1624,6 +1772,7 @@ class TushareCollector:
                 
         except Exception as e:
             Log.logger.error(f"修复单日期数据时出错: {str(e)}")
+            self._note_api_error(e)
             return False
 
     def _print_fix_summary(self, fix_results):

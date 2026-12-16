@@ -83,8 +83,15 @@ class UnitraderHost:
             return
         df = self._load_klines_parquet(codes)
         if df is None or df.empty:
-            raise RuntimeError(
-                f"[ut-host] 无数据: {self.ctx.market} {self.ctx.start_time}~{self.ctx.end_time}")
+            # 【v19 2026-12-16】原来是一行 RuntimeError 的 traceback；现在说清缺什么、怎么办，命令行退出码 4
+            from finhack.library.user_error import UserFacingError
+            raise UserFacingError(
+                f"模拟盘区间 {self.ctx.start_time}~{self.ctx.end_time} 内 {self.ctx.market} 没有任何行情"
+                f"（{os.path.join(str(self.ctx.project_path), 'data', 'market', 'kline', 'codebased', self.ctx.market, self.ctx.freq)} "
+                f"下没有这些年份的 {self.ctx.freq} parquet）。\n"
+                "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare），"
+                "采完 finhack kline cache --market=<市场> --freq=<频率> 生成 parquet；\n"
+                "  或者区间写错了：核对 start_time / end_time。")
         self._klines = df
         self._klines_loaded = True
 

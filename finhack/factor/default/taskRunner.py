@@ -229,15 +229,46 @@ def missing_base_fields(market, freq='1d', start_date='', end_date='', fields=BA
     return missing
 
 
-def base_fields_hint(market, freq, missing):
+def base_field_years(market, freq):
+    """因子库里已有基础字段（close.pkl）的年份（【v19】）：给「请求区间里没有、别的年份有」的提示用。"""
+    base = os.path.join(str(FACTORS_DIR), 'matrix', str(market), str(freq))
+    years = []
+    if os.path.isdir(base):
+        for y in sorted(os.listdir(base)):
+            yd = os.path.join(base, y)
+            if not (y.isdigit() and os.path.isdir(yd)):
+                continue
+            for code in sorted(os.listdir(yd))[:200]:
+                if os.path.exists(os.path.join(yd, code, 'close.pkl')):
+                    years.append(y)
+                    break
+    return years
+
+
+def base_fields_hint(market, freq, missing, start_date='', end_date=''):
+    have = base_field_years(market, freq)
+    sd, ed = str(start_date or ''), str(end_date or '')
+    extra = ''
+    if have and sd.isdigit() and ed.isdigit():
+        req = [str(y) for y in range(int(sd[:4]), int(ed[:4]) + 1)]
+        if not (set(req) & set(have)):
+            # 【v19 2026-12-16】模板默认区间与新项目实际采到的年份对不上时，原来只说「请先 factor init」——
+            # 用户刚做完 factor init，被这句话带偏。现在写明库里有哪几年、区间该怎么改。
+            extra = ("\n库里已有基础字段的年份："
+                     f"{'～'.join([have[0], have[-1]]) if len(have) > 1 else have[0]}（共 {len(have)} 年），"
+                     f"与请求区间 {sd}～{ed} 没有交集。两种改法：\n"
+                     f"  · 只算库里有的年份：finhack factor run market={market} task_list=<清单> start_date={have[0]}0101 end_date={have[-1]}1231\n"
+                     f"  · 把缺的年份先入库：finhack factor init market={market} start_date={sd} end_date={ed}"
+                     "（前提是行情里有这些年份）\n"
+                     "（区间默认值来自 data/config/args.conf 的 [factor-default-run]；不写 start_date / end_date = 有基础字段的年份全算）")
     return (
-        f"【finhack】因子计算中止（退出码 2）：{market}/{freq} 下没有行情基础字段数据"
+        f"【finhack】因子计算中止（退出码 2）：{market}/{freq} 在请求区间 {sd or '全部年份'}～{ed or '全部年份'} 内没有行情基础字段数据"
         f"（缺：{', '.join(missing)}）。\n"
         "公式类因子（alpha）依赖行情的 open/high/low/close/volume 等基础字段 pkl，"
         "请先完成「行情 → 基础字段入库」：\n"
         f"    finhack factor init market={market} freq={freq}\n"
-        "（前提是行情已经在 data/market/kline/ 下：用 finhack collector run --vendor=tushare 采集，"
-        "或拷入现成的行情文件）")
+        "（前提是行情已经在 data/market/kline/ 下：用 finhack collector run --vendor=akshare（免费）或 --vendor=tushare 采集，"
+        "或拷入现成的行情文件）" + extra)
 
 
 # ============ 因子计算的前置检查 end ============
@@ -371,8 +402,8 @@ def summarize_alpha(results, alpha_list, limit=12):
 class taskRunner:
     @staticmethod
     def runTask(args):
-        print(args)
-        print("running task...")
+        # 【v19】去掉每次 `factor run` 都往 stdout 打的调试行（Namespace(...) / running task...）；
+        # 要看解析后的参数用 FINHACK_CLI_DEBUG=1。
         # 【2026-12-09 开箱即用修复】原来直接读 args.task_list：模板 args.conf 的 [factor] 节没有这个键，
         # 不带 task_list 执行会 AttributeError；清单名写错则「什么都不算、exit 0」。
         task_list = getattr(args, 'task_list', '') or ''
@@ -388,6 +419,18 @@ class taskRunner:
         # 日期写法归一化（见 normalize_date_arg）：带横线的 'YYYY-MM-DD' → 'YYYYMMDD'
         args.start_date = normalize_date_arg(getattr(args, 'start_date', ''))
         args.end_date = normalize_date_arg(getattr(args, 'end_date', ''))
+        # 【v19 2026-12-16】不写区间 = 有基础字段的年份全算。引擎的 timeSplit 只认 YYYYMMDD，空串会让整张清单
+        # 「time data '' does not match format」全失败（以前模板把区间写死成 2016～2023 才没暴露）。
+        if not args.start_date or not args.end_date:
+            _years = base_field_years(args.market, args.freq)
+            _today = _dt.datetime.now()
+            if not args.start_date:
+                args.start_date = (f'{_years[0]}0101' if _years
+                                   else (_today - _dt.timedelta(days=365 * 10)).strftime('%Y0101'))
+            if not args.end_date or str(args.end_date).lower() == 'now':
+                args.end_date = _today.strftime('%Y%m%d')
+            print(f"[factor] 没指定区间：按 {args.start_date[:4]}～{args.end_date[:4]} 算"
+                  f"（起点取库里最早有基础字段的年份；要限定就用 start_date= / end_date=）", flush=True)
         # M4-3: 安装每因子耗时计时（结构化日志见 factorTiming.dir()）
         factorTiming.install(
             getattr(args, 'market', 'cn_stock'), getattr(args, 'freq', '1d'),
@@ -415,7 +458,9 @@ class taskRunner:
             _missing = missing_base_fields(args.market, args.freq,
                                            getattr(args, 'start_date', ''), getattr(args, 'end_date', ''))
             if len(_missing) == len(BASE_FIELDS):
-                print(base_fields_hint(args.market, args.freq, _missing), file=sys.stderr, flush=True)
+                print(base_fields_hint(args.market, args.freq, _missing,
+                                       getattr(args, 'start_date', ''), getattr(args, 'end_date', '')),
+                      file=sys.stderr, flush=True)
                 sys.exit(2)
             if _missing:
                 _msg = (f"【finhack】提示：{args.market}/{args.freq} 的基础字段缺少 {', '.join(_missing)}，"

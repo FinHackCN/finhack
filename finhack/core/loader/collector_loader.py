@@ -44,10 +44,15 @@ class CollectorLoader(BaseLoader):
         collector = self.klass
         if hasattr(collector, 'fix'):
             result = collector.fix()
+            # 【v19 N1】采集中止（token 无效 / 额度用尽 / 表还没采过）时把原因带出来，不再只说「出现错误」
+            reason = getattr(collector, 'abort_reason', '') or ''
             if result:
                 print("数据修复检测成功完成")
             else:
-                print("数据修复检测过程中出现错误")
+                # 退出码 3：没有开始（token 无效 / 没填）或中途中止（额度用尽）。Core.do_action 只把 run 动作的
+                # int 返回值当退出码（B89 的约定），所以这里自己结束进程；dashboard 的采集任务走子进程，按退出码判失败。
+                print("数据修复检测过程中出现错误" + (f"：{reason}" if reason else ""), file=sys.stderr)
+                sys.exit(3)
         else:
             print("该collector不支持fix功能")
 

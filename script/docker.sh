@@ -1,10 +1,16 @@
 #!/bin/bash
-echo "请注意修改默认密码，并确保 MySQL 与 Redis 不要面向公网访问！"
+# 【v19 2026-12-16】两个容器只绑定本机回环地址（127.0.0.1），不对局域网 / 公网开放：口令是公开的默认值 finhack，
+# 原来 `-p 3307:3306` 等于把 root/finhack 的 MySQL 暴露在所有网卡上（云主机上就是公网）。数据目录固定在仓库根目录的
+# database/mysql-data、database/redis-data（已被 .gitignore 忽略），不再跟着「当前所在目录」走。
+# 确实要让别的机器访问：把下面两处 127.0.0.1: 去掉，并先改掉 MYSQL_ROOT_PASSWORD / REDIS_PASSWORD、配好防火墙。
+echo "将在本机 127.0.0.1 上创建 MySQL(3307) / Redis(6380) 容器，口令为默认的 finhack（只绑定回环地址，不对公网开放）。"
 read -p "是否继续创建 Docker 容器？(y/n) " -n 1 -r
 echo    # 新行
 if [[ $REPLY =~ ^[Yy]$ ]]
 then
-    CURRENT_DIR=$(pwd)
+    # 获取脚本所在的目录的绝对路径（数据目录以此为锚，不随「当前所在目录」变化）
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+    CURRENT_DIR="$(cd "$SCRIPT_DIR/.." &>/dev/null && pwd)"
     # 设置 MySQL 容器的参数
     MYSQL_CONTAINER_NAME="finhack-mysql"
     MYSQL_ROOT_PASSWORD="finhack"
@@ -19,8 +25,6 @@ then
     REDIS_PORT=6380
     REDIS_DATA_DIR="$CURRENT_DIR/database/redis-data"
 
-    # 获取脚本所在的目录的绝对路径
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
     # 设置 SQL 文件的绝对路径
     FINHACK_STRUCTURE_SQL="$SCRIPT_DIR/../database/finhack_structure.sql"
 
@@ -56,7 +60,7 @@ then
     docker run --name $MYSQL_CONTAINER_NAME \
         -e MYSQL_ROOT_PASSWORD=$MYSQL_ROOT_PASSWORD \
         -e MYSQL_DATABASE=$MYSQL_DATABASE2 \
-        -p $MYSQL_PORT:3306 \
+        -p 127.0.0.1:${MYSQL_PORT}:3306 \
         -v $MYSQL_DATA_DIR:/var/lib/mysql \
         -d mysql:latest
 
@@ -120,7 +124,7 @@ then
     # 创建 Redis 容器
     echo "正在创建 Redis 容器..."
     docker run --name $REDIS_CONTAINER_NAME \
-        -p $REDIS_PORT:6379 \
+        -p 127.0.0.1:${REDIS_PORT}:6379 \
         -v $REDIS_DATA_DIR:/data \
         -d redis:latest redis-server --appendonly yes --requirepass $REDIS_PASSWORD
 

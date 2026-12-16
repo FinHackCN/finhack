@@ -20,6 +20,18 @@ def last_db_error():
     """本线程最近一次被 dbMonitor 咽掉的数据库异常；没有则返回 None。"""
     return getattr(_last_error, 'value', None)
 
+
+def note_swallowed_error(err):
+    """【v19 R4 2026-12-16】没挂 dbMonitor、在适配器内部自己吞掉异常的查询路径（SQLite / DuckDB 的
+    select_to_list / select_to_df）把异常记到这里——调用方用 last_db_error() 才能区分「查询出错」与
+    「真的没有行」。原来这类失败与空结果无法区分：取最大日期时把 SQL 出错当成空表、从 2000 年全量重抓。"""
+    _last_error.value = err
+
+
+def clear_db_error():
+    """一次可能吞异常的数据库调用开始前清掉上一条的记录（dbMonitor 自己会清；适配器内部吞异常的路径要显式清）。"""
+    _last_error.value = None
+
 class tsMonitor:
     """
     Tushare API调用监视器

@@ -193,7 +193,7 @@ class TestDatabaseAnalyzerWithMysql:
 
 
 # ---------------------------------------------------------------------------
-# 真 MySQL：本机 127.0.0.1:3307 的测试容器（bash work/r8_infra.sh up），不在就整段跳过
+# 真 MySQL：本机 127.0.0.1:3307 的测试容器（在仓库根目录运行 bash script/docker.sh），不在就整段跳过
 # ---------------------------------------------------------------------------
 
 HOST, PORT, USER, PASSWORD = '127.0.0.1', 3307, 'root', 'finhack'
@@ -211,7 +211,7 @@ def _reachable():
 @pytest.fixture
 def mysql_db(tmp_path, monkeypatch):
     if os.environ.get('FINHACK_TEST_MYSQL') == '0' or not _reachable():
-        pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（bash work/r8_infra.sh up 可建）；假连接那部分不依赖它')
+        pytest.skip('本机 127.0.0.1:3307 没有测试 MySQL（在仓库根目录运行 bash script/docker.sh 可建）；假连接那部分不依赖它')
     import pymysql
     root = pymysql.connect(host=HOST, port=PORT, user=USER, password=PASSWORD, charset='utf8mb4', autocommit=True)
     with root.cursor() as c:

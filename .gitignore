@@ -116,6 +116,9 @@ data/preds/
 examples/demo-project/data/*
 # mysqldump 即席导出（script/package.sh 的结构导出为有意提交，不在此列）
 database/*.dump
+# script/docker.sh 创建的容器数据目录（MySQL 数据文件可达 GB 级，绝不能误提交）
+database/mysql-data/
+database/redis-data/
 
 # ---------- gRPC / 编译生成（例外：模板中的 *_pb2*.py 为有意打包，勿忽略） ----------
 # 如未来在其他目录引入 protoc 生成流程，可按需添加：

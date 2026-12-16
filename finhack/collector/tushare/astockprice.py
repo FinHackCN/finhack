@@ -559,9 +559,15 @@ class tsAStockPrice:
                                          f"表里 {actual} 条")
                         checkpoint_blocked = True
                     if 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
-                        max_date = df['trade_date'].max()
-                        # 确保使用正确的API名称保存检查点
-                        tsAStockPrice.save_checkpoint(api, table, max_date)
+                        # 【v19 R1】与 daily() 同一套失败日规则：这一天写成功了就清掉失败计数；
+                        # 本轮还有没拿到的日子（first_gap）时检查点不越过它
+                        tsAStockPrice.clear_failure(api, table, current_start_str)
+                        if first_gap is None:
+                            max_date = df['trade_date'].max()
+                            # 确保使用正确的API名称保存检查点
+                            tsAStockPrice.save_checkpoint(api, table, max_date)
+                        else:
+                            Log.logger.info(f"{api}: 日期 {current_start_str} 写入完成；{first_gap} 还没拿到，检查点不越过它")
                     
                     Log.logger.info(f"{api}: 日期 {current_start_str} 数据写入完成，共 {len(df)} 条")
                 else:
@@ -570,8 +576,9 @@ class tsAStockPrice:
             except Exception as e:
                 if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                     Log.logger.warning(f"{api}: 触发最多访问。\n{str(e)}")
-                    # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint(api, table, current_start_str)
+                    # 保存当前进度作为检查点：【v19 R1】停在最后一个连续成功日（有没拿到的日子就停在它前一天），下次从那里接着采
+                    if not checkpoint_blocked:
+                        tsAStockPrice.save_progress(api, table, current_start_str, first_gap)
                     return
                 elif "最多访问" in str(e):
                     Log.logger.warning(f"{api}: 触发限流，等待重试。\n{str(e)}")
@@ -579,8 +586,11 @@ class tsAStockPrice:
                     continue
                 else:
                     Log.logger.error(f"{api}: 获取数据失败: {str(e)}")
-                    # 保存当前进度作为检查点
-                    tsAStockPrice.save_checkpoint(api, table, current_start_str)
+                    # 【v19 R1 2026-12-16】B84 只改了 daily / weekly / monthly，这里还是老写法：把失败日存成检查点、
+                    # 循环继续，后面成功的日子把检查点推过去——这一天从此永久缺口（复权因子 / 每日指标 / 涨跌停价 /
+                    # 资金流等 8 个按日接口都走这里）。现在同样登记失败日：不满 3 次检查点不越过它，下次运行从它重试。
+                    first_gap = tsAStockPrice.register_failed_day(api, table, current_start_str, first_gap,
+                                                                  f"{api} 获取数据失败")
                     # 继续处理下一批次，不中断整个流程
             
             # 移动到下一个批次（修复日期递增bug）
@@ -821,23 +831,23 @@ class tsAStockPrice:
                     actual_count = verify_result[0]['count'] if verify_result else 0
                     expected_count = len(df)
                         
-                    # ⭐ 改进：使用更灵活的验证标准
-                    # 允许一定范围内的数据差异，因为早期数据可能确实不完整
+                    # 【v19 R3 2026-12-16】行数必须与数据源逐条相等：先删后写之下表里只可能等于数据源行数，
+                    # 少了就是写入不完整（实测：1000 行只落了 960 行，原来按 5% 容差记成「部分成功」并照常前移检查点，
+                    # 这一天从此少 40 行且不再重做）。
                     missing_ratio = abs(expected_count - actual_count) / expected_count if expected_count > 0 else 0
-                    tolerance_ratio = 0.05  # 允许5%的数据差异
                     
                     if actual_count == expected_count:
                         Log.logger.info(f"✅ 数据写入验证成功：日期 {current_start_str}，预期 {expected_count} 条，实际 {actual_count} 条")
-                    elif actual_count > 0 and missing_ratio <= tolerance_ratio:
-                        Log.logger.warning(f"⚠️ 数据写入部分成功：日期 {current_start_str}，预期 {expected_count} 条，实际 {actual_count} 条，差异 {missing_ratio:.1%}（在容忍范围内）")
                     elif actual_count > 0:
                         # 【走查 B79】行数比数据源还多 = 这一天有重复（旧数据没删干净又追加了一遍）。
                         # 原来只记日志就跳到下一天，下一天成功后把检查点推过去，这一天从此不再被重做。
-                        # 现在：删掉这一天、从头重做一次；还不对就不前移检查点（下次运行从这天重做）。
-                        if actual_count > expected_count and target_date is None and current_start_str not in retried_days:
+                        # 【v19 R3】少了（写入不完整）同样处理：删掉这一天、从头重做一次；还不对就不前移检查点
+                        # （下次运行从这天重做）。
+                        if target_date is None and current_start_str not in retried_days:
                             retried_days.add(current_start_str)
-                            Log.logger.warning(f"🔧 日期 {current_start_str} 表里 {actual_count} 条、数据源只有 "
-                                               f"{expected_count} 条（有重复），删除后从头重做一次")
+                            _why = '有重复' if actual_count > expected_count else '写入不完整'
+                            Log.logger.warning(f"🔧 日期 {current_start_str} 表里 {actual_count} 条、数据源 "
+                                               f"{expected_count} 条（{_why}），删除后从头重做一次")
                             if tsSHelper.deleteStrictly(delete_sql, db, what=f"daily {current_start_str} 清理重复"):
                                 continue
                         checkpoint_blocked = True
@@ -1436,6 +1446,7 @@ class tsAStockPrice:
                     continue
                 
                 for market_type in market_types:
+                  while True:   # 【v19 R2】限流时重试的是「同一个（日 × 市场）」——原来 continue 到下一个市场，这一段就被跳过了
                     try:
                         # 统一使用trade_date参数获取单日数据，避免日期范围导致的重复数据问题
                         df = pro.ggt_top10(market_type=market_type, trade_date=current_date_str)
@@ -1481,12 +1492,18 @@ class tsAStockPrice:
                         
                         # 避免频繁调用API
                         time.sleep(1)
+                        break
                         
                     except Exception as e:
+                        # 【v19 R2 2026-12-16】检查点要停在「这一天已完成的最后一个市场」：市场 1 没采到 → 从头（两个市场
+                        # 重做，循环里每段先删再写），市场 3 没采到 → 停在市场 1。原来把失败的市场记成「已处理」
+                        # （额度用尽分支），或者 sleep 后 continue 到下一个市场、日末还把整天记成完成（其他异常分支），
+                        # 下次运行直接跳过它——那一天那一个市场永久缺口。
+                        _done_before = "1" if market_type == "3" else ""
                         if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
                             Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
-                            # 保存当前进度作为检查点
-                            tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, market_type)
+                            # 保存当前进度作为检查点（下次运行从没采到的这一段接着采）
+                            tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, _done_before)
                             return
                         elif "最多访问" in str(e):
                             Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
@@ -1494,8 +1511,8 @@ class tsAStockPrice:
                             continue
                         else:
                             Log.logger.error(f"获取日期 {current_date_str} 市场类型 {market_type} 的港股通十大成交股数据失败: {str(e)}")
-                            time.sleep(3)
-                            continue
+                            tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, _done_before)
+                            return
                 
                 # 完成当前日期后，保存检查点并移动到下一天
                 tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, "")
@@ -1506,9 +1523,9 @@ class tsAStockPrice:
             
         except Exception as e:
             Log.logger.error(f"处理港股通十大成交股数据时发生错误: {str(e)}")
-            # 保存当前进度
+            # 保存当前进度：【v19 R2】停在这一天已完成的最后一个市场，不把出错的那一段记成「已处理」
             if 'current_date_str' in locals() and 'market_type' in locals():
-                tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, market_type)
+                tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, "1" if market_type == "3" else "")
     
     @tsMonitor
     def hk_hold(pro,db):

@@ -199,7 +199,11 @@ class TestNothingPersisted:
         monkeypatch.setattr(tr, 'missing_base_fields', lambda *a, **k: [])
         monkeypatch.setattr(tr.factorManager, 'inspectFactor',
                             lambda name, *x, **k: seen.append((k.get('start_date'), k.get('end_date'))) or {'exists': True})
-        for a, expect in ((_args('ta', '', ''), (None, None)), (_args('ta', '', 'now'), (None, None)),
+        import datetime as _dt
+        _today = _dt.date.today()
+        # 【v19】空串 / 'now' 现在由 runTask 补成具体日期（库里没有基础字段时起点 = 10 年前的 1 月 1 日、终点 = 今天）
+        _sd, _ed = f'{_today.year - 10}0101', _today.strftime('%Y%m%d')
+        for a, expect in ((_args('ta', '', ''), (_sd, _ed)), (_args('ta', '', 'now'), (_sd, _ed)),
                           (_args('ta', '2024-01-01', '2024-12-31'), ('20240101', '20241231'))):
             seen.clear()
             code = None

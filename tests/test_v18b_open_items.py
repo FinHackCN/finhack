@@ -20,7 +20,9 @@ class TestB145SkipCodesWithoutKlines:
         kb = tmp_path / 'market' / 'kline' / 'codebased' / 'cn_stock' / '1d'
         (kb / '2024').mkdir(parents=True)
         (kb / '2024' / '600000.SH.csv').write_text('x')
-        (kb / '2024.parquet').write_text('x')                      # 年度 parquet 缓存不是标的文件
+        import pandas as pd
+        pd.DataFrame({'time': ['2024-01-02'], 'code': ['600000.SH'], 'close': [1.0]}).to_parquet(kb / '2024.parquet')
+        # 【v19】年分片 parquet 里的 code 列也算「有行情」（原来这里放的是读不出来的假文件；读不出 code 列时按「不知道」、不过滤）
         (kb / '2025').mkdir()
         (kb / '2025' / '000001.SZ.parquet').write_text('x')
         (kb / '_quarantine').mkdir()                                # 非年份目录不看
@@ -72,7 +74,8 @@ class TestB145SkipCodesWithoutKlines:
         logs = []
         res = bf.init_base_fields('cn_stock', project_path=str(tmp_path), process_num=1, log=logs.append)
         assert res['ok'] == 1 and res['codes'] == 1
-        assert captured and captured[0]['initargs'][1:] == ('cn_stock', '1d', None, None)
+        # 【v19】不带 start_date = 全部历史：起点取行情里最早的年份（原来传 None，DataInterface 缺省只取 2024 年起）
+        assert captured and captured[0]['initargs'][1:] == ('cn_stock', '1d', '20240101', None)
         assert any('3 只' in l and '2 只' in l and '已跳过' in l for l in logs), logs
         assert not any('读取' in l and '失败' in l for l in logs)
 

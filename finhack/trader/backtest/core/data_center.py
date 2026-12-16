@@ -1715,11 +1715,19 @@ class DataCenter:
 
         if result is None:
             # 缓存未命中，使用DataInterface获取
+            # 【v19 R5 2026-12-16】这条慢路径的返回值 index=code，下面的「双重保险」按 time 索引过滤对它
+            # 不生效；DataInterface.get_quotes 原来在「目标日全部代码无行情」时会给出窗口里（含未来 7 天）
+            # 最后一根 bar——长停牌 / 尚未上市的标的拿到复牌后的价格（实证：回测停在 12-10，返回 12-14
+            # 的收盘价）。现在两处一起收口：DataInterface 只返回不晚于查询时刻的 bar；这里按与
+            # _filter_future_data 相同的可见性口径把查询时刻再收一次（1d 收盘前当日 bar 不可见、1m 只见 ≤M-1）。
+            query_time = self._visible_query_time(time, freq)
+            if query_time != time:
+                logger.debug(f"[时间约束] 慢路径查询时刻 {time} -> {query_time}")
             result = self.data_interface.get_quotes(
                 codes=codes,
                 market=market,
                 freq=freq,
-                time=time,
+                time=query_time,
                 fields=fields,
                 adj_type=adj_type,
                 use_cache=True
@@ -1765,6 +1773,31 @@ class DataCenter:
         self._perf_api_timings[_key][0] += _dt
         self._perf_api_timings[_key][1] += 1
         return self._normalize_return_index(result, codes)
+
+    def _visible_query_time(self, time, freq):
+        """【v19 R5】交给 DataInterface.get_quotes 的查询时刻——与 _filter_future_data 同一口径的可见性：
+
+        - 日线（freq 以 d 结尾）：回测时刻早于市场收盘时刻（含 60 秒收盘窗口容差）时当日 bar 不可见，
+          查询时刻落到前一自然日的最后一秒；
+        - 1m：分钟 M 只能看到 ≤M-1 的 bar（与字典 / 日级缓存快速路径的 base_time 一致），查询时刻减 1 分钟；
+        - 其余频率原样返回。
+        DataInterface.get_quotes（v19 起）只返回不晚于查询时刻的数据，所以慢路径也不会给出未来 bar。
+        """
+        try:
+            ts = pd.Timestamp(time)
+            if str(freq).endswith('d'):
+                close_t = self._get_daily_close_time()
+                if close_t:
+                    bt_t = ts.strftime('%H:%M:%S')
+                    if bt_t < close_t:
+                        delta = pd.Timestamp(f'2000-01-01 {close_t}') - pd.Timestamp(f'2000-01-01 {bt_t}')
+                        if delta > pd.Timedelta(seconds=60):
+                            return (ts.normalize() - pd.Timedelta(seconds=1)).to_pydatetime()
+            elif freq == '1m':
+                return (ts - pd.Timedelta(minutes=1)).to_pydatetime()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[时间约束] 计算慢路径查询时刻失败，按原时刻查询: {e}")
+        return time
 
     def _quotes_from_preloaded(self, codes, freq, time, fields):
         """终级回退：从预加载月缓存（key={market}_{freq}_{YYYY-MM}）提取最近价。
@@ -3133,19 +3166,34 @@ class DataCenter:
                 except Exception as e:
                     logger.debug(f"[get_klines] 盘前回退查询失败: {e}")
 
-            # 最终回退：返回当天第一根K线作为参考（盘前场景下的近似方案）
-            # 注：这包含约10-30分钟的前瞻，但比返回空数据导致策略异常更好
-            if backtest_time and not result.empty:
-                if isinstance(result.index, pd.MultiIndex):
-                    first_bar = result.head(1)
-                else:
-                    first_bar = result.head(1)
-                logger.info(f"[get_klines] 盘前参考: 返回当日首根K线作为参考 "
-                           f"(backtest_time={backtest_time}, 首根时间={result.index[0] if len(result) > 0 else 'N/A'})")
-                _record_klines_perf()
-                return self._normalize_return_codes(first_bar, codes)
+            # 【v19 R6 2026-12-16】原来这里对所有频率一律「返回窗口里的首根 K 线作为参考」——注释自己也写着
+            # 「包含约 10-30 分钟的前瞻」。在日线上远不止 10-30 分钟：start_time 缺省会扩到「回测时刻 - 2 个自然日」，
+            # 周一 / 节后早盘这个窗口里只有当日这一根 bar，过滤后为空，于是把**当日收盘价**在 09:00 交给了策略
+            # （实证：周一 09:00 get_klines 返回当日 15:00 的 bar）。分钟线同理：窗口里首根在回测时刻之后就是未来 bar。
+            # S2 修复已经把 get_quotes 三条路径的「首根回退」删掉，这里是对应的最后一处。
+            # 现在：日线再向前多取 12 天（跨过周末 / 长假）过滤后返回；仍无可见数据就返回空，不再拿未来 bar 顶替。
+            if backtest_time and not result.empty and freq and freq.endswith('d'):
+                try:
+                    retry_start = (backtest_time - pd.Timedelta(days=12)).strftime('%Y-%m-%d 00:00:00')
+                    retry_end = backtest_time.strftime('%Y-%m-%d 23:59:59')
+                    retry_result = self.data_interface.get_klines(
+                        codes=query_codes, market=market, freq=freq,
+                        start_date=retry_start, end_date=retry_end,
+                        fields=fields, adj_type=adj_type, use_cache=True
+                    )
+                    if not retry_result.empty:
+                        self._write_back_to_cache(retry_result, market, freq,
+                                                  requested_codes=query_codes,
+                                                  adj_type=adj_type)
+                    retry_filtered = self._filter_future_data(retry_result, backtest_time, freq=freq)
+                    if not retry_filtered.empty:
+                        logger.info(f"[get_klines] 日线盘中回退: 取到 {len(retry_filtered)} 行已收盘的历史 K 线")
+                        _record_klines_perf()
+                        return self._normalize_return_codes(retry_filtered, codes)
+                except Exception as e:
+                    logger.debug(f"[get_klines] 日线盘中回退查询失败: {e}")
 
-            logger.warning(f"[get_klines] 过滤后数据为空！原始shape={result.shape}, backtest_time={backtest_time}")
+            logger.warning(f"[get_klines] 过滤后数据为空，不返回未来 bar！原始shape={result.shape}, backtest_time={backtest_time}")
         _record_klines_perf()
         return self._normalize_return_codes(filtered, codes)
     
