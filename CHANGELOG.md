@@ -11,6 +11,40 @@
 
 ---
 
+## external-hosts-backtrader — 2026-12-17（快照于 `versions/v26-external-hosts-backtrader-20261217/`）
+
+逐个修外部引擎的第 2 个：backtrader 宿主（rqalpha 见上一条）。修前实测：`finhack trader run --vendor=backtrader strategy=ma_cross …`
+退出码 0、零报错，但**零成交、收益 0.0%**——命令行 `universe=` 被 dry-run 探测出的股票池盖掉，`get_quotes` 的形态让模板一只都买不进。
+每项修复都配了「修前红 → 修后绿」的测试：`tests/test_v26_backtrader_host.py`（12 例），在上一版 0afa77e 上（装了 backtrader）11 例红、
+1 例守卫通过；修后 12 例全绿。三版本全量：3.12（dev + akshare）1491 passed / 3 skipped；只装 `.[dev]` 的 3.13 1411 passed / 9 skipped；3.11 1411 passed / 9 skipped（各比上一版多 12 例；
+其中「费率换算」一例没装 backtrader 时跳过）。
+
+**改了什么：**
+1. **B189 取数**：全市场时先取项目的股票列表再走 DataCenter（`DataCenter.get_klines(codes=None)` 必抛 TypeError，回退路径拿到 None 也什么都不读）。
+2. **B190 策略契约**：给策略的 context 与内置引擎同一契约（公共 `vendor_common.strategy_context`，并认 backtrader 的空头标志）；
+   `get_quotes` 改成「代码为索引的当日快照」、`get_klines(fields=)`、`get_stock_list` 取项目列表；策略只建一次并用 `strategy_config_from_args`
+   （命令行 key=value 与 `universe=` 进策略；保留「dry-run 跑 initialize 探测股票池」，回测未开始时账户按初始资金给）；
+   策略看到的回测时刻 = 任务登记的时刻，并加与内置引擎同口径的日线收盘守卫。
+3. **B190（续）backtrader 特有的三处**：费率走它自己的佣金方案（双边佣金 max(成交额 × 费率, 最低佣金)、卖出加印花税；原来写死 0，
+   参数与内置引擎同一来源、同一默认值）；日权益在「下一根 bar 开盘前」记（cheat_on_close 的成交在那之前才入账，原来当日权益比成交晚一天）、
+   持仓按上一根 bar 的收盘价估值（`next(T)` 里 `data.close[0]` 已是 T 日收盘，原来第一天就对不上），回测结束按当根收盘补记最后一天；
+   「订单未成交（资金不足 / 已撤销 …）」日志行、成交表记佣金、费率口径记进结果 `meta.transaction_cost`。
+4. **文档**：README / 回测与策略 / 命令行参考 / 常见问题 与命令行帮助示例——backtrader 改成「实测可用，需先 pip install backtrader」，其余五个仍「未验证、暂不建议使用」。
+
+**已知差异（未修，与 rqalpha 相同，用户决定不强对齐）**：现金不够时内置引擎整单拒单，backtrader / rqalpha 只成交买得起的一部分，
+之后两边路径分叉；分红送股、滑点、成交量比例没有接入。
+
+**怎么判定 / 验证**：
+- 全新 venv（Python 3.13）+ backtrader 1.9.78.123 + 净室项目拷贝：`--vendor=backtrader strategy=ma_cross` 退出码 0、策略回调 0 次异常；
+  显式 10 只 + max_positions=5：0.5443% / 57 单 / 53 笔 / 118 个权益点；默认路径（策略自己圈的 30 只、最多持 10 只）：10.5798% / 141 单 / 136 笔。
+- 与内置引擎对照（同策略 / 区间 2024-01-02～06-28 / 10 只 / max_positions=5 / 关滑点与量比）：两边默认费率时 01-02～01-26 总资产逐日相同、
+  01-29 起分叉；两边零费用时到 01-29 相同、01-30 起分叉——与 rqalpha 的两组对照同一位置、同一金额。默认路径：内置 10.4849% vs backtrader 10.5798%，01-24 前逐日相同。
+- 修前对照：同一命令修前零成交（`logs/v26/e2e/backtrader_before*.log`，在任务目录，不入库）。
+
+**回滚**：`cp versions/v26-external-hosts-backtrader-20261217/<名字>.before <原路径>`（对应关系见快照目录的 README）。
+
+---
+
 ## external-hosts — 2026-12-17（快照于 `versions/v25-external-hosts-20261217/`）
 
 README 写着 `finhack trader run --vendor=rqalpha` 直接可用，但这个外部引擎从没在干净环境里跑通过；本轮补验把它修到能跑，

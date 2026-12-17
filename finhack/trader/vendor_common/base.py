@@ -80,6 +80,21 @@ def _parse_universe(value) -> Optional[List[str]]:
     return out or None
 
 
+def code_list(codes) -> List[str]:
+    """【v26】codes：None / '600036.SH' / '600036.SH,000001.SZ' / 可迭代 → 去重后的 list[str]（保持顺序）；空 → []。
+    各外部引擎宿主共用（rqalpha 宿主里同名的 _code_list 先于它出现，保留）。"""
+    if codes is None:
+        return []
+    if isinstance(codes, str):
+        codes = codes.replace('，', ',').split(',')
+    out: List[str] = []
+    for c in codes:
+        s = str(c).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 @dataclass
 class VendorContext:
     """跨 vendor 统一的回测参数快照。
@@ -287,6 +302,8 @@ def strategy_context(host: Any, current_dt: Any) -> Dict[str, Any]:
         cost = _f(p, 'cost_price', _f(p, 'avg_price'))
         mv = _f(p, 'market_value')
         side = getattr(p, 'side', None)
+        if side is None and getattr(p, 'is_short', False):
+            side = 'SHORT'
         positions[str(getattr(p, 'symbol', ''))] = {
             'volume': vol,
             'available_volume': _f(p, 'available_volume', vol),

@@ -29,7 +29,9 @@ class BacktraderTrader:
 
     def run(self):
         try:
-            from finhack.trader.vendor_common.base import VendorContext
+            from finhack.trader.vendor_common.base import (
+                VendorContext, strategy_config_from_args, code_list,
+            )
             from finhack.trader.backtrader.host import BacktraderHost
 
             ctx = VendorContext.from_args(self.args, vendor='backtrader')
@@ -59,8 +61,12 @@ class BacktraderTrader:
             if strat_cls is None:
                 raise RuntimeError(f"策略模块无 __strategy__ 导出: {strategy_path}")
 
-            probe = strat_cls(config={})
-            universe = getattr(probe, 'universe', None)
+            # 【v26 B190】策略配置与内置引擎同一函数（params 的 JSON 打底 + 命令行 key=value 覆盖），只建一个实例。
+            # 原来 getattr(probe, 'config', {}) 恒为空字典（实例不存 config），宿主再建第二个实例去跑：
+            # 命令行的 universe= / max_positions= 到不了策略。
+            strategy_config = strategy_config_from_args(self.args)
+            probe = strat_cls(config=strategy_config)
+            universe = code_list(getattr(probe, 'universe', None)) or code_list(ctx.universe)
             if not universe:
                 # 【dry-run universe 探测】很多策略在 initialize() 里才设置股票池
                 # （__init__ 时为空），如 cn_stock_1d_realistic——只看 __init__ 会
@@ -69,7 +75,7 @@ class BacktraderTrader:
                 # run_daily 注册——探测后还原 _daily_tasks，正式跑用全新实例）。
                 try:
                     from finhack.trader.vendor_common.base import bind_strategy_apis
-                    probe2 = strat_cls(config={})
+                    probe2 = strat_cls(config=strategy_config)
                     bind_strategy_apis(host, probe2, strict=False)
                     _saved_tasks = list(getattr(host, '_daily_tasks', []))
                     probe2.initialize(host._fh_context())
@@ -83,7 +89,7 @@ class BacktraderTrader:
                 universe = host._stock_universe(limit=10)
             print(f"[bt-trader] universe({len(universe)}): {universe[:10]}", flush=True)
             host._ensure_klines(universe)
-            host.load_strategy(strat_cls, strategy_config=getattr(probe, 'config', {}) or {})
+            host.load_strategy(strat_cls, strategy_config=strategy_config, instance=probe)
 
             res = self._build_and_run(ctx, host, universe)
             self.result = res
@@ -102,6 +108,36 @@ class BacktraderTrader:
             raise
 
     # ------------------------------------------------------------------
+
+    def _fees(self) -> dict:
+        """【v26】费率与内置引擎同一来源、同一默认值：args.conf [trader] + 命令行覆盖
+        （open_commission / close_commission 默认 0.0003，close_tax 默认 0.001，min_commission 默认 5）。
+        backtrader 买卖佣金是同一个率，开平费率不同时取较大的那个；买入印花税（open_tax）与滑点（slip）不生效，
+        对账时算已知差异。"""
+        def _g(key, default):
+            try:
+                return float(getattr(self.args, key, default) or 0)
+            except (TypeError, ValueError):
+                return float(default)
+        return {'commission': max(_g('open_commission', 0.0003), _g('close_commission', 0.0003)),
+                'stamp_tax': _g('close_tax', 0.001),
+                'min_commission': _g('min_commission', 5.0),
+                'open_tax': _g('open_tax', 0.0), 'slip': _g('slip', 0.0)}
+
+    def _commission_info(self, bt):
+        """A 股费用：双边佣金 max(成交额 × 佣金率, 最低佣金)、卖出另收印花税。"""
+        f = self._fees()
+
+        class _StockCommInfo(bt.CommInfoBase):
+            params = (('stocklike', True), ('percabs', True), ('comm', f['commission']),
+                      ('stamp_tax', f['stamp_tax']), ('min_commission', f['min_commission']))
+
+            def _getcommission(self, size, price, pseudoexec):
+                comm = max(abs(size) * price * self.p.comm, self.p.min_commission) if self.p.comm > 0 else 0.0
+                if size < 0 and self.p.stamp_tax:
+                    comm += abs(size) * price * self.p.stamp_tax
+                return comm
+        return _StockCommInfo()
 
     def _build_and_run(self, ctx, host, universe):
         import pandas as pd
@@ -131,7 +167,8 @@ class BacktraderTrader:
 
         cerebro = bt.Cerebro(stdstats=False)
         cerebro.broker.setcash(float(ctx.cash))
-        cerebro.broker.setcommission(commission=0.0)  # v1 零费（费用语义进白名单）
+        host._fees_used = self._fees()                 # 【v26】费率与内置引擎同一来源、同一默认值；口径记进结果 meta
+        cerebro.broker.addcommissioninfo(self._commission_info(bt))
         cerebro.broker.set_coc(True)                  # cheat-on-close：当根收盘成交（native 同语义）
 
         kl = host._klines
@@ -158,6 +195,7 @@ class BacktraderTrader:
 
         cerebro.addstrategy(FinhackBridge, host=host)
         cerebro.run(runonce=False, preload=False)
+        host.on_bt_run_finished()
 
         print("[bt-trader] cerebro.run 完成", flush=True)
         return host.build_result()

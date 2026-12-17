@@ -18,7 +18,7 @@ import pandas as pd
 
 from finhack.trader.vendor_common.base import (
     VendorContext, VendorResult, bind_strategy_apis, compute_summary,
-    capability_matrix,
+    capability_matrix, strategy_context, code_list,
 )
 
 
@@ -80,6 +80,7 @@ class BacktraderHost:
         self._fills: List[Dict[str, Any]] = []     # notify_order 捕获的成交
         self._strategy_impl = None
         self._bridge = None                        # bt.Strategy 桥实例
+        self._pending_eq_dt = None                 # 【v26】当日权益留到下一根 bar 开盘前记（那时成交已入账）
         self._data_map: Dict[str, Any] = {}        # code → bt data feed
         self.bound_apis: List[str] = []
         self._meta_fill_semantics = {
@@ -100,6 +101,9 @@ class BacktraderHost:
             return
         ctx = self.ctx
         warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
+        # 【v26 B189】codes=None（全市场）先换成项目的股票列表：DataCenter.get_klines 不接受 None（缓存键
+        # sorted(None) 必抛 TypeError），下面的回退路径拿到 None 也什么都不读——原来每次都退回、最后「无数据」。
+        codes = code_list(codes) or (self._stock_codes() or None)
         df = None
         try:
             # runtime 包在 {project}/data/cache（demo_project 运行时目录）——
@@ -238,6 +242,19 @@ class BacktraderHost:
                 (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
         return df.set_index(['time', 'code']).sort_index() if not df.empty else None
 
+    def _stock_codes(self) -> List[str]:
+        """项目的股票列表（与内置引擎同源：reference/<market>/<market>_list.csv，经 DataInterface）；读不到返回空。"""
+        try:
+            from finhack.library.data import get_data_interface
+            lst = get_data_interface(self.ctx.project_path).get_stock_list(
+                market=self.ctx.market, use_cache=True)
+            if hasattr(lst, 'columns') and 'code' in lst.columns:
+                return [str(c) for c in lst['code'].tolist() if isinstance(c, str) and c.strip()]
+            return [str(c) for c in list(lst)]
+        except Exception as e:
+            print(f"[bt-host] 股票列表读不到（{type(e).__name__}: {e}）", flush=True)
+            return []
+
     def _stock_universe(self, limit: int = 10) -> List[str]:
         names = getattr(self._klines.index, 'names', None) or []
         if 'code' in names:
@@ -246,8 +263,10 @@ class BacktraderHost:
             return [str(c) for c in self._klines['code'].unique()[:limit]]
         return []
 
-    def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any]):
-        self._strategy_impl = strategy_cls(config=strategy_config)
+    def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any], instance=None):
+        # 【v26 B190】instance：外面已按配置建好的策略实例（trader 为了读 universe 属性先建了一个）——
+        # 传了就复用，不再建第二个（原来两个实例：带配置的那个没被用，跑的是配置为空的那个）
+        self._strategy_impl = instance if instance is not None else strategy_cls(config=strategy_config)
         self.bound_apis = bind_strategy_apis(self, self._strategy_impl, strict=False)
 
     # ================================================================
@@ -255,6 +274,13 @@ class BacktraderHost:
     # ================================================================
 
     def on_bt_next(self, dt: datetime) -> None:
+        day = pd.Timestamp(dt).normalize()
+        if self._pending_eq_dt is not None:
+            # 【v26】上一交易日的权益在「这一根 bar 开盘前」记：cheat_on_close 的成交在下一根 bar 之前才入账，
+            # 原来在当日任务跑完立刻记，日权益比成交晚一天（与内置引擎逐日对不上）
+            self._current_dt = self._pending_eq_dt
+            self._record_equity()
+        self._pending_eq_dt = dt
         self._current_dt = dt
         ctx = self._fh_context()
         # 分钟频率下 run_daily 语义修复：每天在"越过 task.time 的第一根 bar"执行一次。
@@ -276,12 +302,24 @@ class BacktraderHost:
                     continue
                 self._daily_task_last[t_key] = dt.date()
             try:
-                task['func'](ctx)
+                if not _intraday:
+                    # 【v26 B190】策略看到的回测时刻 = 任务登记的时刻（T 日 14:50），不是 bar 的时间戳——
+                    # 与内置引擎的调度和「日线收盘守卫」同口径；原来的 ctx 是一根 bar 建一次、账户 / 持仓不刷新
+                    hh, mm = (int(x) for x in str(task['time']).split(':')[:2])
+                    self._current_dt = day + pd.Timedelta(hours=hh, minutes=mm)
+                task['func'](self._fh_context())
             except Exception as e:
                 import traceback
                 print(f"[bt-host] 回调 {task['func'].__name__} 异常: {e}")
                 traceback.print_exc()
-        self._record_equity()
+        self._current_dt = dt
+
+    def on_bt_run_finished(self) -> None:
+        """【v26】cerebro.run 跑完后补记最后一个交易日的权益（那时它的成交已入账）。"""
+        if self._pending_eq_dt is not None:
+            self._current_dt = self._pending_eq_dt
+            self._record_equity(final=True)
+            self._pending_eq_dt = None
 
     def on_bt_notify_order(self, order) -> None:
         """notify_order → 记录成交（executed 才有成交价）。"""
@@ -293,8 +331,14 @@ class BacktraderHost:
                     'side': 'BUY' if order.isbuy() else 'SELL',
                     'price': float(order.executed.price),
                     'volume': float(abs(order.executed.size)),
+                    'commission': float(getattr(order.executed, 'comm', 0) or 0),
                     'ts': self._current_dt.isoformat() if self._current_dt else None,
                 })
+            elif not order.alive() and not (order.executed and order.executed.size):
+                why = {order.Margin: '资金不足', order.Canceled: '已撤销', order.Rejected: '被拒绝',
+                       order.Expired: '已过期'}.get(order.status, order.getstatusname())
+                print(f"[bt-host] 订单未成交（{why}）: {self._vt_of_data(order.data)} "
+                      f"{'BUY' if order.isbuy() else 'SELL'} {abs(order.created.size)}", flush=True)
         except Exception:
             pass
 
@@ -310,12 +354,26 @@ class BacktraderHost:
                 return u
         return name
 
-    def _record_equity(self):
+    def _position_value(self, final: bool = False) -> float:
+        """【v26】持仓市值按「上一根 bar 的收盘价」估：next(T) 里 data.close[0] 已经是 T 日收盘，
+        直接用 broker.getvalue() 会把 T-1 的权益按 T 日收盘算（第一天就对不上）；策略在 14:50 看到的
+        也应是上一收盘价（与内置引擎同口径）。final=True（回测结束后补记最后一天）用当根收盘。"""
+        total = 0.0
+        for code, d in self._data_map.items():
+            pos = self._bridge.getposition(d)
+            size = int(pos.size or 0)
+            if not size or not len(d):
+                continue
+            px = float(d.close[0]) if (final or len(d) == 1) else float(d.close[-1])
+            total += abs(size) * px
+        return total
+
+    def _record_equity(self, final: bool = False):
         try:
             br = self._bridge.broker
             cash = float(br.getcash())
-            total = float(br.getvalue())
-            mv = total - cash
+            mv = self._position_value(final)
+            total = cash + mv
             prev = self._equity_rows[-1]['total'] if self._equity_rows else (self.ctx.cash if self.ctx else 0)
             self._equity_rows.append({
                 'date': self._current_dt.strftime('%Y-%m-%d') if self._current_dt else '',
@@ -327,15 +385,10 @@ class BacktraderHost:
             print(f"[bt-host] 权益记录异常: {e}")
 
     def _fh_context(self) -> Dict[str, Any]:
-        return {'current_dt': self._current_dt, 'g': self._g,
-                'scheduled_tasks': self._daily_tasks,
-                # settings.start_date/end_date：策略 initialize 常读它定位
-                # 回测窗口（cn_future_1d_realistic 按它筛当期合约，缺省会
-                # fallback 2025 筛出已退市合约 → 0 信号 0 成交）
-                'settings': {'start_date': self.ctx.start_time,
-                             'end_date': self.ctx.end_time,
-                             'market': self.ctx.market,
-                             'freq': self.ctx.freq}}
+        # 【v26 B190】与内置引擎同一契约（settings / account / positions…），由 vendor_common.strategy_context 统一构造。
+        # 原来只有 current_dt / g / scheduled_tasks / settings：按 README 写的策略读 context['account']['cash_available']
+        # 直接 KeyError、读 context.get('positions', {}) 永远是空。
+        return strategy_context(self, self._current_dt)
 
     # ================================================================
     # 调度域
@@ -356,6 +409,25 @@ class BacktraderHost:
     # ================================================================
     # 行情域（直查预加载 df）
     # ================================================================
+
+    def _daily_close_time(self) -> Optional[str]:
+        """当前市场的日线收盘时刻 'HH:MM:SS'（与内置引擎同一来源：MARKET_CONFIG[market]['daily_close_time']）；
+        取不到返回 None（不启用守卫）。"""
+        cached = getattr(self, '_daily_close_time_cache', None)
+        if cached is not None:
+            return cached or None
+        close_t = None
+        try:
+            from finhack.library.market_context import get_market_config
+            val = get_market_config(self.ctx.market).get('daily_close_time')
+            if val:
+                close_t = str(val)
+                if len(close_t) == 5:
+                    close_t += ':00'
+        except Exception:
+            close_t = None
+        self._daily_close_time_cache = close_t or ''
+        return close_t
 
     def _kline_view(self, codes=None, start_time=None, end_time=None, freq=None):
         df = self._klines
@@ -383,11 +455,21 @@ class BacktraderHost:
                 _end = _end + pd.Timedelta(hours=23, minutes=59, seconds=59)
             keep &= tidx <= _end
         if self._current_dt is not None:
-            keep &= tidx <= pd.Timestamp(self._current_dt)
+            cur = pd.Timestamp(self._current_dt)
+            keep &= tidx <= cur
+            # 【v26 B190】日线收盘守卫，与内置引擎 DataCenter._filter_future_data 同口径：日线 bar 的时间戳是开盘时刻，
+            # 只比「时间 ≤ 回测时刻」拦不住——回测时刻还没到当日收盘时刻时，当日 bar 一律不可见。
+            if str(getattr(self.ctx, 'freq', '1d') or '1d').endswith('d'):
+                close_t = self._daily_close_time()
+                if close_t and cur.strftime('%H:%M:%S') < close_t:
+                    keep &= ~(tidx.normalize() == cur.normalize())
         return df[keep.values].sort_index()
 
-    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
-        return self._kline_view(codes, start_time, end_time)
+    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, fields=None, **kw):
+        df = self._kline_view(codes, start_time, end_time)
+        if fields and not df.empty:                      # 【v26】与内置引擎同参（只要这几列；不传 = 全部）
+            df = df[[f for f in fields if f in df.columns]]
+        return df
 
     def get_kline(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
         return self._kline_view(codes, start_time, end_time)
@@ -396,8 +478,20 @@ class BacktraderHost:
         return self.get_current_price(None, code, time)
 
     def get_quotes(self, codes, freq=None, time=None, fields=None):
-        df = self._kline_view(codes, None, time)
-        return df[fields] if fields and not df.empty else df
+        """【v26 B190】与内置引擎同形态：index 为代码、列为 fields（缺省 open/high/low/close/volume）；每只取「不晚于 time
+        （且不晚于回测当前时间）的最后一根」，没行情的代码不出现。原来把 (time, code) 多级行情丢给策略——
+        模板里 `c in quotes.index` 全是 False，一只都买不进（退出码 0、零成交）。"""
+        code_l = code_list(codes)
+        fields = list(fields) if fields else ['open', 'high', 'low', 'close', 'volume']
+        cutoff = pd.Timestamp(time) if time is not None else self._current_dt
+        if cutoff is None:
+            raise ValueError("get_quotes 需要指定时间（time=…），或处在回测的 bar 事件里")
+        df = self._kline_view(code_l, None, cutoff)
+        if df.empty:
+            return pd.DataFrame(columns=fields, index=pd.Index([], name='code'))
+        out = df.groupby(level='code', sort=False).tail(1).droplevel('time')
+        out.index.name = 'code'
+        return out[[f for f in fields if f in out.columns]]
 
     def get_factors(self, names=None, codes=None, start_time=None, end_time=None,
                     freq=None, factor_names=None, factor_list=None,
@@ -453,6 +547,11 @@ class BacktraderHost:
         raise NotImplementedError("[bt-host] save_factors 未接入（DataCenter 不可用）")
 
     def get_stock_list(self, market=None, use_cache=True):
+        """【v26 B190】项目的股票列表（list[str]），与内置引擎同源；读不到列表才退回已加载行情里的代码。"""
+        if market in (None, self.ctx.market):
+            codes = self._stock_codes()
+            if codes:
+                return codes
         try:
             return self._dc.get_stock_list(market=market or self.ctx.market, use_cache=use_cache)
         except Exception:
@@ -588,7 +687,7 @@ class BacktraderHost:
             # last_price：持仓标的最新市价（native Position 同名字段，策略
             # 用它算盈亏/止损，如 cn_stock_1d_realistic L382/481）。当前
             # bar 已完成（next 语境）→ data feed 的 close 即最新价。
-            last = float(d.close[0]) if len(d) else avg
+            last = (float(d.close[0]) if len(d) == 1 else float(d.close[-1])) if len(d) else avg   # 【v26】上一收盘价
             # 负持仓 = bt 空头仓（order_short 卖出建立），volume 取正量、
             # is_short=True（native 语义：多空仓都是正 volume + 方向标志）
             is_short = vol < 0
@@ -597,10 +696,14 @@ class BacktraderHost:
         return out
 
     def get_account(self, context=None, **kw):
+        if self._bridge is None or getattr(self._bridge, 'broker', None) is None:
+            # 【v26】回测还没开始（例如 dry-run 跑 initialize 探测股票池时）：账户 = 初始资金
+            cash = float(self.ctx.cash) if self.ctx else 0.0
+            return _Account(cash, cash, 0.0)
         br = self._bridge.broker
         cash = float(br.getcash())
-        total = float(br.getvalue())
-        return _Account(cash, total, total - cash)
+        mv = self._position_value()          # 【v26】上一收盘价估值（见 _position_value）
+        return _Account(cash, cash + mv, mv)
 
     def get_cash(self, context=None, **kw):
         return float(self._bridge.broker.getcash())
@@ -653,7 +756,7 @@ class BacktraderHost:
         r.trades_df = pd.DataFrame([{
             'order_id': f['order_ref'], 'symbol': f['symbol'], 'side': f['side'],
             'price': f['price'], 'volume': f['volume'],
-            'commission': 0.0, 'tax': 0.0, 'ts': f['ts'],
+            'commission': float(f.get('commission', 0.0) or 0), 'tax': 0.0, 'ts': f['ts'],
         } for f in fills])
         eq_rows = list(self._equity_rows)
         if self.ctx and eq_rows:
@@ -668,5 +771,6 @@ class BacktraderHost:
                   'fills_semantics': self._meta_fill_semantics,
                   'capability': capability_matrix('backtrader'),
                   'capability_gaps': self.capability_gaps,
-                  'order_log': self._order_log}
+                  'order_log': self._order_log,
+                  'transaction_cost': getattr(self, '_fees_used', None)}
         return r

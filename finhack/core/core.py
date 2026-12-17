@@ -558,7 +558,7 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold \\
 finhack trader run --vendor=unitrader channel=paper market=global_cryptospot strategy=buyhold \\
   start_time=2024-01-01 end_time=2024-01-15
 
-# 外部回测引擎 vendor（rqalpha 实测可用，需先 pip install rqalpha；backtrader / zipline / veighna / nautilus / lean / freqtrade 已注册、未验证）
+# 外部回测引擎 vendor（rqalpha、backtrader 实测可用，需先 pip install 对应包；zipline / veighna / nautilus / lean / freqtrade 已注册、未验证）
 finhack trader run --vendor=rqalpha market=cn_stock strategy=ma_cross
 
 # 其他
