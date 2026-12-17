@@ -20,6 +20,7 @@
 全部零网络、不装任何引擎包；子进程用例用临时项目。"""
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -106,10 +107,10 @@ class TestEngineMissing:
 
     def test_lean_is_checked_by_the_dotnet_command(self, tmp_path, monkeypatch):
         from finhack.core import cli_spec
-        monkeypatch.setattr(cli_spec.shutil, 'which', lambda cmd: None)
+        monkeypatch.setattr(shutil, 'which', lambda cmd: None)      # 打标准库的 which，不依赖实现怎么 import
         info = cli_spec.missing_engine('trader', 'lean')
         assert info is not None and info['pip'] is None and 'dotnet' in info['note']
-        monkeypatch.setattr(cli_spec.shutil, 'which', lambda cmd: '/usr/bin/dotnet')
+        monkeypatch.setattr(shutil, 'which', lambda cmd: '/usr/bin/dotnet')
         assert cli_spec.missing_engine('trader', 'lean') is None
 
     def test_message_names_the_pip_command(self):
