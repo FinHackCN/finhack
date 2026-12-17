@@ -1,0 +1,83 @@
+# 文档站（GitHub Pages）：源就是 docs/ 目录，不改任何一篇文档。
+#   本地预览：pip install mkdocs-material && mkdocs serve
+#   发布：.github/workflows/pages.yml 在每次推送到 main 时自动构建并部署
+#   仓库设置里 Pages 的 Source 须选「GitHub Actions」（只须设置一次）
+site_name: FinHack 文档
+site_description: FinHack®——易于拓展的量化金融框架：数据采集、因子计算、因子挖掘、机器学习、策略编写、量化回测、实盘接入全流程
+site_url: https://finhackcn.github.io/finhack/
+repo_url: https://github.com/FinHackCN/finhack
+repo_name: FinHackCN/finhack
+edit_uri: edit/main/docs/
+copyright: GPL-3.0-only
+
+theme:
+  name: material
+  language: zh
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle:
+        icon: material/weather-night
+        name: 切到深色
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: 切到浅色
+  features:
+    - navigation.instant
+    - navigation.top
+    - navigation.sections
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+    - toc.follow
+  icon:
+    repo: fontawesome/brands/github
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+
+plugins:
+  - search:
+      lang:
+        - zh
+        - en
+  - offline
+
+# 顺序与 docs/README.md 的目录一致：先三篇跑通全流程，再按主题查
+nav:
+  - 目录: README.md
+  - 安装: 安装.md
+  - 快速开始: 快速开始.md
+  - 命令行参考: 命令行参考.md
+  - 按主题:
+      - Web 界面: Web界面.md
+      - 数据采集: 数据采集.md
+      - 数据源接入规范: 数据源接入规范.md
+      - 数据格式: 数据格式.md
+      - 数据库与存储: 数据库与存储.md
+      - 因子: 因子.md
+      - 模型训练: 模型训练.md
+      - 回测与策略: 回测与策略.md
+      - 模拟盘与实盘: 模拟盘与实盘.md
+      - 模拟盘三张表 schema: 模拟盘三张表schema.md
+      - 模拟盘上线检查单: 模拟盘上线检查单.md
+      - 架构与扩展: 架构与扩展.md
+      - 常见问题: 常见问题.md

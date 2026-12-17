@@ -353,6 +353,8 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 
 ## 文档
 
+在线文档站：**[finhackcn.github.io/finhack](https://finhackcn.github.io/finhack/)**（带搜索；源就是本仓库的 ，每次更新自动构建）。同一套文档也能在 [GitHub wiki](https://github.com/FinHackCN/finhack/wiki) 读。
+
 | 文档 | 内容 |
 |---|---|
 | [docs/README.md](docs/README.md) | 文档索引：按顺序读哪几篇、按主题怎么查 |

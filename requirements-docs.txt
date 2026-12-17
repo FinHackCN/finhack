@@ -1,0 +1,5 @@
+# 文档站（.github/workflows/pages.yml）的构建依赖；与 mkdocs.yml 配套，钉版本保证每次构建结果一样
+# 2026-12-17 在 Python 3.12 上实测能装、能构建；升级时本地 mkdocs build --strict 过了再改这里
+mkdocs==1.6.1
+mkdocs-material==9.7.7
+pymdown-extensions==12.3
