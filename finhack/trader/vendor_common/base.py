@@ -57,6 +57,29 @@ def strategy_config_from_args(args: Any) -> Dict[str, Any]:
 # VendorContext：标准化回测上下文（从 CLI args 提取）
 # ============================================================
 
+def _parse_universe(value) -> Optional[List[str]]:
+    """【v25 B190】universe 参数 → 去重后的 list[str]；没给（None / 空）→ None（= 全市场，策略自行圈定）。
+
+    命令行给的是字符串 '600036.SH,000001.SZ'（中英文逗号、分号都认），也接受列表。
+    VendorContext.universe 字段一直有，from_args 却从不填——外部宿主想认 universe= 也拿不到。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = value.replace('，', ',').replace(';', ',').split(',')
+    else:
+        try:
+            parts = list(value)
+        except TypeError:
+            parts = [value]
+    out: List[str] = []
+    for p in parts:
+        c = str(p).strip()
+        if c and c not in out:
+            out.append(c)
+    return out or None
+
+
 @dataclass
 class VendorContext:
     """跨 vendor 统一的回测参数快照。
@@ -97,6 +120,7 @@ class VendorContext:
             # getattr(args, 'project_path', os.getcwd()) 的默认值只在属性缺失时生效，
             # 对 None 无效 → 下游 os.path.join(None, ...) TypeError。改为对假值兜底。
             project_path=g('project_path') or os.getcwd(),
+            universe=_parse_universe(g('universe', None)),
         )
 
     def snapshot(self) -> Dict[str, Any]:
@@ -220,6 +244,83 @@ def compute_summary(equity_df: pd.DataFrame, trades_df: pd.DataFrame) -> Dict[st
         out['commission_total'] = round(float(trades_df.get('commission', pd.Series(dtype=float)).sum() or 0), 2)
         out['tax_total'] = round(float(trades_df.get('tax', pd.Series(dtype=float)).sum() or 0), 2)
     return out
+
+
+# ============================================================
+# 策略 context（外部宿主与原生同一契约）
+# ============================================================
+
+def strategy_context(host: Any, current_dt: Any) -> Dict[str, Any]:
+    """【v25 B190】外部引擎宿主给策略的 context——与原生引擎同一契约，策略文件不用改就能换引擎。
+
+    原生：backtest_trader 初始化 context（settings / account / portfolio / g / scheduled_tasks），每个事件前
+    把撮合中心的账户与持仓写回 context['account'] / context['positions']（B148）。外部宿主原来只给
+    current_dt / g / scheduled_tasks：按 README 写的策略读 context['account']['cash_available'] 直接 KeyError，
+    读 context.get('positions', {}) 永远是空（从不卖出）。
+
+    host 需提供：ctx（VendorContext）、_g、_daily_tasks、get_account()、get_positions()。
+    positions 形态与原生一致：{code: {volume, available_volume, cost_price / avg_price, last_price / last_close,
+    market_value / total_value, unrealized_pnl, side}}（尘埃持仓不列）；g / scheduled_tasks 是宿主上那同一个对象。
+    """
+    ctx = getattr(host, 'ctx', None)
+    g = getattr(host, '_g', None)
+    if g is None:
+        g = {}
+        setattr(host, '_g', g)
+    tasks = getattr(host, '_daily_tasks', None)
+    if tasks is None:
+        tasks = []
+        setattr(host, '_daily_tasks', tasks)
+    acct = host.get_account()
+
+    def _f(obj, name, default=0.0):
+        try:
+            return float(getattr(obj, name, default) or 0)
+        except (TypeError, ValueError):
+            return float(default)
+
+    positions: Dict[str, Any] = {}
+    for p in (host.get_positions() or []):
+        vol = _f(p, 'volume')
+        if vol <= 1e-4:
+            continue
+        cost = _f(p, 'cost_price', _f(p, 'avg_price'))
+        mv = _f(p, 'market_value')
+        side = getattr(p, 'side', None)
+        positions[str(getattr(p, 'symbol', ''))] = {
+            'volume': vol,
+            'available_volume': _f(p, 'available_volume', vol),
+            'cost_price': cost, 'avg_price': cost,
+            'last_price': _f(p, 'last_price', _f(p, 'last_close', cost)),
+            'last_close': _f(p, 'last_close', cost),
+            'market_value': mv, 'total_value': _f(p, 'total_value', mv),
+            'unrealized_pnl': _f(p, 'unrealized_pnl'),
+            'side': getattr(side, 'value', side) or 'LONG',
+        }
+    return {
+        'current_dt': current_dt,
+        'previous_date': None,
+        'settings': {
+            'market': getattr(ctx, 'market', None),
+            'freq': getattr(ctx, 'freq', None),
+            'strategy_name': getattr(ctx, 'strategy_name', None),
+            'start_date': getattr(ctx, 'start_time', None),
+            'end_date': getattr(ctx, 'end_time', None),
+            'benchmark': g.get('benchmark') if isinstance(g, dict) else None,
+            'universe': list(getattr(ctx, 'universe', None) or []),
+            'initial_capital': _f(ctx, 'cash'),
+        },
+        'account': {
+            'total_assets': _f(acct, 'total_assets'),
+            'cash_available': _f(acct, 'cash_available'),
+            'cash_frozen': _f(acct, 'cash_frozen'),
+            'market_value': _f(acct, 'market_value'),
+        },
+        'positions': positions,
+        'portfolio': {'positions': positions, 'orders': {}},
+        'g': g,
+        'scheduled_tasks': tasks,
+    }
 
 
 # ============================================================

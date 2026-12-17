@@ -26,8 +26,22 @@ import pandas as pd
 
 from finhack.trader.vendor_common.base import (
     VendorContext, VendorResult, bind_strategy_apis, compute_summary,
-    capability_matrix,
+    capability_matrix, strategy_context,
 )
+
+
+def _code_list(codes) -> List[str]:
+    """codes：None / '600036.SH' / '600036.SH,000001.SZ' / 可迭代 → 去重后的 list[str]（保持顺序）。"""
+    if codes is None:
+        return []
+    if isinstance(codes, str):
+        codes = codes.replace('，', ',').split(',')
+    out: List[str] = []
+    for c in codes:
+        s = str(c).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
 
 
 class _Pos:
@@ -97,17 +111,21 @@ class RqalphaHost:
             return
         ctx = self.ctx
         warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
+        # 【v25 B189】codes=None（全市场）先换成项目的股票列表：DataCenter.get_klines 不接受 None
+        # （library/data.py 的缓存键 sorted(codes) 必抛 TypeError）——原来主路径因此每次都挂，打印
+        # 「DataCenter 不可用」后退回只认整年 parquet 分片的私有加载器；按文档新建的项目没有分片，读到的就是空。
+        want = _code_list(codes) or (self._stock_codes() or None)
         df = None
         try:
             from finhack.trader.backtest.core.data_center import DataCenter
             dc = DataCenter(project_path=ctx.project_path, market=ctx.market, freq=ctx.freq)
             self._dc = dc
-            df = dc.get_klines(codes=codes, freq=ctx.freq,
+            df = dc.get_klines(codes=want, freq=ctx.freq,
                                start_time=warmup_start, end_time=ctx.end_time)
         except Exception as e:
             print(f"[rqalpha-host] DataCenter 不可用（{type(e).__name__}: {e}），回退 parquet 直读", flush=True)
         if df is None or (hasattr(df, 'empty') and df.empty):
-            df = self._load_klines_parquet(codes, start_override=warmup_start)
+            df = self._load_klines_parquet(want, start_override=warmup_start)
         if df is None or df.empty:
             raise RuntimeError(f"[rqalpha-host] 无数据: {ctx.market} {ctx.start_time}~{ctx.end_time}")
         names = getattr(df.index, 'names', None) or []
@@ -140,6 +158,19 @@ class RqalphaHost:
                 (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
         return df.set_index(['time', 'code']).sort_index()
 
+    def _stock_codes(self) -> List[str]:
+        """项目的股票列表（与原生回测同源：reference/<market>/<market>_list.csv，经 DataInterface）；读不到返回空。"""
+        try:
+            from finhack.library.data import get_data_interface
+            lst = get_data_interface(self.ctx.project_path).get_stock_list(
+                market=self.ctx.market, use_cache=True)
+            if hasattr(lst, 'columns') and 'code' in lst.columns:
+                return [str(c) for c in lst['code'].tolist() if isinstance(c, str) and c.strip()]
+            return [str(c) for c in list(lst)]
+        except Exception as e:
+            print(f"[rqalpha-host] 股票列表读不到（{type(e).__name__}: {e}）", flush=True)
+            return []
+
     def _stock_universe(self, limit: int = 10) -> List[str]:
         names = getattr(self._klines.index, 'names', None) or []
         if 'code' in names:
@@ -149,30 +180,60 @@ class RqalphaHost:
         return []
 
     def _ensure_index_klines(self, codes=('000001.SH', '000300.SH')):
-        """加载指数天线（cn_index；rqalpha available_data_range 硬编码查
-        INDX '000001.XSHG'，benchmark/数据范围判定也需要）。"""
+        """加载指数日线（cn_index）——rqalpha 的 available_data_range / benchmark 要用；返回列含 time / code 的 DataFrame。
+
+        【v25 B189】先走 DataCenter（年份目录 CSV / 整年 parquet 分片 / 日文件三种布局都认，与原生回测同一条路），
+        读不到再退回整年 parquet 分片。原来只读分片：按文档新建的项目里指数是「年份目录 + 每只一个 CSV」，
+        恒为空，rqalpha 一开跑就 InstrumentNotFound: 000300.XSHG。"""
         if getattr(self, '_index_klines', None) is not None:
             return self._index_klines
         ctx = self.ctx
-        base = os.path.join(ctx.project_path, 'data', 'market', 'kline',
-                            'codebased', 'cn_index', ctx.freq)
-        y0 = int(ctx.start_time[:4]); y1 = int(ctx.end_time[:4])
+        codes = _code_list(codes)
+        warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
+        df = None
+        try:
+            from finhack.trader.backtest.core.data_center import DataCenter
+            df = DataCenter(project_path=ctx.project_path, market='cn_index', freq=ctx.freq).get_klines(
+                codes=codes, freq=ctx.freq, start_time=warmup_start, end_time=ctx.end_time)
+        except Exception as e:
+            print(f"[rqalpha-host] 指数行情走 DataCenter 读不到（{type(e).__name__}: {e}），回退 parquet 直读",
+                  flush=True)
+        if df is None or df.empty:
+            df = self._load_index_parquet(codes)
+        else:
+            df = df.reset_index()
+        if df is None or df.empty:
+            self._index_klines = pd.DataFrame()
+            return self._index_klines
+        df = df.copy()
+        if 'time' not in df.columns:
+            df = df.reset_index()
+        df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
+        self._index_klines = df.sort_values(['code', 'time'])
+        return self._index_klines
+
+    def _load_index_parquet(self, codes=None):
+        """整年 parquet 分片里的指数日线（老项目的回退路径）；没有分片返回 None。"""
+        base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
+                            'codebased', 'cn_index', self.ctx.freq)
+        y0 = int(self.ctx.start_time[:4]); y1 = int(self.ctx.end_time[:4])
         frames = []
         for y in range(y0, y1 + 1):
             p = os.path.join(base, f"{y}.parquet")
             if os.path.exists(p):
                 frames.append(pd.read_parquet(p))
         if not frames:
-            self._index_klines = pd.DataFrame()
-            return self._index_klines
+            return None
         df = pd.concat(frames, ignore_index=True)
         df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
-        df = df[df['code'].isin(list(codes))]
-        self._index_klines = df.sort_values(['code', 'time'])
-        return self._index_klines
+        if codes:
+            df = df[df['code'].isin(codes)]
+        return df
 
-    def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any]):
-        self._strategy_impl = strategy_cls(config=strategy_config)
+    def load_strategy(self, strategy_cls, strategy_config: Dict[str, Any], instance=None):
+        # 【v25 B190】instance：外面已经按配置建好的策略实例（trader 为了读 universe 属性先建了一个）——
+        # 传了就复用，不再建第二个（原来两个实例：一个带着配置没被用，跑的是配置为空的那个）
+        self._strategy_impl = instance if instance is not None else strategy_cls(config=strategy_config)
         self.bound_apis = bind_strategy_apis(self, self._strategy_impl, strict=False)
 
     # ================================================================
@@ -207,18 +268,22 @@ class RqalphaHost:
         pass  # finhack 日内任务在 bar 事件统一补放（与 native 调度对齐）
 
     def _rq_handle_bar(self, rq_context, bar_dict):
-        dt = self._env.calendar_dt
-        self._current_dt = dt
-        ctx = self._fh_context()
-        # 按注册时刻顺序补放当日任务（09:25 → 09:35 ...；bar 到达=该日收盘事件，
-        # 与 native 调度语义对齐；rqalpha 每日单次 handle_bar，无需按标的去重）
+        dt = self._env.calendar_dt          # 当日 bar 的收盘时刻（日线 = T 日 15:00）
+        # 按注册时刻顺序补放当日任务（09:25 → 09:35 ...；rqalpha 每日单次 handle_bar，无需按标的去重）。
+        # 【v25 B190】策略看到的回测时刻 = 任务自己登记的时刻（T 日 14:50），不是 bar 收盘时刻：原生引擎
+        # 就是这样调度并配「日线收盘守卫」——14:50 时当日 bar 不可见，信号只用 ≤T-1 的数据，订单再按当日
+        # 收盘价成交。原来 _current_dt 直接取收盘时刻，策略 14:50 就拿到了当根收盘价（提前看盘，与原生对不上）。
+        day = pd.Timestamp(dt).normalize()
         for task in sorted(self._daily_tasks, key=lambda t: t['time']):
+            self._current_dt = day + pd.Timedelta(hours=int(task['time'][:2]),
+                                                 minutes=int(task['time'][3:5]))
             try:
-                task['func'](ctx)
+                task['func'](self._fh_context())
             except Exception as e:
                 import traceback
                 print(f"[rqalpha-host] 回调 {task['func'].__name__} 异常: {e}")
                 traceback.print_exc()
+        self._current_dt = pd.Timestamp(dt)      # 任务跑完回到收盘时刻：之后的权益 / 持仓按收盘记
 
     def _rq_after_trading(self, rq_context, bar_dict=None):
         # 权益按日记录（bar 收盘后，含当日成交）
@@ -238,8 +303,8 @@ class RqalphaHost:
             print(f"[rqalpha-host] 权益记录异常: {e}")
 
     def _fh_context(self) -> Dict[str, Any]:
-        return {'current_dt': self._current_dt, 'g': self._g,
-                'scheduled_tasks': self._daily_tasks}
+        # 【v25 B190】与原生引擎同一契约（settings / account / positions…），由 vendor_common.strategy_context 统一构造
+        return strategy_context(self, self._current_dt)
 
     # ================================================================
     # 调度域
@@ -260,6 +325,25 @@ class RqalphaHost:
     # ================================================================
     # 行情域（直查预加载 df：与 native/nautilus 同数据同视图）
     # ================================================================
+
+    def _daily_close_time(self) -> Optional[str]:
+        """当前市场的日线收盘时刻 'HH:MM:SS'（与原生同一来源：MARKET_CONFIG[market]['daily_close_time']）；
+        取不到返回 None（不启用守卫）。"""
+        cached = getattr(self, '_daily_close_time_cache', None)
+        if cached is not None:
+            return cached or None
+        close_t = None
+        try:
+            from finhack.library.market_context import get_market_config
+            val = get_market_config(self.ctx.market).get('daily_close_time')
+            if val:
+                close_t = str(val)
+                if len(close_t) == 5:          # 'HH:MM' -> 'HH:MM:SS'
+                    close_t += ':00'
+        except Exception:
+            close_t = None
+        self._daily_close_time_cache = close_t or ''
+        return close_t
 
     def _kline_view(self, codes=None, start_time=None, end_time=None, freq=None):
         df = self._klines
@@ -287,11 +371,22 @@ class RqalphaHost:
                 _end = _end + pd.Timedelta(hours=23, minutes=59, seconds=59)
             keep &= tidx <= _end
         if self._current_dt is not None:
-            keep &= tidx <= pd.Timestamp(self._current_dt)
+            cur = pd.Timestamp(self._current_dt)
+            keep &= tidx <= cur
+            # 【v25 B190】日线收盘守卫，与原生 DataCenter._filter_future_data 同口径：日线 bar 的时间戳是开盘时刻，
+            # 只比「时间 ≤ 回测时刻」拦不住——回测时刻还没到当日收盘时刻时，当日 bar 一律不可见。
+            if str(getattr(self.ctx, 'freq', '1d') or '1d').endswith('d'):
+                close_t = self._daily_close_time()
+                if close_t and cur.strftime('%H:%M:%S') < close_t:
+                    keep &= ~(tidx.normalize() == cur.normalize())
         return df[keep.values].sort_index()
 
-    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
-        return self._kline_view(codes, start_time, end_time)
+    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, fields=None, **kw):
+        df = self._kline_view(codes, start_time, end_time)
+        # 【v25 B190】fields：与原生 DataCenter 同参（只要这几列；不传 = 全部）
+        if fields and not df.empty:
+            df = df[[f for f in fields if f in df.columns]]
+        return df
 
     def get_kline(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
         return self._kline_view(codes, start_time, end_time)
@@ -300,13 +395,31 @@ class RqalphaHost:
         return self.get_current_price(None, code, time)
 
     def get_quotes(self, codes, freq=None, time=None, fields=None):
-        df = self._kline_view(codes, None, time)
-        return df[fields] if fields and not df.empty else df
+        """【v25 B190】与原生 DataCenter.get_quotes 同形态：index 为代码、列为 fields（缺省 open/high/low/close/volume）。
+        每只取「不晚于 time（且不晚于回测当前时间）的最后一根」；区间里没行情的代码不出现。
+        原来直接把 (time, code) 多级行情丢给策略——模板里 `c in quotes.index` 全是 False，一只都买不进。"""
+        code_list = _code_list(codes)
+        fields = list(fields) if fields else ['open', 'high', 'low', 'close', 'volume']
+        cutoff = pd.Timestamp(time) if time is not None else self._current_dt
+        if cutoff is None:
+            raise ValueError("get_quotes 需要指定时间（time=…），或处在回测的 bar 事件里")
+        df = self._kline_view(code_list, None, cutoff)
+        if df.empty:
+            return pd.DataFrame(columns=fields, index=pd.Index([], name='code'))
+        out = df.groupby(level='code', sort=False).tail(1).droplevel('time')
+        out.index.name = 'code'
+        return out[[f for f in fields if f in out.columns]]
 
     def get_factors(self, names, codes, start_time=None, end_time=None, freq=None):
         raise NotImplementedError("[rqalpha-host] factors 未接入（v2 计划）")
 
     def get_stock_list(self, market=None, use_cache=True):
+        """【v25 B190】项目的股票列表（list[str]），与原生回测同源。原来调的是 DataCenter 上并不存在的
+        get_stock_list，异常被吞后退回「已加载行情里的代码」——策略拿到的是前 10 只。读不到列表才退回已加载的代码。"""
+        if market in (None, self.ctx.market):
+            codes = self._stock_codes()
+            if codes:
+                return codes
         try:
             return self._dc.get_stock_list(market=market or self.ctx.market, use_cache=use_cache)
         except Exception:

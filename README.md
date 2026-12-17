@@ -205,7 +205,7 @@ class MaCrossStrategy:
 
 在新项目里不带 `--vendor` 直接 `finhack trader run`，命令会提示改用 `--vendor=backtest` / `unitrader`（退出码 2）。细节见项目里的 `strategy/README.md`（建项目时一起拷进去）。
 
-> **rqalpha 宿主**：框架自带新版 rqalpha 回测引擎的「转接头」（读 `strategies/`），`finhack trader run --vendor=rqalpha` 直接用它。2023 年的老转接头（读 `strategy/`）已从项目模板里去掉；**在 2026-12-17 之前建的项目**如果项目里还留着 `trader/rqalpha/` 目录，它会按「项目自己的文件优先于框架自带的」挡住新版（表现为找不到 `strategies/` 里的策略）——删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
+> **外部引擎（rqalpha 实测可用，其余先别用）**：框架自带 rqalpha 回测引擎的「转接头」（读 `strategies/`）。rqalpha 的引擎包不在 finhack 的默认依赖里，先装再跑：`pip install rqalpha`（没装时命令会提示这一句并以退出码 2 结束，不出 traceback）；`finhack trader run --vendor=rqalpha strategy=ma_cross start_time=2024-01-02 end_time=2024-06-28` 直接用它，费率参数（`open_commission` / `close_commission` / `close_tax` / `min_commission`）与内置引擎同一来源、同一默认值。它和内置引擎的已知差异、其余六个外部引擎的状态见 [docs/回测与策略.md](docs/回测与策略.md) 的「外部引擎」一节。2023 年的老转接头（读 `strategy/`）已从项目模板里去掉；**在 2026-12-17 之前建的项目**如果项目里还留着 `trader/rqalpha/` 目录，它会按「项目自己的文件优先于框架自带的」挡住新版（表现为找不到 `strategies/` 里的策略）——删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
 
 几件上手的头一个小时就会遇到的事：
 
@@ -226,7 +226,7 @@ class MaCrossStrategy:
 |---|---|---|
 | 0 | 成功 | 「部分失败」仍是 0，汇总里写明：`factor run` 82 成功 19 失败、tushare 部分接口无权限 |
 | 1 | 一般失败 | 未归类的异常（带 traceback）；`factor init` 有失败的标的；`project create` 时目录已存在 |
-| 2 | 用法错误 / 没有开始 | 模块、动作、`--vendor` 写错；必填参数缺失；`factor run` 缺 `task_list` / 清单不存在 / 缺基础字段 |
+| 2 | 用法错误 / 没有开始 | 模块、动作、`--vendor` 写错；必填参数缺失；外部回测引擎没装（`trader run --vendor=rqalpha` 等，提示里给 pip 命令）；`factor run` 缺 `task_list` / 清单不存在 / 缺基础字段 |
 | 3 | 采集没有成功，或**整表替换失败** | akshare 一只都没成功 / 熔断中止；tushare token 无效 / 额度用尽；tushare 采集结束时列出「有 N 张表这次没有更新」（见下面「数据采集」）；`factor init` 没有任何产出、`factor run` 全部公式失败 |
 | 4 | 用户侧原因，消息写清怎么办、不出 traceback | **行情文件读不出来**（见下一节）；回测 / 模拟盘区间内一行行情都没有；`trainer run` 的训练数据为空（消息里写清依次检查什么）；采集器写后校验未通过 |
 
@@ -395,6 +395,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 - **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
 - **`factor mining --method=gplearn`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁（日志「tags 兼容补丁已应用」）；`stock25` / `stock300` 必须给；GPT / Kimi 两条路需要自己的 API key。
 - **`finhack trader run --vendor=rqalpha` 找不到 `strategies/` 里的策略**：2026-12-17 之前建的项目里还留着旧转接头 `trader/rqalpha/`，按「项目优先」挡住了框架自带的新版（新项目已不再带它）；删掉项目里的 `trader/rqalpha/` 即可。
+- **`finhack trader run --vendor=rqalpha` 提示「外部回测引擎 rqalpha 没有安装」**：rqalpha 不在默认依赖里，`pip install rqalpha` 后重跑；不想装就用内置引擎 `--vendor=backtest`（同一个策略文件，不用改）。装的时候 pip 可能提示 typing-extensions 的版本冲突（rqalpha 依赖的版本比 finhack 钉的新），实测不影响回测。
 
 ## 更新、回滚、参与开发
 

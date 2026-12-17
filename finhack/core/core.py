@@ -558,8 +558,8 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold \\
 finhack trader run --vendor=unitrader channel=paper market=global_cryptospot strategy=buyhold \\
   start_time=2024-01-01 end_time=2024-01-15
 
-# 外部回测引擎 vendor（目录已注册：backtrader/rqalpha/zipline/veighna/nautilus/lean/freqtrade；未逐一验证）
-finhack trader run --vendor=backtrader market=cn_stock strategy=buyhold
+# 外部回测引擎 vendor（rqalpha 实测可用，需先 pip install rqalpha；backtrader / zipline / veighna / nautilus / lean / freqtrade 已注册、未验证）
+finhack trader run --vendor=rqalpha market=cn_stock strategy=ma_cross
 
 # 其他
 finhack trader show --id={instance_id}                  # 显示回测结果
@@ -646,6 +646,14 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
                       f"  更多: finhack {self.args.module} {self.action} -h", file=sys.stderr, flush=True)
                 sys.exit(2)
 
+        # 【v25 B188】外部回测引擎没装（rqalpha 等：引擎包不在默认依赖里）：原来要等宿主深处 import 时才抛
+        # ModuleNotFoundError——traceback 打两遍、退出码 1，没有「缺什么、怎么办」。只在 run 之前查
+        # （list / show / stop 不需要引擎）；项目里自带这个 vendor 的宿主时不查。
+        if self.action == 'run':
+            _miss = cli_spec.missing_engine(self.args.module, getattr(self.args, 'vendor', None), getattr(self, 'project_path', '') or '')
+            if _miss:
+                print(cli_spec.missing_engine_message(self.args.module, _miss), file=sys.stderr, flush=True)
+                sys.exit(2)
         method = getattr(target, self.action)
         try:
             rc = method()

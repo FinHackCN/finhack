@@ -11,6 +11,50 @@
 
 ---
 
+## external-hosts — 2026-12-17（快照于 `versions/v25-external-hosts-20261217/`）
+
+README 写着 `finhack trader run --vendor=rqalpha` 直接可用，但这个外部引擎从没在干净环境里跑通过；本轮补验把它修到能跑，
+并与内置引擎做了逐日对照（台账 B188～B192）。其余六个外部引擎只登记了目录、没有验证，也还有同样的缺口，文档里已改为「暂不建议使用」。
+每项修复都配了「修前红 → 修后绿」的测试：`tests/test_v25_external_hosts.py`（22 例），在上一版 037e5e1 上 19 例红、
+只有 3 例「修前修后都应绿」的守卫用例通过；修后 22 例全绿。三版本全量：3.12（dev + akshare）1480 passed / 2 skipped；
+只装 `.[dev]` 的 3.13 1400 passed / 8 skipped；3.11 1400 passed / 8 skipped（各比上一版多 22 例）。
+
+**改了什么：**
+1. **B188 外部引擎没装时给指引**（`cli_spec.EXTERNAL_ENGINES` / `missing_engine()`，`core.do_action` 在 `trader run` 之前查）：
+   七个外部引擎的引擎包都不在默认依赖里、又是在函数里懒加载，没装时原来打两遍 traceback、退出码 1。
+   现在打印该装哪个包（`pip install rqalpha` 等）并以退出码 2 结束；项目里自带这个 vendor 的宿主时不查，`list / show / stop` 不查。
+2. **B189 rqalpha 宿主的取数**：主路径原来调 `DataCenter.get_klines(codes=None)`（必抛 TypeError），每次静默退回只认整年 parquet
+   分片的私有加载器，指数更是只读分片——按文档新建的项目里指数是「年份目录 + 每只一个 CSV」，rqalpha 一开跑就
+   `InstrumentNotFound: 000300.XSHG`。现在全市场时先取项目的股票列表再走 DataCenter；指数走 `DataCenter(market=cn_index)`，
+   读不到才退回分片（老项目不受影响）。
+3. **B190 rqalpha 宿主与策略的契约**（新增 `vendor_common.strategy_context`）：给策略的 context 原来只有 `current_dt / g /
+   scheduled_tasks`，按 README 写的策略读 `context['account']['cash_available']` 直接 KeyError、读 `context.get('positions', {})`
+   永远是空；`get_quotes` 返回 (time, code) 行而不是「代码为索引的当日快照」；`get_stock_list` 退化成已加载的 10 只；
+   策略用空配置二次实例化，命令行 `key=value` 与 `universe=` 到不了策略；策略在 14:50 就拿到当根收盘价。
+   现在 context 与内置引擎同一契约（settings / account / positions），`get_quotes` / `get_klines(fields=)` / `get_stock_list`
+   照内置引擎的形态，策略只建一次并用 `strategy_config_from_args`，universe = 策略属性 → 命令行 → 行情里有数据的前 10 只，
+   策略看到的回测时刻 = 任务登记的时刻，并加与内置引擎同口径的日线收盘守卫（收盘前当日 bar 不可见）。
+4. **B190（续）费率与内置引擎同一来源**：原来写的 `base.commission_multiplier: 0` 是无效键，rqalpha 实际一直按自带的
+   0.08% / 最低 5 元 / 印花税 0.05% 收。现在把 `open_commission` / `close_commission` / `close_tax` / `min_commission`
+   换算成 rqalpha 的倍数（`mod.sys_transaction_cost`），默认值与内置引擎相同；当时的费率口径记在结果 `meta.transaction_cost`。
+
+**已知差异（未修，台账 B192）**：内置引擎在撮合时按实际成交价校验资金，不够就拒单；rqalpha 在下单时按较早的价格校验，
+可能超买，之后两边路径分叉。分红送股、滑点、成交量比例没有接入；基准固定为沪深 300，只支持 A 股日线。
+`pip install rqalpha` 会提示 typing-extensions 的版本冲突（B191，实测不影响回测）。
+
+**怎么判定 / 验证**：
+- 新增测试在上一版上红、本版上绿（数字见上）；受影响的既有套件（采集退出码 / v19 命令行 / v24）全绿。
+- 全新 venv（Python 3.13）+ 按文档新建的项目（净室 my_project 的拷贝）+ rqalpha 6.5.1：`finhack trader run --vendor=rqalpha strategy=ma_cross`
+  退出码 0、策略回调 0 次异常；默认标的池 9.3081% / 145 单 / 140 笔 / 118 个权益点。
+- 与内置引擎对照（同策略 / 区间 2024-01-02～06-28 / 10 只 / max_positions=5 / 关滑点与量比）：两边默认费率时 01-02～01-26
+  总资产逐日相同、01-29 起分叉；两边零费用时 01-29 前逐日相同、01-30 起分叉。分叉机制：01-29 两边下单相同，内置引擎第二笔拒单，
+  rqalpha 两笔都成交、现金只剩 104.55 元。
+- 没装引擎时实测只打三行中文、退出码 2、没有 traceback。
+
+**回滚**：`cp versions/v25-external-hosts-20261217/<名字>.before <原路径>`（对应关系见快照目录的 README）。
+
+---
+
 ## oss-fixes — 2026-12-17（快照于 `versions/oss-fixes-20261217/`）
 
 开源项目自检第二轮：把已登记未修的功能缺陷与文档缺口一并修掉（台账 B176、B179～B186；自检清单 OSS-01 / 02 / 03 / 15 / 16 / 20）。

@@ -14,6 +14,10 @@
 """
 
 # 每个动作：desc（一句话）/ params（{参数名: 说明}）/ required（必填）/ example / note
+
+import importlib.util
+import os
+import shutil
 MODULES = {
     'project': {
         'summary': '新建与管理项目',
@@ -165,6 +169,57 @@ RETIRED_ACTIONS = {
                 '（finhack factor run market=cn_stock task_list=alpha101）',
     },
 }
+
+# 【v25 B188 2026-12-17】外部回测引擎：目录已注册（finhack/trader/<vendor>/）、引擎包却不在默认依赖里
+# （setup.py 的 extras 也没有）。`finhack trader run --vendor=<这些>` 开跑前查一次——原来要等宿主深处 import
+# 时才抛 ModuleNotFoundError：traceback 打两遍、退出码 1，没有「缺什么、怎么办」。
+#   vendor → (引擎包的 import 名, pip 安装名, 补充说明)；import 名为 None = 不是 pip 包（lean：dotnet 命令）。
+EXTERNAL_ENGINES = {
+    'trader': {
+        'rqalpha': ('rqalpha', 'rqalpha', ''),
+        'backtrader': ('backtrader', 'backtrader', ''),
+        'zipline': ('zipline', 'zipline-reloaded', 'pip 包名与 import 名不同'),
+        'veighna': ('vnpy', 'vnpy', '宿主另需 vnpy_portfoliostrategy：pip install vnpy_portfoliostrategy'),
+        'freqtrade': ('freqtrade', 'freqtrade', ''),
+        'nautilus': ('nautilus_trader', 'nautilus_trader', ''),
+        'lean': (None, None, '需要 .NET SDK（dotnet 命令）与 QuantConnect Lean 源码，不是 pip 包'),
+    }
+}
+
+
+def missing_engine(module, vendor, project_path=''):
+    """【v25 B188】外部引擎没装 → 返回 {'vendor', 'pip', 'note'} 供提示用；不用拦 → None
+    （内置引擎 / 没登记的模块或 vendor / 已安装 / 项目自带这个 vendor 的宿主 / 探测不了）。只探测，不 import 引擎。"""
+    spec = EXTERNAL_ENGINES.get(module, {}).get(str(vendor or ''))
+    if not spec:
+        return None
+    if project_path:
+        own = os.path.join(project_path, str(module), str(vendor), f'{vendor}_{module}.py')
+        if os.path.exists(own):          # 项目自己的宿主优先于框架自带的：装不装引擎由它决定
+            return None
+    import_name, pip_name, note = spec
+    if import_name is None:
+        ok = shutil.which('dotnet') is not None
+    else:
+        try:
+            ok = importlib.util.find_spec(import_name) is not None
+        except Exception:
+            ok = True                    # 探测不了就不拦，交给原来的流程
+    return None if ok else {'vendor': str(vendor), 'pip': pip_name, 'note': note}
+
+
+def missing_engine_message(module, info):
+    """引擎没装时给用户看的话：缺什么、怎么装、不装用什么代替（不出 traceback）。"""
+    if info.get('pip'):
+        how = f"先装再跑：pip install {info['pip']}"
+    else:
+        how = f"先装再跑：{info.get('note') or '这个引擎不是 pip 包，见 docs/回测与策略.md'}"
+    lines = [f"【finhack】外部回测引擎 {info['vendor']} 没有安装（它不在 finhack 的默认依赖里，要单独装）。",
+             f"  {how}"]
+    if info.get('pip') and info.get('note'):
+        lines.append(f"  说明：{info['note']}")
+    lines.append(f"  不想装：用内置引擎——finhack {module} run --vendor=backtest（同一个策略文件，不用改）")
+    return '\n'.join(lines)
 
 
 def module_names():
