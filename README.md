@@ -376,7 +376,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 | [PRELOAD_CONFIG_GUIDE.md](PRELOAD_CONFIG_GUIDE.md) | 回测开始时预加载多少历史数据的配置 |
 | [CHANGELOG.md](CHANGELOG.md) | 每次行为性改动的记录：改了什么、怎么判定、怎么回滚 |
 
-更早的[快速入门（wiki）](https://github.com/FinHackCN/finhack/wiki/1%E3%80%81%E5%BF%AB%E9%80%9F%E5%85%A5%E9%97%A8)写于 2023-12，其中 Python 3.9 / `pip install finhack` / 手改端口的步骤已过时，以本页与 `docs/` 为准。
+2023-12 的旧 wiki（Python 3.9 / `pip install finhack` / 手改端口那一版）已下线：旧页名保留为跳转，内容与 `docs/` 同步（见上「文档」一节的 wiki 链接）。
 
 ## 常见问题
 
