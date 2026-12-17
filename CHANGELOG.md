@@ -54,7 +54,9 @@ README「文档」一节加入文档站与 wiki 两个入口。
 `pip check` 干净。`setup.py` 新增 extras：`engines`（全装）与 `rqalpha` / `backtrader` / `zipline`（`zipline-reloaded`）/ `veighna`（`vnpy` + `vnpy_portfoliostrategy`）/
 `freqtrade` / `nautilus`（`nautilus_trader`）——extras 名就是 `--vendor=` 的名字，lean 不是 pip 包；与 `cli_spec.EXTERNAL_ENGINES` 两处由测试守着不漂移。
 没装引擎时的提示文案改成 extras 写法（在仓库目录下）+ 裸 pip 名。`tests/test_fresh_env.py` 里 B102 的守卫（install_requires 无区间依赖）放行这一个有意例外。
-finhack 自己不用 typing-extensions 新于 4.12 的特性：4.12 与 4.16 两版都跑过全量（4.16 的那次在 v25 的 rqvenv：1410 passed / 10 skipped）。
+finhack 自己不用 typing-extensions 新于 4.12 的特性：4.12 与 4.16 两版都跑过全量
+（4.16：依赖改动前 1410 passed / 10 skipped；含本次依赖与 zipline 改动的提交上 1456 passed / 12 skipped，跑了两遍数字相同——跳过的 12 例都是环境条件：
+没装 akshare（6）/ backtrader（1）/ zipline（2）、默认库不是 SQLite（2），以及装了 rqalpha 所以测不了「没装引擎时的提示」那 1 例）。
 
 **② zipline 宿主**：修前 `finhack trader run --vendor=zipline strategy=ma_cross …` 在 bundle 摄入时就断言失败
 （`Got 112 rows … expected 117 rows`：窗口里 600584.SH 真实停牌 5 天，zipline 要求每只股票在自身首末日之间覆盖全部会话），回测根本起不来。
