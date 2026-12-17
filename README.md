@@ -67,6 +67,7 @@ conda create -n finhack python=3.12 -y && conda activate finhack      # 或: pyt
 python -m pip install --upgrade pip    # 先升 pip：有些发行版 / 安装方式自带的 pip 版本很老，有已知漏洞
 pip install -e .                       # 依赖按 requirements.txt 的锁定版本安装（约 2 分钟）
 pip install -e ".[dev]"                # 可选：跑仓库自带测试（pytest）
+pip install -e ".[engines]"            # 可选：外部回测引擎（rqalpha / backtrader / zipline 实测可用；或 ".[rqalpha]" 单装一个）
 
 # 2) （可选）免费数据源，无需任何 token（A 股行情，经 akshare）；务必在上一步之后再装
 pip install -e ".[akshare]"            # 另有 yfinance / baostock，或 ".[datasources]" 全装
@@ -205,7 +206,7 @@ class MaCrossStrategy:
 
 在新项目里不带 `--vendor` 直接 `finhack trader run`，命令会提示改用 `--vendor=backtest` / `unitrader`（退出码 2）。细节见项目里的 `strategy/README.md`（建项目时一起拷进去）。
 
-> **外部引擎（rqalpha、backtrader 实测可用，其余先别用）**：框架自带 rqalpha / backtrader 回测引擎的「转接头」（读 `strategies/`）。引擎包不在 finhack 的默认依赖里，先装再跑：`pip install rqalpha` / `pip install backtrader`（没装时命令会提示这一句并以退出码 2 结束，不出 traceback）；`finhack trader run --vendor=rqalpha strategy=ma_cross start_time=2024-01-02 end_time=2024-06-28` 直接用它，费率参数（`open_commission` / `close_commission` / `close_tax` / `min_commission`）与内置引擎同一来源、同一默认值。它们和内置引擎的已知差异、其余五个外部引擎的状态见 [docs/回测与策略.md](docs/回测与策略.md) 的「外部引擎」一节。2023 年的老转接头（读 `strategy/`）已从项目模板里去掉；**在 2026-12-17 之前建的项目**如果项目里还留着 `trader/rqalpha/` 目录，它会按「项目自己的文件优先于框架自带的」挡住新版（表现为找不到 `strategies/` 里的策略）——删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
+> **外部引擎（rqalpha、backtrader、zipline 实测可用，其余先别用）**：框架自带 rqalpha / backtrader / zipline 回测引擎的「转接头」（读 `strategies/`）。引擎包不在 finhack 的默认依赖里，先装再跑：在仓库目录下 `pip install -e ".[rqalpha]"` / `pip install -e ".[backtrader]"` / `pip install -e ".[zipline]"`（或 `".[engines]"` 全装；不在仓库目录就 `pip install rqalpha`）（没装时命令会提示这一句并以退出码 2 结束，不出 traceback）；`finhack trader run --vendor=rqalpha strategy=ma_cross start_time=2024-01-02 end_time=2024-06-28` 直接用它，费率参数（`open_commission` / `close_commission` / `close_tax` / `min_commission`）与内置引擎同一来源、同一默认值。它们和内置引擎的已知差异、其余五个外部引擎的状态见 [docs/回测与策略.md](docs/回测与策略.md) 的「外部引擎」一节。2023 年的老转接头（读 `strategy/`）已从项目模板里去掉；**在 2026-12-17 之前建的项目**如果项目里还留着 `trader/rqalpha/` 目录，它会按「项目自己的文件优先于框架自带的」挡住新版（表现为找不到 `strategies/` 里的策略）——删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
 
 几件上手的头一个小时就会遇到的事：
 
@@ -395,7 +396,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 - **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
 - **`factor mining --method=gplearn`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁（日志「tags 兼容补丁已应用」）；`stock25` / `stock300` 必须给；GPT / Kimi 两条路需要自己的 API key。
 - **`finhack trader run --vendor=rqalpha` 找不到 `strategies/` 里的策略**：2026-12-17 之前建的项目里还留着旧转接头 `trader/rqalpha/`，按「项目优先」挡住了框架自带的新版（新项目已不再带它）；删掉项目里的 `trader/rqalpha/` 即可。
-- **`finhack trader run --vendor=rqalpha`（或 `--vendor=backtrader`）提示「外部回测引擎 … 没有安装」**：对应的引擎包不在默认依赖里，`pip install rqalpha` / `pip install backtrader` 后重跑；不想装就用内置引擎 `--vendor=backtest`（同一个策略文件，不用改）。装的时候 pip 可能提示 typing-extensions 的版本冲突（rqalpha 依赖的版本比 finhack 钉的新），实测不影响回测。
+- **`finhack trader run --vendor=rqalpha`（或 `--vendor=backtrader` / `--vendor=zipline`）提示「外部回测引擎 … 没有安装」**：对应的引擎包不在默认依赖里，在仓库目录下 `pip install -e ".[rqalpha]"` / `pip install -e ".[backtrader]"` / `pip install -e ".[zipline]"`（或 `pip install rqalpha` 等）后重跑；不想装就用内置引擎 `--vendor=backtest`（同一个策略文件，不用改）。
 
 ## 更新、回滚、参与开发
 

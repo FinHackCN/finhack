@@ -278,7 +278,10 @@ traitlets==5.14.3
     #   matplotlib-inline
 tushare==1.4.19
     # via -r requirements.in
-typing-extensions==4.12.2
+# 唯一不钉死的条目（2026-12-17，B191）：rqalpha 等外部回测引擎依赖更新的 typing-extensions（4.16），
+# 钉死 ==4.12.2 时 pip install rqalpha 会报依赖冲突并把它顶掉。留区间（下限 = pip-compile 锁定的版本，
+# 上限 <5），finhack 自己只用 4.12 就有的特性，4.12～4.x 全量测试通过（见 CHANGELOG 的 v27 条目）。
+typing-extensions>=4.12.2,<5
     # via
     #   anyio
     #   beautifulsoup4

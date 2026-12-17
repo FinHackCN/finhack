@@ -94,7 +94,9 @@ class TestSetup:
         reqs = {r.lower() for r in captured['install_requires']}
         assert {'duckdb==1.3.2', 'quantstats==0.0.76', 'yfinance==0.2.65', 'ta-lib==0.8.4'} <= reqs
         left = sorted(r for r in reqs if '==' not in r)
-        assert left == [], left                      # install_requires 里没有区间依赖了（ta-lib 2026-12-14 钉到 0.8.4）
+        # install_requires 里没有区间依赖了（ta-lib 2026-12-14 钉到 0.8.4）；唯一的例外是 typing-extensions
+        # （2026-12-17 起留区间 >=4.12.2,<5，给外部回测引擎让路，见 tests/test_v27_dependencies.py）
+        assert left == ['typing-extensions>=4.12.2,<5'], left
         req_in = _read(os.path.join(ROOT, 'requirements.in'))
         for pin in ('QuantStats==0.0.76', 'yfinance==0.2.65', 'duckdb==1.3.2', 'TA-Lib==0.8.4'):
             assert re.search(rf'^{re.escape(pin)}\s*$', req_in, re.M), pin     # 源头也钉住，下次 pip-compile 不会丢

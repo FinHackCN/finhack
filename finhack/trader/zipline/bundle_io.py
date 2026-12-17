@@ -15,17 +15,41 @@ import pandas as pd
 BUNDLE_PREFIX = 'finhack'
 
 
-def bundle_name(market: str, freq: str, start=None, end=None) -> str:
-    """bundle 名带窗口后缀（YYYYmmdd-YYYYmmdd）——不同窗口天然隔离，
+def bundle_name(market: str, freq: str, start=None, end=None, fingerprint: str = '') -> str:
+    """bundle 名 = 市场_频率_窗口（YYYYmmdd-YYYYmmdd）_数据指纹——不同窗口天然隔离，
     杜绝缓存跨窗口复用陷阱（e2e 多窗口编排时旧缓存 bundle 的数据范围
     ≠当前窗口，run_algorithm 日历校验 DateOutOfBounds 越界炸，2026-10-29
-    e2e_matrix 实证）。无窗口参数时退田田名（兼容旧调用）。"""
+    e2e_matrix 实证）。无窗口参数时退基础名（兼容旧调用）。
+
+    【v28 B193】数据指纹（v28 起）：同窗口、不同 universe 的两次回测原来共用同一个 bundle 名——
+    zipline 按「名字 + ingest 时间」找缓存，第二次直接复用第一次摄入的数据（实测：先跑 10 只、
+    再跑默认 30 只，第二次跑的还是 10 只的 bundle）。指纹 = 股票代码 + 行数的 sha1 前 8 位：
+    数据变 → 名字变 → 不再命中旧缓存。"""
     base = f"{BUNDLE_PREFIX}_{market}_{freq}"
     if start is None or end is None:
         return base
     s = pd.Timestamp(start).strftime('%Y%m%d')
     e = pd.Timestamp(end).strftime('%Y%m%d')
-    return f"{base}_{s}-{e}"
+    name = f"{base}_{s}-{e}"
+    if fingerprint:
+        name += f"_{fingerprint}"
+    return name
+
+
+def data_fingerprint(klines_df: pd.DataFrame) -> str:
+    """行情数据指纹：股票代码集合 + 行数 → sha1 前 8 位（用于 bundle 名，见 bundle_name）。"""
+    import hashlib
+    if klines_df is None or len(klines_df) == 0:
+        return ''
+    if 'code' in (getattr(klines_df.index, 'names', None) or []):
+        codes = sorted(set(str(c) for c in klines_df.index.get_level_values('code')))
+    elif 'code' in getattr(klines_df, 'columns', []):
+        codes = sorted(set(str(c) for c in klines_df['code']))
+    else:
+        return ''
+    h = hashlib.sha1()
+    h.update(('|'.join(codes) + f'|{len(klines_df)}').encode('utf-8'))
+    return h.hexdigest()[:8]
 
 
 def make_ingest(klines_df: pd.DataFrame, market: str):
@@ -52,6 +76,7 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
             codes = sorted(set(str(c) for c in klines_df['code']))
 
         # 资产元数据（us_stock 裸 ticker → XNAS；A股代码→XSHG/XSHE）
+        filled: dict = {}          # code → 被补齐的会话（只用于日志 / 核对）
         eq_rows = []
         exch_rows = []
         sessions = calendar.sessions_in_range(start_session, end_session)
@@ -78,7 +103,13 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
         )
 
         # 日线
+        # 【v28 B189】按文档新建的项目里，个别股票在窗口内会缺几个交易日（真实的停牌：2024-03-20～03-26 的 600584.SH）。
+        # zipline 的 daily_bar_writer 要求每只股票在「自己的首日～末日」之间覆盖全部会话，缺一天就在摄入时
+        # AssertionError（修前：Got 112 rows … expected 117，回测根本起不来）。这里按停牌语义补齐：
+        # 开高低收各自沿用上一根（停牌日价格不变）、成交量 0——不凭空造价格。
+        # 首日之前不补（股票还没上市 / 还没数据）。
         def bar_iter():
+            import numpy as np
             for sid, code in enumerate(codes):
                 if 'code' in names:
                     sym_df = klines_df.xs(code, level='code')
@@ -96,16 +127,31 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
                         pd.to_datetime(sym_df['time'])).normalize()
                 df.index = idx
                 df = df[~df.index.duplicated(keep='last')].sort_index()
-                # 对齐日历会话（缺日剔除——zipline 要求 bar day ∈ sessions）
+                # 对齐日历会话（不在会话里的 bar 剔除——zipline 要求 bar day ∈ sessions）
                 df = df[df.index.isin(sessions)]
                 if df.empty:
+                    # 整个窗口都没有行情：一根占位 bar（价格 1.0、量 0），与修前一致
                     df = pd.DataFrame({'open': [1.0], 'high': [1.0], 'low': [1.0],
                                        'close': [1.0], 'volume': [0.0]},
                                       index=[sessions[0]])
+                else:
+                    # 首日～末日之间缺的会话：停牌语义补齐（见上）
+                    own = sessions[(sessions >= df.index[0]) & (sessions <= df.index[-1])]
+                    missing = own.difference(df.index)
+                    if len(missing):
+                        fill = pd.DataFrame({
+                            'open': np.nan, 'high': np.nan, 'low': np.nan, 'close': np.nan, 'volume': 0.0,
+                        }, index=missing)
+                        df = pd.concat([df, fill]).sort_index()
+                        df[['open', 'high', 'low', 'close']] = df[['open', 'high', 'low', 'close']].ffill()
+                        df['volume'] = df['volume'].fillna(0.0)
+                        filled[code] = [d.strftime('%Y-%m-%d') for d in missing]
                 yield sid, df
 
         daily_bar_writer.write(bar_iter(), show_progress=False)
         adjustment_writer.write(splits=None, dividends=None)
+        if filled:
+            print(f"[zp-bundle] 窗口内缺行情的会话按停牌补齐（价格沿用上一根、量 0）：{filled}", flush=True)
 
     return ingest
 
@@ -113,9 +159,9 @@ def make_ingest(klines_df: pd.DataFrame, market: str):
 def ensure_bundle(klines_df: pd.DataFrame, market: str, freq: str,
                   zipline_root: Optional[str] = None,
                   start=None, end=None) -> str:
-    """注册 + ingest（若未缓存）→ 返回 bundle 名（带窗口后缀，窗口隔离）。"""
+    """注册 + ingest（若未缓存）→ 返回 bundle 名（窗口 + 数据指纹隔离，见 bundle_name）。"""
     from zipline.data.bundles import register, ingest, ingestions_for_bundle
-    name = bundle_name(market, freq, start, end)
+    name = bundle_name(market, freq, start, end, data_fingerprint(klines_df))
     if zipline_root:
         os.environ['ZIPLINE_ROOT'] = zipline_root
     else:
@@ -129,6 +175,6 @@ def ensure_bundle(klines_df: pd.DataFrame, market: str, freq: str,
     cal = 'XNYS' if market == 'us_stock' else 'XSHG'
     register(name, make_ingest(klines_df, market), calendar_name=cal)
     if cached:
-        return name   # 已 ingest 过（复用缓存；窗口变更时 clean 后重 ingest）
+        return name   # 同名 = 同窗口 + 同数据（指纹），可以复用
     ingest(name, environ=os.environ)
     return name

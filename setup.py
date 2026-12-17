@@ -76,5 +76,22 @@ setup(
         'yfinance': ['yfinance', 'pandas<3', 'numpy<3'],
         'baostock': ['baostock', 'pandas<3', 'numpy<3'],
         'datasources': ['akshare', 'yfinance', 'baostock', 'pandas<3', 'numpy<3'],
+        # 外部回测引擎（finhack trader run --vendor=<名字>）——每个 extras 名就是 --vendor= 的名字；
+        # 必须在 `pip install -e .` 之后装（同上：它们的依赖声明没有上限）。引擎包各自迭代快，这里不钉版本。
+        #   pip install -e ".[rqalpha]"        rqalpha（实测可用）
+        #   pip install -e ".[backtrader]"     backtrader（实测可用）
+        #   pip install -e ".[zipline]"       zipline-reloaded（pip 包名与 import 名不同；未实测）
+        #   pip install -e ".[veighna]"       vnpy + vnpy_portfoliostrategy（未实测）
+        #   pip install -e ".[freqtrade]"     freqtrade（未实测）
+        #   pip install -e ".[nautilus]"      nautilus_trader（未实测）
+        #   pip install -e ".[engines]"       以上全装；lean 需要 .NET SDK，不是 pip 包，见 docs/回测与策略.md
+        # 名单与 finhack/core/cli_spec.py 的 EXTERNAL_ENGINES 一致（tests/test_v27_dependencies.py 守着两处不漂移）。
+        'rqalpha': ['rqalpha'],
+        'backtrader': ['backtrader'],
+        'zipline': ['zipline-reloaded'],
+        'veighna': ['vnpy', 'vnpy_portfoliostrategy'],
+        'freqtrade': ['freqtrade'],
+        'nautilus': ['nautilus_trader'],
+        'engines': ['rqalpha', 'backtrader', 'zipline-reloaded', 'vnpy', 'vnpy_portfoliostrategy', 'freqtrade', 'nautilus_trader'],
     },
 )

@@ -11,6 +11,45 @@
 
 ---
 
+## deps-and-zipline — 2026-12-17（快照于 `versions/v27-deps-and-zipline-20261217/`）
+
+两件事一次提交：① typing-extensions 不再钉死、外部回测引擎进 extras（B191）；② 第 3 个外部引擎 zipline 宿主在按文档新建的项目里跑通（B189 / B190 的 zipline 部分、新登记 B193）。
+每项都配了「修前红 → 修后绿」的测试：`tests/test_v27_dependencies.py`（17 例）在 1178ed0 上 13 红、4 例守卫通过，修后 17 例全绿；
+`tests/test_v28_zipline_host.py`（23 例）在同一基线上 19 红、2 例守卫通过、2 例没装 zipline 跳过，修后 21 例全绿 + 2 跳过（装了 zipline-reloaded 3.2.1 的环境 23 例全绿）。
+三版本全量：3.12（dev + akshare）1529 passed / 5 skipped；只装 `.[dev]` 的 3.13 1449 passed / 11 skipped；3.11 1449 passed / 11 skipped（各比上一版多 40 例 = 17 + 23，其中 2 例没装 zipline 时跳过）。
+
+**① 依赖（B191）**：`requirements.txt` 里只有 typing-extensions 一个条目改成区间 `>=4.12.2,<5`（下限 = pip-compile 锁定的版本；其余条目仍精确钉死）。
+修前 `pip install rqalpha` 会把它顶到 4.16 并报「finhack requires typing-extensions==4.12.2 … incompatible」；修后全新 venv 实测 `pip install -e ".[rqalpha]"` 无冲突、
+`pip check` 干净。`setup.py` 新增 extras：`engines`（全装）与 `rqalpha` / `backtrader` / `zipline`（`zipline-reloaded`）/ `veighna`（`vnpy` + `vnpy_portfoliostrategy`）/
+`freqtrade` / `nautilus`（`nautilus_trader`）——extras 名就是 `--vendor=` 的名字，lean 不是 pip 包；与 `cli_spec.EXTERNAL_ENGINES` 两处由测试守着不漂移。
+没装引擎时的提示文案改成 extras 写法（在仓库目录下）+ 裸 pip 名。`tests/test_fresh_env.py` 里 B102 的守卫（install_requires 无区间依赖）放行这一个有意例外。
+finhack 自己不用 typing-extensions 新于 4.12 的特性：4.12 与 4.16 两版都跑过全量（4.16 的那次在 v25 的 rqvenv：1410 passed / 10 skipped）。
+
+**② zipline 宿主**：修前 `finhack trader run --vendor=zipline strategy=ma_cross …` 在 bundle 摄入时就断言失败
+（`Got 112 rows … expected 117 rows`：窗口里 600584.SH 真实停牌 5 天，zipline 要求每只股票在自身首末日之间覆盖全部会话），回测根本起不来。
+1. **bundle**：缺的会话按停牌补齐（开高低收沿用上一根、成交量 0；首日之前不补）；bundle 名加数据指纹（代码集合 + 行数的 sha1 前 8 位，**B193**）——
+   修前同窗口不同 universe 的两次回测共用一个 bundle 名，第二次直接复用第一次摄入的数据（实测先跑 10 只、再跑默认 30 只，第二次跑的还是 10 只的 bundle）。
+2. **取数（B189）**：主路径走 DataCenter（全市场时先取项目股票列表），读不到才退回整年 parquet 分片。
+3. **策略契约（B190）**：context 与内置引擎同一契约（公共 `strategy_context`）；`get_quotes` 是代码为索引的快照；策略只建一次并用 `strategy_config_from_args`
+   （命令行 key=value 与 `universe=` 进策略）；股票池 = 策略实例属性 → 命令行 → **dry-run 跑 initialize 探测**（与 backtrader 同一做法；模板 ma_cross 在 initialize 里才圈 30 只）→ 行情里前 10 只。
+4. **撮合语义（实证，不强对齐）**：zipline 日线模式是「T 日 handle_data 下单、下一根 bar 开头撮合」，默认用 T+1 **收盘价**；宿主用自定义滑点模型改成 **T+1 开盘价**成交、不限量。
+   策略看到的行情截至 **T-1 收盘**（T 日收盘后决策、T+1 开盘成交，不能拿 T 日收盘定 T 日要下的单）。与内置引擎「当日收盘价成交」差一天——逐日数字对不上是预期的。
+5. **费率与成交表**：自定义佣金模型 = max(成交额 × 费率, 最低佣金) + 卖出印花税，参数与内置引擎同一来源、同一默认；成交表从 run_algorithm 的 perf 取真实成交
+   （价格 = 成交价、佣金与印花税分两列），不再是「订单 = 成交、价格 = 提交价、佣金 0」的近似；日权益从 zipline portfolio 取（市值 = 总资产 − 现金）。
+6. **文档**：README / 回测与策略 / 常见问题——zipline 改成「实测可用，需先装包」，写明成交时点差异与「其余三个外部引擎仍未验证」。
+
+**怎么判定 / 验证**：
+- 修前：`logs/v26/e2e/zipline_before.log`（bundle 摄入断言失败，退出码 1）。
+- 修后（zipline-reloaded 3.2.1 + Python 3.13 + 净室项目拷贝）：`--vendor=zipline strategy=ma_cross` 显式 10 只 + max_positions=5：退出码 0，8.6371% / 48 单 / 47 笔 / 124 个权益点，
+  佣金 3,847.23 + 印花税 6,389.69；默认路径（探测到 30 只、最多持 10 只）：5.2574% / 139 单 / 138 笔。成交价逐笔 = T+1 开盘价；订单 → 成交日期差 1 天（周末 3 天）。
+- 与内置引擎对照（同策略 / 区间 / 10 只 / max_positions=5 / 默认费率）：两边下的单一样（同样的标的、同样的股数），第一天总资产就差一笔手续费
+  （内置当日成交扣费、zipline 日终还没成交），之后路径分叉；默认路径内置 10.48% vs zipline 5.26%。
+- 顺手核实并撤回：rqalpha 默认路径日志打「universe(10)」曾让我怀疑它只跑了 10 只——用基线跑一遍看成交表，实际交易的是 30 只（策略自己圈的），日志标签只是「取行情用的列表」，不是缺陷，没改。
+
+**回滚**：`cp versions/v27-deps-and-zipline-20261217/<名字>.before <原路径>`（对应关系见快照目录的 README）。
+
+---
+
 ## external-hosts-backtrader — 2026-12-17（快照于 `versions/v26-external-hosts-backtrader-20261217/`）
 
 逐个修外部引擎的第 2 个：backtrader 宿主（rqalpha 见上一条）。修前实测：`finhack trader run --vendor=backtrader strategy=ma_cross …`

@@ -211,7 +211,8 @@ def missing_engine(module, vendor, project_path=''):
 def missing_engine_message(module, info):
     """引擎没装时给用户看的话：缺什么、怎么装、不装用什么代替（不出 traceback）。"""
     if info.get('pip'):
-        how = f"先装再跑：pip install {info['pip']}"
+        # extras 名 = vendor 名（setup.py extras_require），在仓库目录下用 extras 最省事；否则裸 pip 名。
+        how = f"先装再跑：pip install -e \".[{info['vendor']}]\"（在 finhack 仓库目录下）或 pip install {info['pip']}"
     else:
         how = f"先装再跑：{info.get('note') or '这个引擎不是 pip 包，见 docs/回测与策略.md'}"
     lines = [f"【finhack】外部回测引擎 {info['vendor']} 没有安装（它不在 finhack 的默认依赖里，要单独装）。",

@@ -2,11 +2,17 @@
 """
 ZiplineTrader：finhack trader 的 zipline vendor 入口（vendor #5）。
 
-引擎：zipline-reloaded 3.x run_algorithm（bundle=finhack_*，XSHG 日历）。
-撮合语义：默认市价单次根开盘成交（next_bar_open，nautilus 同型）；
-slippage/volume limit 关闭（FixedSlippage(spread=0) + volume_limits 放开）。
+引擎：zipline-reloaded 3.x run_algorithm（bundle=finhack_<market>_<freq>_<窗口>，XSHG / XNYS 日历）。
 
-环境：conda finhack env（py3.12，zipline-reloaded 3.2.1）。
+撮合语义（【v28】实证，work/v28_probe_fill.py）：T 日 handle_data 里下的市价单，在 T+1 这根 bar 开头撮合；
+执行价用 T+1 **开盘价**（自定义 SlippageModel；zipline 默认是用当日收盘价）。与内置引擎「T 日收盘价成交」
+差一天——不强对齐，文档写明。策略在 T 日看到的行情视图截至 T-1 收盘（防未来：看不到自己下单之后才有的价格），
+zipline 自己的 data.current 另算。
+
+费率：与内置引擎同一来源、同一默认（open_commission / close_commission / min_commission / close_tax）——
+自定义 CommissionModel：佣金 = max(成交额 × 费率, 最低佣金)，卖出另收印花税。
+
+环境：pip install -e ".[zipline]"（zipline-reloaded 3.2.1，Python 3.11～3.13 的 wheel 都有）。
 """
 from __future__ import annotations
 
@@ -14,6 +20,22 @@ import importlib.util
 import os
 import traceback
 from typing import Any, Dict, List, Optional
+
+import pandas as pd
+
+from finhack.trader.vendor_common.base import (
+    VendorContext, VendorResult, bind_strategy_apis, capability_matrix, code_list,
+    compute_summary, strategy_config_from_args, strategy_context,
+)
+
+
+def _zp_dt_to_local(dt) -> pd.Timestamp:
+    """zipline 的日线时刻是「当日 21:00 UTC」（日线的 dt 记在当日，21:00 只是钟点）→ 当日 09:30（开盘成交时刻）。
+    不能 tz_convert('Asia/Shanghai')：会变成次日 05:00，日期多算一天。"""
+    t = pd.Timestamp(dt)
+    if t.tzinfo is not None:
+        t = t.tz_localize(None)
+    return t.normalize() + pd.Timedelta(hours=9, minutes=30)
 
 
 class _Pos:
@@ -23,13 +45,12 @@ class _Pos:
         self.avg_price = avg_price
 
     @property
-    def cost_price(self) -> float:   # bugverify 探针用名（与 native Position 对齐）
+    def cost_price(self) -> float:   # 与 native Position 对齐
         return self.avg_price
 
 
-
 class _FillView:
-    """成交视图对象（探针属性访问：t.symbol/t.side/t.volume/t.price/t.commission）。"""
+    """成交视图对象（symbol / side / volume / price / commission）。"""
 
     def __init__(self, symbol, side, volume, price, commission=0.0, order_id=None):
         self.symbol = symbol
@@ -40,7 +61,6 @@ class _FillView:
         self.order_id = order_id
 
 
-
 class _Account:
     def __init__(self, cash, total, mv=0.0):
         self.cash_available = cash
@@ -49,76 +69,119 @@ class _Account:
 
 
 class _Host:
-    """精简宿主（与兄弟 vendor 同构；仅 ma_cross 所需 API 面 v1）。"""
+    """zipline 宿主：与 rqalpha / backtrader 宿主同一套契约（取数走 DataCenter、给策略的 context 同原生、
+    命令行 key=value 进策略、universe 优先级 = 策略属性 → 命令行 → 行情里前 10 只）。"""
 
     def __init__(self):
-        from finhack.trader.vendor_common.base import VendorContext
         self.ctx: Optional[VendorContext] = None
         self.capability_gaps: List[str] = []
         self._klines = None
         self._klines_loaded = False
         self._dc = None
-        self._current_dt = None
-        self._daily_tasks = []
+        self._current_dt = None            # 回测时刻 = 回测日的收盘时刻（任务登记的时刻用不到：zipline 只在收盘后跑 handle_data）
+        self._daily_tasks: List[Dict[str, Any]] = []
         self._g: Dict[str, Any] = {}
         self._equity_rows: List[Dict[str, Any]] = []
         self._order_log: List[Dict[str, Any]] = []
         self._fills: List[Dict[str, Any]] = []
         self._strategy_impl = None
-        self._ctx_api = None            # zipline context（portfolio）
-        self._data_api = None           # zipline data 对象
-        self._sid_map: Dict[str, Any] = {}   # code → zipline Asset
-        self._code_by_symbol: Dict[str, str] = {}   # symbol(去后缀) → finhack code
-        # 影子账本（同 veighna host）：zipline 次根成交 × 策略同步视角 = 重复下单实证
-        self._shadow_pos: Dict[str, int] = {}
-        self._shadow_cash: float = 0.0
+        self._ctx_api = None               # zipline context
+        self._data_api = None              # zipline data
+        self._sid_map: Dict[str, Any] = {}     # code → Asset
+        self._code_by_sid: Dict[int, str] = {}  # sid → code
+        self._code_by_symbol: Dict[str, str] = {}
         self.bound_apis: List[str] = []
         self._meta_fill_semantics = {
-            'entry_price': 'next_bar_open（zipline 默认市价单）',
+            'entry_price': 'next_bar_open（自定义 SlippageModel：T 日下单、T+1 开盘价成交；zipline 默认是 T+1 收盘价）',
             'partial_fill': False, 'liquidity': 'volume_limits 放开',
-            't_plus_1': False, 'modify': False,
+            't_plus_1': True, 'modify': False,
         }
 
-    # ---------- 数据 ----------
+    # ================================================================
+    # 数据
+    # ================================================================
 
     def setup(self, ctx):
         self.ctx = ctx
 
+    def _stock_codes(self) -> List[str]:
+        """项目的股票列表（与原生回测同源：reference/<market>/<market>_list.csv，经 DataInterface）；读不到返回空。"""
+        try:
+            from finhack.library.data import get_data_interface
+            lst = get_data_interface(self.ctx.project_path).get_stock_list(
+                market=self.ctx.market, use_cache=True)
+            if hasattr(lst, 'columns') and 'code' in lst.columns:
+                return [str(c) for c in lst['code'].tolist() if isinstance(c, str) and c.strip()]
+            return [str(c) for c in list(lst)]
+        except Exception as e:
+            print(f"[zp-host] 股票列表读不到（{type(e).__name__}: {e}）", flush=True)
+            return []
+
     def _ensure_klines(self, codes=None):
-        import pandas as pd
         if self._klines_loaded:
             return
         ctx = self.ctx
         warmup_start = (pd.Timestamp(ctx.start_time) - pd.Timedelta(days=95)).strftime('%Y-%m-%d')
-        base = os.path.join(ctx.project_path, 'data', 'market', 'kline',
-                            'codebased', ctx.market, ctx.freq)
-        y0 = int(warmup_start[:4]); y1 = int(ctx.end_time[:4])
+        # 【v28 B189】codes=None（全市场）先换成项目的股票列表：DataCenter.get_klines 不接受 None；
+        # 原来主路径只读整年 parquet 分片（codebased/<market>/<freq>/<年>.parquet），按文档新建的项目没有分片 → 「无数据」。
+        want = code_list(codes) or (self._stock_codes() or None)
+        df = None
+        try:
+            from finhack.trader.backtest.core.data_center import DataCenter
+            dc = DataCenter(project_path=ctx.project_path, market=ctx.market, freq=ctx.freq)
+            self._dc = dc
+            df = dc.get_klines(codes=want, freq=ctx.freq,
+                               start_time=warmup_start, end_time=ctx.end_time)
+        except Exception as e:
+            print(f"[zp-host] DataCenter 不可用（{type(e).__name__}: {e}），回退 parquet 直读", flush=True)
+        if df is None or (hasattr(df, 'empty') and df.empty):
+            df = self._load_klines_parquet(want, start_override=warmup_start)
+        if df is None or (hasattr(df, 'empty') and df.empty):
+            raise RuntimeError(f"[zp-host] 无数据: {ctx.market} {ctx.start_time}~{ctx.end_time}")
+        names = getattr(df.index, 'names', None) or []
+        if 'time' not in names:
+            df = df.set_index(['time', 'code']) if 'time' in df.columns else df.set_index(df.columns[0])
+        if 'code' not in (getattr(df.index, 'names', None) or []):
+            if 'code' in df.columns:
+                df = df.reset_index().set_index(['time', 'code'])
+        self._klines = df.sort_index()
+        self._klines_loaded = True
+
+    def _load_klines_parquet(self, codes=None, start_override=None):
+        """回退：整年 parquet 分片（跑过 `finhack kline cache` 的项目才有）。"""
+        base = os.path.join(self.ctx.project_path, 'data', 'market', 'kline',
+                            'codebased', self.ctx.market, self.ctx.freq)
+        start = start_override or self.ctx.start_time
+        y0 = int(start[:4]); y1 = int(self.ctx.end_time[:4])
         frames = []
         for y in range(y0, y1 + 1):
             p = os.path.join(base, f"{y}.parquet")
             if os.path.exists(p):
                 frames.append(pd.read_parquet(p))
         if not frames:
-            raise RuntimeError(f"[zp-host] 无数据: {ctx.market}")
+            return None
         df = pd.concat(frames, ignore_index=True)
         df['time'] = pd.to_datetime(df['time']).dt.tz_localize(None)
-        if codes:
-            cl = [codes] if isinstance(codes, str) else list(codes)
+        cl = code_list(codes)
+        if cl:
             df = df[df['code'].isin(cl)]
-        df = df[(df['time'] >= pd.Timestamp(warmup_start)) &
-                (df['time'] <= pd.Timestamp(ctx.end_time) + pd.Timedelta(days=1))]
-        self._klines = df.set_index(['time', 'code']).sort_index()
-        self._klines_loaded = True
+        df = df[(df['time'] >= pd.Timestamp(start)) & (df['time'] <= pd.Timestamp(self.ctx.end_time) + pd.Timedelta(days=1))]
+        return df.set_index(['time', 'code']).sort_index()
 
-    def _stock_universe(self, limit=10):
-        return [str(c) for c in self._klines.index.get_level_values('code').unique()[:limit]]
+    def _stock_universe(self, limit: int = 10) -> List[str]:
+        names = getattr(self._klines.index, 'names', None) or []
+        if 'code' in names:
+            return [str(c) for c in self._klines.index.get_level_values('code').unique()[:limit]]
+        return []
 
-    def load_strategy(self, strategy_cls, strategy_config):
-        self._strategy_impl = strategy_cls(config=strategy_config)
-        from finhack.trader.vendor_common.base import bind_strategy_apis
+    def load_strategy(self, strategy_cls, strategy_config, instance=None):
+        # 【v28 B190】instance：外面已按配置建好的策略实例——传了就复用，不再建第二个
+        self._strategy_impl = instance if instance is not None else strategy_cls(config=strategy_config)
         self.bound_apis = bind_strategy_apis(self, self._strategy_impl, strict=False)
 
-    # ---------- zipline 桥回调 ----------
+    # ================================================================
+    # zipline 桥回调
+    # ================================================================
 
     def on_zp_initialize(self, context):
         self._ctx_api = context
@@ -126,78 +189,49 @@ class _Host:
         if st is not None and hasattr(st, 'initialize'):
             st.initialize(self._fh_context())
 
-    def _sync_shadow(self):
-        """每 bar 开头：已结算（portfolio）+ 在途（blotter.open_orders）= 提交视角。"""
-        pf = self._ctx_api.portfolio
-        pos: Dict[str, int] = {}
-        for aid, p in pf.positions.items():
-            if p.amount:
-                sym = str(getattr(aid, 'symbol', ''))
-                pos[self._code_by_symbol.get(sym, sym)] = int(p.amount)
-        cash = float(pf.cash)
-        blotter = getattr(self._ctx_api, 'blotter', None)
-        if blotter is not None:
-            try:
-                oo = blotter.open_orders
-                items = oo.items() if hasattr(oo, 'items') else []
-                for aid, orders in items:
-                    sym = str(getattr(aid, 'symbol', ''))
-                    code = self._code_by_symbol.get(sym, sym)
-                    for o in orders:
-                        amt = int(o.amount)
-                        pos[code] = pos.get(code, 0) + amt
-                        px = getattr(o, 'limit_price', None) or \
-                            (self.get_current_price(None, code) or 0.0)
-                        cash += (-abs(amt) * px) if amt > 0 else (abs(amt) * px)
-                        if pos[code] == 0:
-                            pos.pop(code, None)
-            except Exception as e:
-                print(f"[zp-host] 在途单同步异常: {e}")
-        self._shadow_pos = pos
-        self._shadow_cash = cash
-
     def on_zp_handle_data(self, context, data):
-        import pandas as pd
         self._ctx_api = context
         self._data_api = data
-        # v3.2 取当前时刻：context.datetime（TradingAlgorithm 无 get_current_time）
-        self._current_dt = pd.Timestamp(context.datetime).tz_localize(None) \
-            if getattr(pd.Timestamp(context.datetime), 'tzinfo', None) is not None \
-            else pd.Timestamp(context.datetime)
-        self._sync_shadow()   # 提交视角对齐 native 同步语义（防重复下单）
+        # 回测时刻 = 当日 15:00（zipline 在收盘后跑 handle_data；给策略的行情视图按「T-1 收盘前」截断，见 _kline_view）。
+        # zipline 日线的 context.datetime 是「当日 21:00 UTC」（日线的 dt 记在当日，21:00 只是时区换算后的钟点）：
+        # 取日期要用 tz_localize(None)（= 当日）；tz_convert('Asia/Shanghai') 会变成次日 05:00，日期多算一天，
+        # 可见性就多看到 T 日收盘（未来函数）——两版都实测过，8.64% 是对的，6.72% 那版看错了。
+        dt = pd.Timestamp(context.datetime)
+        if dt.tzinfo is not None:
+            dt = dt.tz_localize(None)
+        self._current_dt = dt.normalize() + pd.Timedelta(hours=15)
+        self._record_equity()
         fh = self._fh_context()
         for task in sorted(self._daily_tasks, key=lambda t: t['time']):
             try:
                 task['func'](fh)
             except Exception as e:
-                import traceback as tb
                 print(f"[zp-host] 回调 {task['func'].__name__} 异常: {e}")
-                tb.print_exc()
-        self._record_equity()
+                traceback.print_exc()
 
     def _record_equity(self):
+        """日权益：zipline portfolio（上一根 bar 的单已在今日开盘成交、持仓按今日收盘估值——zipline 的记账）。"""
         try:
-            cash = self._shadow_cash
-            mv = 0.0
-            for code, vol in self._shadow_pos.items():
-                px = self.get_current_price(None, code) or 0.0
-                mv += abs(vol) * px
-            total = cash + mv
-            prev = self._equity_rows[-1]['total'] if self._equity_rows else (self.ctx.cash if self.ctx else 0)
+            pf = self._ctx_api.portfolio
+            cash = float(pf.cash)
+            total = float(pf.portfolio_value)
+            mv = total - cash           # zipline 的 portfolio 没有 market_value 属性（修后第一版恒 0）
+            prev = self._equity_rows[-1]['total'] if self._equity_rows else float(self.ctx.cash)
             self._equity_rows.append({
-                'date': self._current_dt.strftime('%Y-%m-%d') if self._current_dt else '',
-                'cash': round(cash, 4), 'market_value': round(mv, 4),
-                'total': round(total, 4),
+                'date': self._current_dt.strftime('%Y-%m-%d'),
+                'cash': round(cash, 4), 'market_value': round(mv, 4), 'total': round(total, 4),
                 'returns': (total / prev - 1) if prev else 0.0,
             })
         except Exception as e:
             print(f"[zp-host] 权益记录异常: {e}")
 
     def _fh_context(self):
-        return {'current_dt': self._current_dt, 'g': self._g,
-                'scheduled_tasks': self._daily_tasks}
+        # 【v28 B190】与原生引擎同一契约（settings / account / positions / g / scheduled_tasks）
+        return strategy_context(self, self._current_dt)
 
-    # ---------- 调度 ----------
+    # ================================================================
+    # 调度
+    # ================================================================
 
     def run_daily(self, func, time="14:50:00"):
         self._daily_tasks.append({'func': func, 'time': time})
@@ -211,10 +245,17 @@ class _Host:
     def run_interval(self, func, seconds=60):
         pass
 
-    # ---------- 行情 ----------
+    # ================================================================
+    # 行情（防未来：截至 T-1 收盘——策略在 T 日收盘后决策、T+1 开盘成交，不能看 T 日收盘来定 T 日要下的单）
+    # ================================================================
+
+    def _visible_until(self):
+        """可见性截止 = 回测日的前一天 23:59:59（日线 bar 的时间戳是当日，T 日的 bar 整根不可见）。"""
+        if self._current_dt is None:
+            return None
+        return self._current_dt.normalize() - pd.Timedelta(seconds=1)
 
     def _kline_view(self, codes=None, start_time=None, end_time=None):
-        import pandas as pd
         df = self._klines
         if df is None or df.empty:
             return pd.DataFrame()
@@ -226,20 +267,21 @@ class _Host:
         if start_time is not None:
             keep &= tidx >= pd.Timestamp(start_time)
         if end_time is not None:
-            # 【end 语义对齐】纯日期 end_time 补到当日末（bar 时间戳 09:30/15:00
-            # 晚于当日 00:00 会把"当日"bar 排除，T-1 信号变 T-2）。与 native
-            # DataCenter 及 backtrader host 的 end 语义修复一致；防未来由
-            # current_dt 截断保证。
+            # 纯日期 end_time 补到当日末（bar 时间戳 09:30 晚于 00:00 会把当日 bar 排除）
             _end = pd.Timestamp(end_time)
             if _end == _end.normalize():
                 _end = _end + pd.Timedelta(hours=23, minutes=59, seconds=59)
             keep &= tidx <= _end
-        if self._current_dt is not None:
-            keep &= tidx <= pd.Timestamp(self._current_dt)
+        vis = self._visible_until()
+        if vis is not None:
+            keep &= tidx <= vis
         return df[keep.values].sort_index()
 
-    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
-        return self._kline_view(codes, start_time, end_time)
+    def get_klines(self, codes=None, freq=None, start_time=None, end_time=None, fields=None, **kw):
+        df = self._kline_view(codes, start_time, end_time)
+        if fields and not df.empty:
+            df = df[[f for f in fields if f in df.columns]]
+        return df
 
     def get_kline(self, codes=None, freq=None, start_time=None, end_time=None, **kw):
         return self._kline_view(codes, start_time, end_time)
@@ -248,29 +290,47 @@ class _Host:
         return self.get_current_price(None, code, time)
 
     def get_quotes(self, codes, freq=None, time=None, fields=None):
-        df = self._kline_view(codes, None, time)
-        return df[fields] if fields and not df.empty else df
+        """【v28 B190】与内置引擎同形态：index 为代码、列为 fields；每只取「不晚于 time（且不晚于可见性截止）的最后一根」。
+        原来把 (time, code) 多级行情丢给策略——模板里 `c in quotes.index` 全是 False，一只都买不进。"""
+        fields = list(fields) if fields else ['open', 'high', 'low', 'close', 'volume']
+        cutoff = pd.Timestamp(time) if time is not None else self._current_dt
+        if cutoff is None:
+            raise ValueError("get_quotes 需要指定时间（time=…），或处在回测的 bar 事件里")
+        df = self._kline_view(code_list(codes), None, cutoff)
+        if df.empty:
+            return pd.DataFrame(columns=fields, index=pd.Index([], name='code'))
+        out = df.groupby(level='code', sort=False).tail(1).droplevel('time')
+        out.index.name = 'code'
+        return out[[f for f in fields if f in out.columns]]
 
     def get_factors(self, names, codes, start_time=None, end_time=None, freq=None):
         raise NotImplementedError("[zp-host] factors 未接入")
 
     def get_stock_list(self, market=None, use_cache=True):
-        names = getattr(self._klines.index, 'names', None) or []
-        if 'code' in names:
-            return self._klines.index.get_level_values('code').unique().tolist()
-        return []
+        """【v28 B190】项目的股票列表（list[str]），与原生回测同源；读不到才退回已加载行情里的代码。"""
+        if market in (None, self.ctx.market):
+            codes = self._stock_codes()
+            if codes:
+                return codes
+        try:
+            return self._dc.get_stock_list(market=market or self.ctx.market, use_cache=use_cache)
+        except Exception:
+            return self._stock_universe(limit=10 ** 9)
 
     def get_trading_calendar(self, start_time=None, end_time=None):
         tidx = self._klines.index.get_level_values('time')
         return sorted({pd.Timestamp(t).strftime('%Y-%m-%d') for t in tidx})
 
     def get_current_price(self, context, code, time=None):
+        """参考价 = 可见范围内的最后一根收盘价（T 日决策时 = T-1 收盘）。"""
         df = self._kline_view([code], None, None)
         if df.empty:
             return None
         return float(df['close'].iloc[-1])
 
-    # ---------- 下单（zipline api；须在 handle_data 相位内） ----------
+    # ================================================================
+    # 下单（zipline api；须在 handle_data 相位内）
+    # ================================================================
 
     def _zp_submit(self, symbol_code: str, side: str, volume: int, price=None):
         import zipline.api as zapi
@@ -283,23 +343,12 @@ class _Host:
         amt = vol if str(side).upper().startswith('BUY') else -vol
         oid = zapi.order(asset, amt, limit_price=price)
         px = float(price) if price else (self.get_current_price(None, symbol_code) or 0.0)
-        # 影子即时更新（提交视角）
-        code = symbol_code
-        self._shadow_pos[code] = self._shadow_pos.get(code, 0) + amt
-        if self._shadow_pos[code] == 0:
-            self._shadow_pos.pop(code, None)
-        self._shadow_cash += (-vol * px) if amt > 0 else (vol * px)
-        # 卖出 clamp 影子持仓（不透支）
-        if amt < 0 and self._shadow_pos.get(code, 0) < 0:
-            self._shadow_pos.pop(code, None)
         entry = {
             'order_ref': oid, 'symbol': symbol_code, 'side': str(side).upper(),
-            'type': 'LIMIT' if price else 'MARKET',
-            'price': px, 'volume': vol,
+            'type': 'LIMIT' if price else 'MARKET', 'price': px, 'volume': vol,
             'ts': self._current_dt.isoformat() if self._current_dt else None,
         }
         self._order_log.append(entry)
-        self._note_fill(dict(entry))
         return oid
 
     def place_order(self, adapter_id, symbol, side, order_type, volume, price=None, **kw):
@@ -312,10 +361,10 @@ class _Host:
         return self._zp_submit(symbol, 'SELL', int(volume), price)
 
     def order_short(self, context, symbol, volume, price=None, **kw):
-        raise NotImplementedError("[zp-host] v1 不做空")
+        raise NotImplementedError("[zp-host] 现货做空不支持")
 
     def close_short(self, context, symbol, volume=None, price=None, **kw):
-        raise NotImplementedError("[zp-host] v1 不做空")
+        raise NotImplementedError("[zp-host] 现货做空不支持")
 
     def close_long(self, context, symbol, volume=None, price=None, **kw):
         vol = volume
@@ -326,42 +375,49 @@ class _Host:
         return self._zp_submit(symbol, 'SELL', int(vol or 0), price) if vol else None
 
     def cancel_order(self, order_id, **kw):
-        return False
+        import zipline.api as zapi
+        return zapi.cancel_order(order_id)
 
-    # ---------- 查询 ----------
+    # ================================================================
+    # 查询（从 zipline portfolio 读：T 日的 handle_data 里已是「T-1 的单在 T 日开盘成交后」的账户）
+    # ================================================================
 
     def get_positions(self, context=None, symbol=None, **kw):
         out = []
-        for code, vol in self._shadow_pos.items():
+        pf = self._ctx_api.portfolio if self._ctx_api is not None else None
+        if pf is None:
+            return out
+        for aid, p in (pf.positions.items() if hasattr(pf.positions, 'items') else []):
+            vol = int(getattr(p, 'amount', 0) or 0)
             if not vol:
                 continue
-            px = self.get_current_price(None, code) or 0.0
-            out.append(_Pos(code, int(vol), px))
+            code = self._code_by_sid.get(int(aid), str(getattr(aid, 'symbol', aid)))
+            if symbol is not None and code != symbol:
+                continue
+            out.append(_Pos(code, vol, float(getattr(p, 'cost_basis', 0.0) or 0.0)))
         return out
 
     def get_account(self, context=None, **kw):
-        cash = self._shadow_cash
-        mv = 0.0
-        for code, vol in self._shadow_pos.items():
-            px = self.get_current_price(None, code) or 0.0
-            mv += abs(vol) * px
-        return _Account(cash, cash + mv, mv)
+        if self._ctx_api is None:
+            return _Account(float(self.ctx.cash), float(self.ctx.cash), 0.0)
+        pf = self._ctx_api.portfolio
+        cash = float(pf.cash)
+        total = float(pf.portfolio_value)
+        return _Account(cash, total, total - cash)
 
     def get_cash(self, context=None, **kw):
-        return self._shadow_cash
+        return self.get_account(context).cash_available
 
     def get_orders(self, **kw):
         return list(self._order_log)
 
-    def _note_fill(self, e):
-        self._fills.append(e)
-
     def get_trades(self, context=None, **kw):
-        return [_FillView(f['symbol'], f['side'], f['volume'], f['price'],
-                          f.get('commission', 0.0), f.get('order_ref'))
+        return [_FillView(f['symbol'], f['side'], f['volume'], f['price'], f.get('commission', 0.0), f.get('order_ref'))
                 for f in self._fills]
 
-    # ---------- 配置 ----------
+    # ================================================================
+    # 配置
+    # ================================================================
 
     def set_benchmark(self, code):
         self._g.setdefault('benchmark', code)
@@ -378,33 +434,52 @@ class _Host:
     def set_funding_rate(self, cfg):
         pass
 
-    # ---------- 结果 ----------
+    # ================================================================
+    # 结果
+    # ================================================================
+
+    def collect_fills(self, perf):
+        """从 run_algorithm 返回的 perf 里取真实成交与佣金（transactions / orders 每行是 list）。"""
+        if perf is None or not len(perf):
+            return
+        fees = getattr(self, '_fees_used', {}) or {}
+        comm_by_order: Dict[Any, float] = {}
+        for orders in perf['orders']:
+            for o in orders or []:
+                comm_by_order[o['id']] = float(o.get('commission') or 0.0)
+        for txns in perf['transactions']:
+            for t in txns or []:
+                sid = int(t['sid'])
+                code = self._code_by_sid.get(sid, str(t['sid']))
+                amt = int(t['amount'])
+                total_cost = comm_by_order.get(t['order_id'], 0.0)      # zipline 的 commission 是一个数（佣金 + 税）
+                notional = abs(amt) * float(t['price'])
+                tax = notional * float(fees.get('close_tax') or 0.0) if amt < 0 else 0.0
+                self._fills.append({
+                    'order_ref': t['order_id'], 'symbol': code,
+                    'side': 'BUY' if amt > 0 else 'SELL',
+                    'price': round(float(t['price']), 4), 'volume': abs(amt),
+                    'commission': round(total_cost - tax, 4), 'tax': round(tax, 4),   # 按费率把税拆出来，与内置引擎的成交表同列
+                    'ts': _zp_dt_to_local(t['dt']).isoformat(),   # 开盘成交
+                })
 
     def build_result(self):
-        import pandas as pd
-        from finhack.trader.vendor_common.base import (
-            VendorResult, compute_summary, capability_matrix,
-        )
-        # fills：从 perf 不可得——用 zipline blotter（run 后从闭包拿不到）→
-        # 以 order_log + positions 重建：成交=订单（v1 近似，实际成交价由
-        # perf 曲线反映；后续可接 record 钩子补齐逐笔）
+        from finhack.trader.vendor_common.base import VendorResult, compute_summary, capability_matrix
         r = VendorResult()
-        rows = []
-        for e in self._order_log:
-            rows.append({
-                'order_id': e['order_ref'], 'symbol': e['symbol'], 'side': e['side'],
-                'type': e['type'], 'price': e['price'], 'volume': float(e['volume']),
-                'filled_volume': float(e['volume']), 'avg_fill_price': float(e['price']),
-                'status': 'FILLED', 'submit_ts': e['ts'], 'fill_ts': e['ts'],
-            })
-        r.orders_df = pd.DataFrame(rows)
-        r.trades_df = pd.DataFrame([{
+        fills = list(self._fills)
+        r.orders_df = pd.DataFrame([{
             'order_id': e['order_ref'], 'symbol': e['symbol'], 'side': e['side'],
-            'price': e['price'], 'volume': float(e['volume']),
-            'commission': 0.0, 'tax': 0.0, 'ts': e['ts'],
+            'type': e['type'], 'price': e['price'], 'volume': float(e['volume']),
+            'submit_ts': e['ts'],
         } for e in self._order_log])
+        r.trades_df = pd.DataFrame([{
+            'order_id': f['order_ref'], 'symbol': f['symbol'], 'side': f['side'],
+            'price': f['price'], 'volume': float(f['volume']),
+            'commission': f['commission'], 'tax': f.get('tax', 0.0), 'ts': f['ts'],
+        } for f in fills])
         eq_rows = list(self._equity_rows)
-        if self.ctx and eq_rows:
+        if self.ctx and eq_rows and abs(float(eq_rows[0]['total']) - float(self.ctx.cash)) > 0.005:
+            # 第一根 bar 之前就有成交 / 费用时补一行初始资金；否则第一天那行就是初始资金（不重复记）
             eq_rows.insert(0, {'date': str(self.ctx.start_time or '1970-01-01'),
                                'cash': self.ctx.cash, 'market_value': 0.0,
                                'total': self.ctx.cash, 'returns': 0.0})
@@ -412,8 +487,10 @@ class _Host:
         r.summary = compute_summary(r.equity_df, r.trades_df)
         r.summary['orders_submitted'] = len(self._order_log)
         r.summary['bound_apis'] = len(self.bound_apis)
+        r.summary['unfilled_orders'] = len(self._order_log) - len(fills)
         r.meta = {'ctx': self.ctx.snapshot() if self.ctx else {},
                   'fills_semantics': self._meta_fill_semantics,
+                  'transaction_cost': getattr(self, '_fees_used', None),
                   'capability': capability_matrix('zipline'),
                   'capability_gaps': self.capability_gaps,
                   'order_log': self._order_log}
@@ -429,8 +506,6 @@ class ZiplineTrader:
 
     def run(self):
         try:
-            import pandas as pd
-            from finhack.trader.vendor_common.base import VendorContext
             from finhack.trader.zipline.bundle_io import ensure_bundle
 
             ctx = VendorContext.from_args(self.args, vendor='zipline')
@@ -441,6 +516,7 @@ class ZiplineTrader:
             host = _Host()
             host.setup(ctx)
 
+            # 1) 策略加载（与 BacktestTrader 同型）
             strategy_path = os.path.join(base_dir, 'strategies', ctx.market, f"{ctx.strategy_name}.py")
             if not os.path.exists(strategy_path):
                 raise FileNotFoundError(f"策略文件不存在: {strategy_path}")
@@ -456,29 +532,52 @@ class ZiplineTrader:
             if strat_cls is None:
                 raise RuntimeError(f"策略模块无 __strategy__ 导出: {strategy_path}")
 
-            probe = strat_cls(config={})
-            universe = getattr(probe, 'universe', None)
+            # 【v28 B190】策略配置与原生回测同一函数（params 的 JSON 打底 + 命令行 key=value 覆盖），只建一个实例。
+            strategy_config = strategy_config_from_args(self.args)
+            strat = strat_cls(config=strategy_config)
+
+            # 2) universe：策略实例属性 → 命令行 universe= → dry-run initialize 探测 → 行情里有数据的前 10 只
+            universe = (code_list(getattr(strat, 'universe', None)) or code_list(ctx.universe)
+                        or code_list(strategy_config.get('universe')))
+            if not universe:
+                # 【v28】很多策略在 initialize() 里才圈股票池（模板 ma_cross：项目股票列表的前 max_universe=30 只），
+                # __init__ 时为空；bundle 又必须在回测前装好——用临时实例跑一次 initialize 把池子拿出来
+                # （与 backtrader 宿主同一做法；副作用只有 run_daily 注册，探测后还原 _daily_tasks，正式跑用全新实例）。
+                # 不探测就只能装「行情里前 10 只」：策略以为池子是 30 只、bundle 里只有 10 只 → 下单「标的未注册」。
+                try:
+                    from finhack.trader.vendor_common.base import bind_strategy_apis
+                    probe = strat_cls(config=strategy_config)
+                    bind_strategy_apis(host, probe, strict=False)
+                    host._ensure_klines(None)                  # 全市场（项目股票列表），initialize 里的 get_stock_list 才给全
+                    probe.initialize(host._fh_context())
+                    universe = code_list(getattr(probe, 'universe', None))
+                    host._daily_tasks = []                     # 还原：丢弃探测期注册的任务
+                    print(f"[zp-trader] dry-run initialize 探测 universe({len(universe)})", flush=True)
+                except Exception as e:
+                    universe = []
+                    host._daily_tasks = []
+                    print(f"[zp-trader] universe 探测失败（回退默认）: {type(e).__name__}: {e}", flush=True)
             if not universe:
                 host._ensure_klines(None)
                 universe = host._stock_universe(limit=10)
             print(f"[zp-trader] universe({len(universe)}): {universe[:10]}", flush=True)
             host._ensure_klines(universe)
-            host.load_strategy(strat_cls, strategy_config=getattr(probe, 'config', {}) or {})
+            host.load_strategy(strat_cls, strategy_config=strategy_config, instance=strat)
 
-            # bundle（窗口内数据；暖机历史只进 host 视图）
-            import pandas as _pd
+            # 3) bundle：只装 universe 的、窗口内的行情（暖机历史只进宿主视图）
             kl = host._klines
+            kl = kl[kl.index.get_level_values('code').isin(universe)]
             win = kl.reset_index()
-            win = win[(win['time'] >= _pd.Timestamp(ctx.start_time)) &
-                      (win['time'] <= _pd.Timestamp(ctx.end_time) + _pd.Timedelta(days=1))]
+            win = win[(win['time'] >= pd.Timestamp(ctx.start_time)) &
+                      (win['time'] <= pd.Timestamp(ctx.end_time) + pd.Timedelta(days=1))]
             win = win.set_index(['time', 'code']).sort_index()
             name = ensure_bundle(win, ctx.market, ctx.freq,
-                                 start=_pd.Timestamp(ctx.start_time),
-                                 end=_pd.Timestamp(ctx.end_time))
+                                 start=pd.Timestamp(ctx.start_time), end=pd.Timestamp(ctx.end_time))
             print(f"[zp-trader] bundle={name} ready", flush=True)
 
             res = self._build_and_run(ctx, host, universe, name)
             self.result = res
+            res.meta['transaction_cost'] = dict(getattr(self, '_fees_used', {}), model='佣金 max(成交额×费率, 最低佣金) + 卖出印花税；成交 = T+1 开盘价')
 
             out_dir = os.path.join(base_dir, 'backtest', 'zipline_results')
             prefix = res.save(out_dir, name=f"{ctx.market}_{ctx.strategy_name}_{ctx.freq}")
@@ -488,6 +587,8 @@ class ZiplineTrader:
                   f"final_equity={s.get('final_equity')} orders_submitted={s.get('orders_submitted')} "
                   f"fills={0 if res.trades_df is None else len(res.trades_df)} "
                   f"equity_points={0 if res.equity_df is None else len(res.equity_df)}", flush=True)
+            st = host._strategy_impl
+            print(f"[diag] daily_tasks={[(t['time'], t['func'].__name__) for t in host._daily_tasks]}", flush=True)
             return res
         except Exception:
             traceback.print_exc()
@@ -496,37 +597,74 @@ class ZiplineTrader:
     # ------------------------------------------------------------------
 
     def _build_and_run(self, ctx, host, universe, bundle):
-        import pandas as pd
         from zipline import run_algorithm
-        from zipline.api import symbol as zp_symbol, set_slippage
-        from zipline.finance.slippage import FixedSlippage
+        from zipline.api import symbol as zp_symbol, set_commission, set_slippage
 
-        # sid_map：ingest 顺序 = sorted(codes)，symbol=去后缀
         codes_sorted = sorted(universe)
 
         def initialize(context):
-            set_slippage(FixedSlippage(spread=0.0))
-            # volume limit：v3.2 无 api 钩子——zipline 默认 25% bar 量约束，
-            # 大盘股日成交量 >> 订单量，实际不构成约束（对账期白名单注记）
+            fees = self._fees()
+            set_slippage(_make_next_open_slippage())
+            set_commission(_make_fh_commission(fees))
+            self._fees_used = dict(fees)
             for code in codes_sorted:
                 sym = code.rsplit('.', 1)[0]
                 a = zp_symbol(sym)
                 host._sid_map[code] = a
-                host._code_by_symbol[a.symbol] = code   # Equity 是 __slots__，不可挂属性
+                host._code_by_sid[int(a)] = code
+                host._code_by_symbol[a.symbol] = code
             host.on_zp_initialize(context)
 
         def handle_data(context, data):
             host.on_zp_handle_data(context, data)
 
-        # naive 时间戳（exchange_calendars 拒绝非 pytz tz-aware；zipline 内部按 UTC 处理）
         start = pd.Timestamp(ctx.start_time)
         end = pd.Timestamp(ctx.end_time)
         perf = run_algorithm(
-            start=start, end=end,
-            initialize=initialize, handle_data=handle_data,
-            capital_base=float(ctx.cash),
-            bundle=bundle,
-            data_frequency='daily',
+            start=start, end=end, initialize=initialize, handle_data=handle_data,
+            capital_base=float(ctx.cash), bundle=bundle, data_frequency='daily',
         )
         print(f"[zp-trader] run_algorithm 完成 perf rows={len(perf)}", flush=True)
+        host._fees_used = dict(self._fees_used)
+        host.collect_fills(perf)
         return host.build_result()
+
+    def _fees(self):
+        """finhack 的费率参数（与内置引擎同一来源、同一默认）。"""
+        a = self.args
+        return {
+            'open_commission': float(getattr(a, 'open_commission', 0.0003) or 0.0),
+            'close_commission': float(getattr(a, 'close_commission', 0.0003) or 0.0),
+            'close_tax': float(getattr(a, 'close_tax', 0.001) or 0.0),
+            'min_commission': float(getattr(a, 'min_commission', 5.0) or 0.0),
+        }
+
+
+def _make_next_open_slippage():
+    """【v28】T 日下单、T+1 开盘价成交、不限量（内置引擎的「关滑点、关量比」口径）。
+    zipline 默认用成交当日的收盘价撮合（修前 FixedSlippage(0) 也是收盘价）。"""
+    from zipline.finance.slippage import SlippageModel
+
+    class _NextOpen(SlippageModel):
+        def process_order(self, data, order):
+            price = data.current(order.asset, 'open')
+            if price != price or price <= 0:       # NaN / 停牌（补齐的 bar 量 0 → simulate 根本不会进来）
+                return None, None
+            return price, order.amount
+
+    return _NextOpen()
+
+
+def _make_fh_commission(fees):
+    """佣金 = max(成交额 × 费率, 最低佣金)，卖出另收印花税（成交额 × 税率）；费率来自命令行 / 配置，与内置引擎同源。"""
+    from zipline.finance.commission import CommissionModel
+
+    class _Model(CommissionModel):
+        def calculate(self, order, transaction):
+            notional = abs(transaction.amount) * transaction.price
+            rate = fees['open_commission'] if transaction.amount > 0 else fees['close_commission']
+            comm = max(notional * rate, fees['min_commission']) if rate > 0 else 0.0
+            tax = notional * fees['close_tax'] if transaction.amount < 0 else 0.0
+            return comm + tax
+
+    return _Model()
