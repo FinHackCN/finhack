@@ -126,7 +126,10 @@ class LightgbmTrainer(Trainer):
             if data_train is None:
                 # 【2026-12-09 开箱即用修复】原检查只认 None；特征表「有列无行」时会漏过去，
                 # 到 lightgbm 里才报一句英文 "Input data must be 2 dimensional and non empty."
-                raise ValueError(
+                # 【v24 B181 2026-12-17】这是「缺前置数据」不是程序 bug：抛 UserFacingError——命令行打印消息、
+                # 退出码 4、不出 traceback（原来是 ValueError：一屏 traceback + 退出码 1，消息埋在最底下）。
+                from finhack.library.user_error import UserFacingError
+                raise UserFacingError(
                     '训练数据为空：训练/验证区间内没有可用的特征数据。请依次检查：'
                     '① 行情基础字段是否已入库（finhack factor init market=%s freq=%s）；'
                     '② 作为特征的因子是否已计算（finhack factor run）；'

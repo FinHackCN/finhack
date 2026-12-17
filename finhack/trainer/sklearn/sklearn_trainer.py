@@ -161,7 +161,15 @@ class SklearnTrainer(Trainer):
                 label=label, shift=shift, filter_name=filter_name, processors=processors,
                 code_list=code_list)
             if x_train is None:
-                raise ValueError('训练数据为空：检查特征因子名/日期区间/市场数据是否存在')
+                # 【v24 B181 2026-12-17】与 LightgbmTrainer 同口径：缺数据抛 UserFacingError（退出码 4、无 traceback），
+                # 消息写清依次检查什么（原来是 ValueError('训练数据为空：…') + traceback + 退出码 1）。
+                from finhack.library.user_error import UserFacingError
+                raise UserFacingError(
+                    '训练数据为空：训练/验证区间内没有可用的特征数据。请依次检查：'
+                    '① 行情基础字段是否已入库（finhack factor init market=%s freq=%s）；'
+                    '② 作为特征的因子是否已计算（finhack factor run）；'
+                    '③ start_date/valid_date/end_date 是否落在有数据的区间内。'
+                    % (market, freq))
 
             self.train(x_train, y_train, x_valid, y_valid, data_path, md5, algorithm, param, loss)
             self.pred(df_pred, data_path, md5, market, freq, algorithm, save=True)

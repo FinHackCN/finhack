@@ -703,6 +703,10 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
                         continue
                     names.append(n)
         lines = [f"【finhack】{module} 模块没有动作 {self.action!r}（没写动作时按 run 处理）。"]
+        # 【v24 B182】已下线的旧动作：直接说改成用什么
+        retired = cli_spec.RETIRED_ACTIONS.get(module, {}).get(str(self.action))
+        if retired:
+            lines.append(f"  {module} {self.action} 是旧版动作，已下线：{retired}")
         near = difflib.get_close_matches(str(self.action), names, n=1)
         if near:
             lines.append(f"  你是不是想输入 {near[0]!r}？  finhack {module} {near[0]}")

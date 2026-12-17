@@ -103,7 +103,8 @@ pip install -e ".[akshare]"                        # 在仓库目录下装过就
 finhack collector run --vendor=akshare limit=50
 #    有 tushare token 的路：把 token 填进 data/config/ts.conf，然后——
 #    finhack collector run --vendor=tushare        # 全量采集：空库从 2000-01-04 起逐日补齐，要跑很久；积分低的 token 会有部分接口无权限（日志里写明）
-#    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）
+#    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）；
+#    跑模拟盘前先 finhack kline cache market=cn_stock freq=1d；回测要对上文档数字还要带上分红送股文件（docs/快速开始.md §0）
 
 # 3) 行情 → 基础字段（开高低收、量额、复权因子……落到 data/factors/）
 finhack factor init market=cn_stock                 # 不写 start_date/end_date = 全部历史
@@ -204,7 +205,7 @@ class MaCrossStrategy:
 
 在新项目里不带 `--vendor` 直接 `finhack trader run`，命令会提示改用 `--vendor=backtest` / `unitrader`（退出码 2）。细节见项目里的 `strategy/README.md`（建项目时一起拷进去）。
 
-> **已知问题（B176）**：框架自带一个新版 rqalpha 回测引擎的「转接头」（读 `strategies/`），但项目模板里还留着 2023 年的老转接头（`trader/rqalpha/`，读 `strategy/`），而框架的规矩是「项目自己的文件优先于框架自带的」——所以**新建项目里 `finhack trader run --vendor=rqalpha` 实际用的是老转接头**，放在 `strategies/` 里的策略它会找不到。要用框架自带的新版，删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的；已建好的项目同样适用）。
+> **rqalpha 宿主**：框架自带新版 rqalpha 回测引擎的「转接头」（读 `strategies/`），`finhack trader run --vendor=rqalpha` 直接用它。2023 年的老转接头（读 `strategy/`）已从项目模板里去掉；**在 2026-12-17 之前建的项目**如果项目里还留着 `trader/rqalpha/` 目录，它会按「项目自己的文件优先于框架自带的」挡住新版（表现为找不到 `strategies/` 里的策略）——删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
 
 几件上手的头一个小时就会遇到的事：
 
@@ -224,10 +225,10 @@ class MaCrossStrategy:
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
 | 0 | 成功 | 「部分失败」仍是 0，汇总里写明：`factor run` 82 成功 19 失败、tushare 部分接口无权限 |
-| 1 | 一般失败 | 未归类的异常（带 traceback）；`factor init` 有失败的标的；`project create` 时目录已存在；`trainer run` 的训练数据为空（异常消息里写了依次检查什么） |
+| 1 | 一般失败 | 未归类的异常（带 traceback）；`factor init` 有失败的标的；`project create` 时目录已存在 |
 | 2 | 用法错误 / 没有开始 | 模块、动作、`--vendor` 写错；必填参数缺失；`factor run` 缺 `task_list` / 清单不存在 / 缺基础字段 |
 | 3 | 采集没有成功，或**整表替换失败** | akshare 一只都没成功 / 熔断中止；tushare token 无效 / 额度用尽；tushare 采集结束时列出「有 N 张表这次没有更新」（见下面「数据采集」）；`factor init` 没有任何产出、`factor run` 全部公式失败 |
-| 4 | 用户侧原因，消息写清怎么办、不出 traceback | **行情文件读不出来**（见下一节）；回测 / 模拟盘区间内一行行情都没有；采集器写后校验未通过 |
+| 4 | 用户侧原因，消息写清怎么办、不出 traceback | **行情文件读不出来**（见下一节）；回测 / 模拟盘区间内一行行情都没有；`trainer run` 的训练数据为空（消息里写清依次检查什么）；采集器写后校验未通过 |
 
 每个动作的退出码也可以在 `finhack <模块> <动作> -h` 里看到。
 
@@ -345,7 +346,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 │   └── cache/ logs/
 ├── strategies/{market}/      策略（模板自带 buyhold / ma_cross / ml_topn）——回测 / 模拟盘读这里
 ├── strategy/                 旧版实盘宿主的策略目录（新项目不用管，区别见其中 README.md）
-├── trader/                   模板带的旧版宿主项目级副本（qmt / miniqmt / sim / rqalpha；见上面 B176）
+├── trader/                   模板带的旧版宿主项目级副本（qmt / miniqmt / sim）；框架自带的宿主在 finhack/trader/ 下
 └── indicators/               指标库（模板自带 cn_stock 的全部基础指标）
 ```
 
@@ -393,7 +394,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 - **想固定用文件缓存**：把 `data/config/core.conf` 的 `[cache] type` 改为 `file`（或临时 `FINHACK_CACHE_TYPE=file`）。
 - **alpha101 里有 19 个因子算不出来**：17 个用到 `indclass`（行业中性化）、1 个用到 `cap`（市值）——引擎尚不支持这两个算子；1 个是清单里的笔误（alpha101_079）。`factor run` 会跳过并在汇总里按原因归类，其余 82 个因子照常（已知问题，在 TODO 里）。
 - **`factor mining --method=gplearn`**：锁定的 gplearn 0.4.2 与 scikit-learn 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁（日志「tags 兼容补丁已应用」）；`stock25` / `stock300` 必须给；GPT / Kimi 两条路需要自己的 API key。
-- **`finhack trader run --vendor=rqalpha` 找不到 `strategies/` 里的策略**：项目模板里的旧转接头 `trader/rqalpha/` 挡住了框架自带的新版（B176，见上面「两个策略目录」）；删掉项目里的 `trader/rqalpha/` 即可。
+- **`finhack trader run --vendor=rqalpha` 找不到 `strategies/` 里的策略**：2026-12-17 之前建的项目里还留着旧转接头 `trader/rqalpha/`，按「项目优先」挡住了框架自带的新版（新项目已不再带它）；删掉项目里的 `trader/rqalpha/` 即可。
 
 ## 更新、回滚、参与开发
 
@@ -404,7 +405,6 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 ## TODO List
 
 - alpha101 中依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 的 gplearn 路径（与 scikit-learn 1.6 的兼容）
-- 项目模板里的旧版 rqalpha 转接头（`trader/rqalpha/`）是否删除（B176）
 - 期货、外汇、美股、数字货币的数据、回测与实盘（数据接入规范已就绪，行情源待补）
 - Windows / macOS 的真机实测与 POSIX 依赖清理
 - Python 3.14（等依赖的预编译 wheel 齐了放开 `setup.py` 的上限）

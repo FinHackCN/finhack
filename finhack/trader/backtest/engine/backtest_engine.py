@@ -39,6 +39,117 @@ from ..models.order import Order
 from ..models.trade import Trade
 
 
+# ========== 回测前预校验用的两个小工具（【v24 OSS-16 / OSS-20 2026-12-17】，只读文件、不碰数据库） ==========
+
+def _corporate_action_file(market_data_dir, market):
+    """回测入账分红送股读的是哪个文件（与 finhack/library/data.py::get_corporate_actions 同一查找顺序）。
+
+    返回 (路径, 格式)，格式为 'tushare'（astock_finance_dividend.csv）或 'generic'（<市场>_corporate_actions.csv）；都不在返回 (None, None)。"""
+    ref = os.path.join(str(market_data_dir), 'reference', str(market))
+    if os.path.exists(os.path.join(ref, 'astock_finance_dividend.csv')):
+        return os.path.join(ref, 'astock_finance_dividend.csv'), 'tushare'
+    generic = os.path.join(ref, f'{market}_corporate_actions.csv')
+    if os.path.exists(generic):
+        return generic, 'generic'
+    return None, None
+
+
+def _count_corporate_actions_in_range(path, kind, start_date, end_date):
+    """分红送股文件里除权除息日落在 [start_date, end_date] 内的记录数（筛选口径同 get_corporate_actions）。
+
+    读不出来（列不对、文件坏了）返回 None；读取失败不抛，预校验不能因为一个文件挡住回测。"""
+    try:
+        s = int(str(start_date)[:10].replace('-', ''))
+        e = int(str(end_date)[:10].replace('-', ''))
+        if kind == 'tushare':
+            df = pd.read_csv(path, usecols=lambda c: c in ('div_proc', 'ex_date'))
+            if 'ex_date' not in df.columns:
+                return None
+            if 'div_proc' in df.columns:
+                df = df[df['div_proc'] == '实施']
+            ex = df['ex_date']
+            if ex.empty:
+                return 0
+            num = pd.to_numeric(ex, errors='coerce')                       # 20240607 / 20240607.0
+            txt = pd.to_numeric(ex.astype(str).str.replace('-', '', regex=False).str.strip(), errors='coerce')
+            ex_int = num.where(num.notna(), txt)
+            return int(((ex_int >= s) & (ex_int <= e)).sum())
+        df = pd.read_csv(path)
+        col = 'action_date' if 'action_date' in df.columns else ('date' if 'date' in df.columns else None)
+        if col is None:
+            return None
+        d = pd.to_datetime(df[col], errors='coerce').dt.strftime('%Y%m%d')
+        return int(((d >= str(s)) & (d <= str(e))).sum())
+    except Exception:
+        return None
+
+
+def _has_bars_before_start(market_data_dir, market, frequency, start_date, sample=20):
+    """回测起点之前有没有前序行情（只看文件口径的三种布局）。
+
+    日线收盘守卫（有意的防未来设计）下，首个交易日只能用到「前一根 bar」：起点就是行情第一天时没有前一根、不会成交。
+    返回 True（有）/ False（没有）/ None（看不出来：行情目录不在、或起点当年一只标的的行情文件都没有）。
+    """
+    s = str(start_date)[:10]
+    try:
+        sy = int(s[:4])
+    except ValueError:
+        return None
+    cb = os.path.join(str(market_data_dir), 'kline', 'codebased', str(market), str(frequency))
+    tb = os.path.join(str(market_data_dir), 'kline', 'timebased', str(market), str(frequency))
+    if not (os.path.isdir(cb) or os.path.isdir(tb)):
+        return None
+    # 1) 上一年整年的数据在（年份目录 / 年分片 parquet / timebased 年目录）→ 起点前一定有行情
+    prev = os.path.join(cb, str(sy - 1))
+    if os.path.isdir(prev) and any(f.endswith(('.csv', '.parquet')) for f in os.listdir(prev)):
+        return True
+    if os.path.exists(os.path.join(cb, f'{sy - 1}.parquet')) or os.path.isdir(os.path.join(tb, str(sy - 1))):
+        return True
+    # 2) 起点当年：抽样若干标的的年份 CSV，看最早一根 bar 是否早于起点（列序 time,code,open,…，无表头）
+    yd = os.path.join(cb, str(sy))
+    files = sorted(f for f in os.listdir(yd) if f.endswith('.csv')) if os.path.isdir(yd) else []
+    if files:
+        step = max(1, len(files) // sample)
+        earliest = []
+        for fn in files[::step][:sample]:
+            try:
+                with open(os.path.join(yd, fn)) as fh:
+                    for _ in range(3):
+                        p = fh.readline().split(',')
+                        d = str(p[0])[:10]
+                        if len(d) == 10 and d[4] == '-' and d[:4].isdigit():
+                            earliest.append(d)
+                            break
+            except Exception:
+                continue
+        if earliest:
+            return min(earliest) < s
+    # 3) 年分片 parquet：time 列最小值
+    pq = os.path.join(cb, f'{sy}.parquet')
+    if os.path.exists(pq):
+        try:
+            t = pd.read_parquet(pq, columns=['time'])
+            return bool(len(t)) and (str(t['time'].min())[:10] < s)
+        except Exception:
+            return None
+    # 4) timebased：{年}/{月}/{日}/ 目录名（月、日各取两位数字，与起点的月日比较）
+    ty = os.path.join(tb, str(sy))
+    if os.path.isdir(ty):
+        first_md = None
+        for m in sorted(os.listdir(ty)):
+            md = os.path.join(ty, m)
+            if not os.path.isdir(md) or not str(m)[-2:].isdigit():
+                continue
+            for d in sorted(os.listdir(md)):
+                if os.path.isdir(os.path.join(md, d)) and str(d)[-2:].isdigit():
+                    v = int(str(m)[-2:]) * 100 + int(str(d)[-2:])
+                    first_md = v if first_md is None else min(first_md, v)
+        if first_md is None:
+            return None
+        return first_md < int(s[5:7] + s[8:10])
+    return None
+
+
 # ========== 性能优化工具类 ==========
 
 class TimeFormatter:
@@ -427,11 +538,13 @@ class BacktestEngine:
           1. universe 覆盖率：codebased 有数据的标的数 / universe
           2. OHLC 合理性：抽样 high>=low>0、close>0、无空值
           3. adj_factor 对齐(cn_stock/cn_fund)：复权因子表存在且非空
-          4. corporate_actions 非空(cn_stock)：跨度>60交易日时应有分红送股记录
+          4. 分红送股(cn_stock)：文件在不在；在的话区间内有没有除权除息记录（【v24 OSS-16】原来只查区间中点那一天）
+          5. 回测起点之前有没有前序行情（【v24 OSS-20】：没有的话首个交易日不成交）
         任何异常只 Log.logger.warning；预校验自身出错也被吞掉，确保不影响回测。
         """
         import os as _os
         tag = "[数据预校验]"
+        self._precheck_reminders = []          # 回测结束时在绩效行后面再提一遍的事（如「没入账分红」）
         try:
             mdir = getattr(self.data_center, 'market_data_dir', None)
             if not mdir:
@@ -536,15 +649,40 @@ class BacktestEngine:
                 if not _os.path.exists(adj_file) or _os.path.getsize(adj_file) < 100:
                     risks.append(f"复权因子表缺失或为空：{adj_file} → 复权价不正确(除权日虚假跳变)")
 
-            # ---- 4. corporate_actions 非空(cn_stock, 跨度>60交易日) ----
-            if market == 'cn_stock' and calendar and len(calendar) > 60:
-                try:
-                    mid = calendar[len(calendar) // 2]
-                    ca = self.data_center.get_corporate_actions(mid, market)
-                    if ca is None or (hasattr(ca, '__len__') and len(ca) == 0):
-                        risks.append(f"corporate_actions 在 {mid.date()} 返回空 → 分红送股可能整体未加载，复权/成本基准将失真")
-                except Exception as e:
-                    risks.append(f"corporate_actions 查询异常：{e} → 分红数据可能不可用")
+            # ---- 4. 分红送股：文件在不在 + 区间内有没有除权除息（cn_stock） ----
+            # 【v24 OSS-16 2026-12-17】原来只拿区间中点那一天去查、查到空就告警：没有分红文件的项目与有文件的项目打的是
+            # 同一句「corporate_actions 在 <某日> 返回空」，用户看不出自己少算了分红（只拷三样参考文件复现文档数字时
+            # ma_cross 96.19% vs 80.78%）；有文件时中点那天恰好没有除权除息也会误报。现在直接看文件：不在 → 写明路径与
+            # 影响，并在回测结束的绩效行后面再提一遍；在 → 数区间内的除权除息记录，为 0 才提示。
+            if market == 'cn_stock':
+                ca_path, ca_kind = _corporate_action_file(mdir, market)
+                ref_dir = _os.path.join(mdir, 'reference', str(market))
+                if ca_path is None:
+                    risks.append(f"分红送股文件不存在（{ref_dir}/astock_finance_dividend.csv，或同目录的 {market}_corporate_actions.csv）"
+                                 f" → 回测不入账任何分红送股，持仓期间除息的收益会少算（照文档做数字对不上时先查这个）；"
+                                 f"补上文件后重跑，格式见 docs/数据格式.md")
+                    self._precheck_reminders.append(
+                        f"本次回测没有入账分红送股（项目里没有 {ref_dir}/astock_finance_dividend.csv）——"
+                        f"持仓期间除息的收益会少算；照文档复现数字对不上时，先补这个文件再重跑")
+                else:
+                    n_ca = _count_corporate_actions_in_range(ca_path, ca_kind, start_date, end_date)
+                    if n_ca is None:
+                        risks.append(f"分红送股文件读不出来：{ca_path} → 分红送股可能整体未加载")
+                    elif n_ca == 0 and calendar and len(calendar) > 60:
+                        risks.append(f"分红送股文件 {_os.path.basename(ca_path)} 里没有除权除息日落在 "
+                                     f"{str(start_date)[:10]}～{str(end_date)[:10]} 的记录 → 这段回测等于没有分红；核对文件覆盖的年份")
+
+            # ---- 5. 回测起点之前有没有前序行情（文件口径） ----
+            # 【v24 OSS-20 2026-12-17】日线收盘守卫（有意的防未来设计）下，首个交易日只能用到「前一根 bar」；
+            # 只拷了回测当年的行情时起点就是行情第一天、没有前一根 → 首日不成交（买入持有 22.27% vs 文档 22.75%）。
+            if _src == 'file' and calendar:
+                has_prev = _has_bars_before_start(mdir, market, frequency, start_date)
+                if has_prev is False:
+                    risks.append(f"回测起点 {str(start_date)[:10]} 之前没有任何 {market}/{frequency} 行情 → 首个交易日（{str(calendar[0])[:10]}）"
+                                 f"拿不到前一根 bar、不会成交；要首日成交请把前一年的行情也放进来（或把 start_time 往后挪一个交易日）")
+                    self._precheck_reminders.append(
+                        f"回测起点 {str(start_date)[:10]} 之前没有行情，首个交易日没有成交（日线收盘守卫要用到前一根 bar）——"
+                        f"要首日成交，把前一年的行情也放进 data/market/kline/")
 
             # ---- 输出 ----
             if risks:
@@ -552,7 +690,7 @@ class BacktestEngine:
                 for r in risks:
                     Log.logger.warning(f"{tag}   - {r}")
             else:
-                Log.logger.info(f"{tag} 通过：universe 覆盖/adj/corp_actions/OHLC 抽样均正常")
+                Log.logger.info(f"{tag} 通过：universe 覆盖/adj/分红送股/前序行情/OHLC 抽样均正常")
         except Exception as e:
             Log.logger.warning(f"{tag} 预校验自身异常(已忽略，不影响回测)：{e}")
 
@@ -2665,6 +2803,11 @@ class BacktestEngine:
                           f"期末权益 {daily_history[-1]['total_assets']:,.2f} {_unit}), 年化收益: {annual_return:.2%}, "
                           f"夏普比率: {_sharpe_disp:.2f}, 最大回撤: {max_drawdown:.2%}, "
                           f"盈利日占比: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}")
+            # 【v24 OSS-16 / OSS-20】预校验里「直接影响这次结果怎么读」的两件事，在绩效行后面再提一遍：
+            # 只拷三样参考文件时少算了分红（96.19% vs 80.78%）、只拷当年行情时首日没成交——预校验那几行 WARNING
+            # 在几千行日志的最上面，用户对着结果数字时早翻不到了。
+            for _note in (getattr(self, '_precheck_reminders', None) or []):
+                Log.logger.warning(f"回测提示 - {_note}")
 
             # ========== 计算基准收益率和超额收益 ==========
             self._calculate_benchmark_performance(daily_history, returns_array, trading_days)

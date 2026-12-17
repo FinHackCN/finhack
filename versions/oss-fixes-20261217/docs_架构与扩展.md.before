@@ -1,0 +1,146 @@
+# 架构与扩展
+
+本文讲一条 `finhack` 命令从敲下去到执行完是怎么走的，以及三个扩展点：加自己的命令模块、加数据源（采集器）、加外部回测引擎。读完你能知道：参数是怎么合并的、模块与「供给侧」是怎么找到的、为什么写错了会得到一句人话而不是 traceback、自己的东西该放在哪。
+
+- [1. 总览](#1-总览)
+- [2. 命令行入口与 Core](#2-命令行入口与-core)
+- [3. 配置：args.conf 与命令行参数](#3-配置argsconf-与命令行参数)
+- [4. 模块加载：ClassLoader、Loader 与业务类](#4-模块加载classloaderloader-与业务类)
+- [5. 运行时：runtime 包](#5-运行时runtime-包)
+- [6. 项目模板](#6-项目模板)
+- [7. 扩展点一：加自己的命令模块](#7-扩展点一加自己的命令模块)
+- [8. 扩展点二：加数据源](#8-扩展点二加数据源)
+- [9. 扩展点三：加外部回测引擎](#9-扩展点三加外部回测引擎)
+- [10. 函数式 API](#10-函数式-api)
+- [11. dashboard 与 server](#11-dashboard-与-server)
+
+## 1. 总览
+
+```text
+finhack {module} {action} key=value …
+   │
+   ▼
+finhack/core/command/finhack.py ── Core()（core/core.py）
+   │  load_help_text → generate_args → check_project → check_env
+   │  → refresh_runtime → append_args → generate_global → init_logger
+   ▼
+Core.load_module(module, vendor)
+   │  ClassLoader.get_module：项目 loader/ 优先，其次 finhack/core/loader/
+   ▼
+{Module}Loader(BaseLoader).__init__(args)
+   │  ClassLoader.get_module：项目 {module}/{vendor}/ 优先，其次 finhack/{module}/{vendor}/
+   │  取类 {Vendor}{Module}（如 BacktestTrader）→ klass(args)
+   ▼
+Core.do_action()：loader.<action> 或 klass.<action> → 退出码
+```
+
+原则：**项目优先、严格失败、写错了直说**——项目里有的模块覆盖框架的；模块 / 动作 / 供给侧不存在时列出可用项并退出码 2；用户侧原因的失败（缺数据 / 缺服务 / 配置不对 / 行情文件损坏）由库代码抛 `UserFacingError`，命令行原样打印消息、退出码 4、不出 traceback；其它异常照常带 traceback、退出码 1。
+
+## 2. 命令行入口与 Core
+
+- 入口：`finhack = finhack.core.command.finhack:main`（`setup.py`）。`python -m finhack.core.command.finhack` 等价。
+- `Core.__init__` 的顺序（`finhack/core/core.py`）：
+
+| 步骤 | 做什么 |
+|---|---|
+| `load_help_text()` | 读 `help.conf`（项目 → 模板），`finhack -h` 的全局帮助文本 |
+| `generate_args()` | 建 ArgumentParser：位置参数 `module action`，保留选项 `--vendor --project_path --section --log_level --background --version`；不带任何参数打印帮助（退出码 0）；带 `-h` 时按三层帮助渲染（`finhack -h` / `finhack <模块> -h` / `finhack <模块> <动作> -h`，后两层来自 `finhack/core/cli_spec.py`） |
+| `check_project()` | 处理 `project create`（复制模板；目标目录已存在时提示并退出码 1） |
+| `check_env()` | 先校验模块名：不在 `cli_spec` 登记表里、项目 `loader/` 下也没有对应加载器 → 列出内置模块与「你是不是想输入…」，退出码 2；再校验当前目录（或 `-p`）下有 `.proj` |
+| `refresh_runtime()` | 把 `constant.conf` / `global_var.conf` 的 `{BASE_DIR}` `{FRAMEWORK_DIR}` 替换成实际路径，生成 `data/cache/runtime/constant.py` 与 `global_var.py` |
+| `append_args()` | 合并配置：`args.conf` 的 `[global] → [module] → [module-vendor] → [module-vendor-action]` + 模块自己的 `{module}.conf`（`--section` 指定段）+ 命令行 `key=value` / `--key=value` / `--key value`（最高） |
+| `generate_global()` | `global_var.args / hash / pid` |
+| `init_logger()` | 控制台 + `data/logs/{module}/{vendor}/{action}.log` |
+
+- `--background`：fork 到后台，PID 落 `data/running/`；`finhack {module} stop` 按 PID 文件终止。
+- `build_namespace()`（纯函数）把「配置默认值 + 命令行覆盖」合成 argparse 命名空间；命令行显式给的键记在 `args._cmdline_args`，下游据此判断「这是命令行传参」。`--key value`（空格写法）只对 `cli_spec` 里登记过的参数名生效。调试参数解析：`FINHACK_CLI_DEBUG=1 finhack …`。
+- `do_action()` 在调用前做三件事：动作不存在 → 列出可用动作（含「你是不是想输入」），退出码 2；登记为必填的参数缺失 → 说清缺什么、三种写法、示例，退出码 2；加载器 import 失败 → 区分「供给侧不存在」（列内置供给侧，退出码 2）与「第三方依赖没装」（给 `pip install` 命令，退出码 2）。`run` 动作返回非 0 的整数才成为进程退出码；`UserFacingError` → 打印消息、退出码 4；读到过坏行情文件时结束前汇总一次。
+
+## 3. 配置：args.conf 与命令行参数
+
+```ini
+[global]                     # 对所有模块
+[trader]                     # 模块级
+[trader-qmt]                 # 模块 + vendor
+[trader-qmt-run]             # 模块 + vendor + action（最具体）
+```
+
+每个段就是这个模块「能配的全部参数」——模板 `args.conf` 的注释就是参数文档；测试 `tests/test_template_config_coverage.py` 守着「代码读的每个键模板都提到、模板启用的每个键都有代码在读」。命令行的值都是字符串（`'10'`），代码里自己转型；数值不要带引号 / 尾随逗号；取值不要加行内注释。
+
+策略（`trader`）额外有 `backtest.conf` / `trader.conf` 的「策略名段」（`[IndexPlus2] power=10 …`）——这是旧式 JQ 风格策略读参数的地方，新式类策略读 `config`（见 [回测与策略.md](回测与策略.md)）。
+
+## 4. 模块加载：ClassLoader、Loader 与业务类
+
+- `finhack/core/loader/class_loader.py::ClassLoader.get_module(name)`：按 `name` 找 Python 模块，**先项目后框架**；找不到抛 `ModuleNotFoundError`（`BaseLoader` 接住后按「供给侧不存在」给出人话提示）。
+- `finhack/core/loader/base_loader.py::BaseLoader`：`__init__` 里按 `{module}` / `{vendor}` 加载业务模块 `finhack/{module}/{vendor}/{vendor}_{module}.py`（或项目里的 `{module}/{vendor}/{vendor}_{module}.py`），取类 `{Vendor.capitalize()}{Module.capitalize()}` 并 `klass(args)` 实例化；`stop()` 按 PID 文件终止后台任务。
+- `Core.do_action()`：`loader.<action>()` 优先，否则 `klass.<action>()`。
+- 每个 Loader（如 `finhack/core/loader/collector_loader.py`）可以做动作级的前置 / 后置处理，例如 `collector fix` 失败时自己以退出码 3 结束、把采集器给出的中止原因带出来。
+- 「项目优先」同样适用于 dashboard 页面与静态资源（项目 `data/reports/dashboard.html` → 框架内置 `finhack/widgets/dashboard/dashboard.html`）。
+
+## 5. 运行时：runtime 包
+
+框架的常量（`DATA_DIR` `CONFIG_DIR` `FACTORS_DIR` `KLINE_DIR` `INDICATORS_DIR` …）与全局变量在**项目里生成**：`data/cache/runtime/constant.py`（来自 `constant.conf`）、`global_var.py`。所以：
+
+- 引擎模块都是 `from runtime.constant import *`——只能在项目目录下（或 `-p` 指定项目）import，项目外会 `No module named 'runtime'`；
+- 模板 `constant.conf` 定义的键必须覆盖代码 import 的每个名字（测试 `tests/test_v18_template_constants.py` 守着）；
+- `finhack check` / dashboard 的部分统计按这些路径找文件。
+
+## 6. 项目模板
+
+`finhack/widgets/templates/empty_project/`：`data/config/`（全部配置与清单）、`indicators/`（指标库，按市场 / 频率）、`strategies/{market}/`（三份示例策略）、`strategy/`（旧版实盘宿主的策略目录，带 `README.md`）、`loader/` 与 `testmodule/`（示例模块）、`trader/`（旧版宿主的项目级副本）、`auto/` `backtest/` `prompts/` `script/` 等旧式目录。`project create` 整个复制过去并替换 `{BASE_DIR}` `{FRAMEWORK_DIR}`（不拷 `__pycache__`）。改模板 = 改所有新项目的默认值；已有项目不受影响。
+
+## 7. 扩展点一：加自己的命令模块
+
+以模板自带的 `testmodule` 为例（`finhack testmodule run`）：
+
+1. 业务类 `{project}/testmodule/default/default_testmodule.py`：
+
+```python
+class DefaultTestmodule:                       # 类名 = Vendor 首字母大写 + Module 首字母大写
+    def __init__(self, args):                  # BaseLoader 按 klass(args) 实例化
+        self.args = args
+    def run(self):
+        print("testarg1 =", getattr(self.args, 'testarg1', None))   # 读 args.conf [testmodule] 或命令行 testarg1=…
+```
+
+2. Loader `{project}/loader/testmodule_loader.py`（可选，不加就用框架的 BaseLoader）：
+
+```python
+from finhack.core.loader.base_loader import BaseLoader
+class TestmoduleLoader(BaseLoader):
+    def run(self):                 # 动作级前后处理；self.args / self.klass 可用
+        self.klass.run()
+```
+
+3. 参数：`args.conf` 加一段 `[testmodule]`，`testarg1=…`。
+
+然后 `finhack testmodule run testarg1=hello`（`--vendor=default` 可省：默认 vendor 是 `default`；项目 `loader/` 下有 `<模块名>_loader.py`，模块名就能通过命令行的校验）。要放进框架里的话，同样的结构放到 `finhack/{module}/default/` 与 `finhack/core/loader/`，并在 `core.py`、`finhack/core/cli_spec.py` 的登记表与帮助文本里登记。
+
+## 8. 扩展点二：加数据源
+
+`{project}/collector/{vendor}/{vendor}_collector.py` 继承 `BaseCollector`，只管取数、调 `write_list / write_calendar / write_kline / write_adj`，单位换算与落盘由基类兜底；`finhack collector run --vendor={vendor}`。详见 [数据采集.md](数据采集.md#5-自己写适配器) 与 [数据源接入规范.md](数据源接入规范.md)。
+
+## 9. 扩展点三：加外部回测引擎
+
+`finhack/trader/{vendor}/{vendor}_trader.py`（项目里的 `trader/{vendor}/` 优先）里实现 `ITraderHost`（`finhack/trader/vendor_common/base.py`）：拿 `VendorContext`（市场 / 频率 / 区间 / 策略 / 现金 / 项目路径 / 费率滑点）、把 finhack 策略 API 面（`run_daily / get_quotes / get_klines / order_buy / order_sell / get_positions / get_account …`）映射到外部引擎、产出 `VendorResult`（orders / trades / equity / positions / summary 五表；`summary` 里的收益与回撤是百分数，dashboard 显示时统一成与 native 一致的小数口径）。对账器（`vendor_common.compare.py`）只消费 `VendorResult`，native 引擎经 `native_host.py` 也产出同构结果作为基线。已登记：backtrader / rqalpha / zipline-reloaded / veighna / nautilus / lean / freqtrade（需要各自 `pip install`，未逐一验证）；dashboard「多引擎对账」页逐笔委托 + 日权益对账（MATCH / KNOWN_DIFF / MISMATCH）。
+
+> 项目模板里 `trader/rqalpha/` 是 2023 年旧版宿主的项目级副本，按「项目优先」会遮蔽框架自带的新版 rqalpha 宿主——新项目里 `--vendor=rqalpha` 实际用的是旧版（读 `strategy/`）。要用新版，删掉项目里的 `trader/rqalpha/` 目录。
+
+## 10. 函数式 API
+
+dashboard 的「一键全流程」、训练页等走的是 `finhack/api/functional.py`——在项目目录下可以直接用 Python 调：
+
+```python
+from finhack.api import functional as F
+F.compute_factors(task_list='alpha101', market='cn_stock', start_date='20190101', end_date='20251231')
+F.analyze(factor_name='alpha101_047', start_date='20230101', end_date='20251231')
+F.train(['alpha101_001', 'alpha101_002'], start_date='20190101', valid_date='20220101', end_date='20231231')
+F.backtest(strategy='ml_topn', model_id='…', start_date='2024-01-02', end_date='2025-12-31')
+F.run_pipeline(steps=('factor', 'analyze', 'train', 'trader'))
+```
+
+它们本质上是「用 CLI 同一套参数在子进程里跑命令」，退出码与输出和命令行一致。
+
+## 11. dashboard 与 server
+
+`finhack server run` 起 Flask（`finhack/server/default/default_server.py`）+ 单页 dashboard（`finhack/widgets/dashboard/dashboard.html`，Vue + ECharts，静态资源本地化）。后端接口在 `finhack/server/default/api.py`（`/api/*`），长任务（算因子 / 训练 / 回测 / 采集）走 `tasks.py` 的任务管理（`/api/task/<id>` 轮询、可取消）。dashboard 是**进程内回测**——改了框架代码要重启 server 才生效；重启前先确认没有回测在跑，并在浏览器里核对 `/dashboard` 与 `/static/*` 能打开（200）。

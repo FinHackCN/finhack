@@ -5,8 +5,9 @@
 并存，没有任何说明；新用户不知道该往哪放、为什么有两个。修之后：模板 `strategy/README.md` 讲清两个目录各被谁读、
 策略写法有何不同，建项目后的提示也指过去；README 里提到的每个路径在模板里都得真实存在（防止说明与模板漂移）。
 
-旧宿主目录按决定保留（删掉会断还在用旧版宿主的项目）；模板 `trader/rqalpha` 这份旧副本会遮蔽框架自带的新版
-rqalpha 宿主一事记在台账 B176，这里只锁住「说明里写了这件事」。"""
+旧宿主目录按决定保留（删掉会断还在用旧版宿主的项目）。模板 `trader/rqalpha` 这份旧副本会遮蔽框架自带的新版
+rqalpha 宿主一事（B176）在 v24 已按用户决定处理：模板里的副本删掉，新项目的 `--vendor=rqalpha` 直接用框架自带的新版；
+这里锁住「说明改成了历史说明」（旧项目自带的副本仍然优先，删掉即可）。"""
 import os
 import re
 import subprocess
@@ -36,14 +37,17 @@ class TestTemplateReadme:
         missing = [p for p in sorted(paths) if not os.path.exists(os.path.join(TEMPLATE, p))]
         assert not missing, missing
 
-    def test_readme_states_that_project_copy_of_rqalpha_shadows_the_framework_one(self):
+    def test_readme_states_that_old_projects_may_still_carry_the_rqalpha_copy(self):
+        """v24（B176）：模板里的旧副本已删；说明改成历史说明——旧项目自带的副本仍然优先，删掉即可。"""
         text = _readme()
-        assert 'trader/rqalpha' in text and '项目里的副本优先' in text and '删掉项目里的 `trader/rqalpha/`' in text
+        assert 'trader/rqalpha' in text and '项目里的副本优先' in text
+        assert '删掉那个目录即可' in text and '--vendor=rqalpha' in text
 
     def test_legacy_host_dirs_are_kept(self):
-        """按决定保留：qmt / miniqmt / sim 框架里没有，删了这些 --vendor 就没了。"""
-        for d in ('trader/qmt', 'trader/miniqmt', 'trader/sim', 'trader/rqalpha', 'strategy', 'strategies/cn_stock'):
+        """按决定保留：qmt / miniqmt / sim 框架里没有，删了这些 --vendor 就没了；rqalpha 框架自带新版，模板副本已删（B176）。"""
+        for d in ('trader/qmt', 'trader/miniqmt', 'trader/sim', 'strategy', 'strategies/cn_stock'):
             assert os.path.isdir(os.path.join(TEMPLATE, d)), d
+        assert not os.path.exists(os.path.join(TEMPLATE, 'trader', 'rqalpha'))
 
 
 class TestProjectCreate:

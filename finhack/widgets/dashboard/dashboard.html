@@ -252,7 +252,7 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
       <table class="dt">
         <thead><tr><th class="!cursor-default">策略</th><th class="!cursor-default">市场</th><th class="!cursor-default text-right">收益</th><th class="!cursor-default text-right">夏普</th></tr></thead>
         <tbody>
-          <tr v-for="b in backtests.slice(0,7)" :key="b.instance_id" @click="menu='strategy_edit';showBacktest(b.instance_id)" class="cursor-pointer">
+          <tr v-for="b in backtests.slice(0,7)" :key="b.instance_id" @click="openBacktestReport(b.instance_id)" class="cursor-pointer">
             <td>{{b.strategy}}</td><td class="text-secondary">{{b.market}}</td>
             <td class="text-right tnum" :class="ret(b.total_return)>=0?'text-up':'text-down'">{{pct(ret(b.total_return))}}</td>
             <td class="text-right tnum text-secondary">{{fmt(b.sharpe,2)}}</td>
@@ -1233,7 +1233,7 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
           <th class="!cursor-default">区间</th>
         </tr></thead>
         <tbody>
-          <tr v-for="b in btPageFiltered" :key="b.instance_id" @click="showBacktest(b.instance_id);menu='strategy_edit'" class="cursor-pointer hover:bg-black/[0.02]" :style="btH.sel.has(b.instance_id)?'background:rgba(37,142,230,.06)':''">
+          <tr v-for="b in btPageFiltered" :key="b.instance_id" @click="openBacktestReport(b.instance_id)" class="cursor-pointer hover:bg-black/[0.02]" :style="btH.sel.has(b.instance_id)?'background:rgba(37,142,230,.06)':''">
             <td @click.stop><input type="checkbox" :checked="btH.sel.has(b.instance_id)" @change="btHToggle(b.instance_id)"></td>
             <td class="text-xs tnum text-muted whitespace-nowrap">{{String(b.create_time||'').slice(0,16)}}</td>
             <td class="font-medium text-accent-light">{{b.strategy}}</td>
@@ -3360,13 +3360,38 @@ async function runBacktest(){saveBtConf&&saveBtConf();
     else if(t.status==='error'){clearInterval(btPoll);btPoll=null;btRun.running=false;btRun.error=(t.error||'').slice(0,500);toast('回测失败','error');}
   },1500);
 }
-async function showBacktest(id){bt.selected=id;bt.page=1;const r=await api('backtest/'+id+'?page=1&size=50');if(r.error){toast(r.error,'error');return;}bt.report=r;
+async function showBacktest(id){bt.selected=id;bt.page=1;const r=await api('backtest/'+id+'?page=1&size=50');if(r.error){toast(r.error,'error');return false;}bt.report=r;
   // P0(A4)：报告↔代码错位可感知；P2：运行时点源码快照可回看（新回测才有，旧 pkl 为 null）
   btCodeSnap.content=r.strategy_code||null;btCodeSnap.show=false;
-  await nextTick();drawBT();}
+  await nextTick();drawBT();
+  return true;
+}
 const btCodeSnap=reactive({show:false,content:null});
 const btMismatch=computed(()=>!!(bt.report&&bt.report.strategy&&ed.name&&bt.report.strategy!==ed.name));
 function loadReportStrategy(){if(!bt.report?.strategy)return;ed.market=bt.report.market||ed.market;openStrategy(bt.report.strategy);toast('已加载报告对应策略 '+bt.report.strategy,'info');}
+// 【v24 B179 2026-12-17】从回测中心 / 首页回测列表 / 策略中心打开一份报告时，编辑器一侧跟着切到报告所属的策略。
+// 修前只调 showBacktest：报告是 ma_cross 的，编辑器标题与代码还停在上一个策略（默认 buyhold），只剩一条错位提示条 + 手动按钮。
+// 这里是「只读同步」：不清报告、不动回测区间 / 引擎、不退出模型回测模式；编辑器里有未保存的修改时不切（防丢改动）。
+async function syncEditorToReport(){
+  const s=bt.report&&bt.report.strategy;
+  if(!s)return false;
+  const mk=bt.report.market||ed.market;
+  if(ed.name===s&&ed.market===mk)return true;
+  if(edDirty.value){toast('编辑器里有未保存的修改，没有切换到报告策略 '+s+'（先保存，或点报告上方的「加载该策略代码」）','warning');return false;}
+  const r=await api(`strategy_file?market=${mk}&name=${s}`);
+  if(r.error||typeof r.content!=='string'){toast('报告策略 '+s+' 的源码没读到（'+(r.error||'无内容')+'）','warning');return false;}
+  if(ed.market!==mk){ed.market=mk;await loadStrategies();}
+  ed.name=s;ed.content=r.content;edDirty.value=false;
+  if(!(bt.showModel&&bt.model_id)){bt.strategy=s;bt.market=mk;}
+  await nextTick();initMonaco();_setEditorValue(r.content);
+  return true;
+}
+async function openBacktestReport(id){
+  menu.value='strategy_edit';
+  const ok=await showBacktest(id);
+  if(ok===false)return;
+  await syncEditorToReport();
+}
 async function pageTrades(p){if(p<1)return;const r=await api('backtest/'+bt.selected+`?page=${p}&size=${bt.report.size}`);if(!r.error){bt.report.trades=r.trades;bt.report.page=p;bt.page=p;}}
 function drawBT(){const r=bt.report,x=r.dates.length?r.dates:Array.from({length:r.nav.length},(_,i)=>i+1);
   chart(bt_nav.value,{legend:{top:0,data:['策略','基准','超额']},tooltip:{trigger:'axis'},grid:{left:55,right:20,top:30,bottom:30},xAxis:{type:'category',data:x,boundaryGap:false},yAxis:{type:'value',axisLabel:{formatter:v=>(v*100).toFixed(0)+'%'}},series:[
@@ -4033,7 +4058,7 @@ async function openNativeCompare(){
   const r=await api(`backtests?strategy=${encodeURIComponent(stg)}&market=${encodeURIComponent(pp.meta?.ctx?.market||'')}&page=1&size=5`);
   const items=(r&&r.items)||[];
   if(!items.length){toast('未找到 '+stg+' 的 native 回测——先在编辑器跑一次','info');return;}
-  showBacktest(items[0].instance_id);menu.value='strategy_edit';
+  await openBacktestReport(items[0].instance_id);
   toast('已打开 '+stg+' 最近 native 回测（'+String(items[0].create_time||'').slice(0,10)+'）','info');
 }
 const ppFilter=ref('');
@@ -4256,7 +4281,7 @@ const hubRunsFiltered=computed(()=>hub.engine?hubRuns.value.filter(r=>r.engine==
 const hubReconRuns=computed(()=>((hub.data?.paper)||[]).filter(p=>(p.recon_count||0)>0));
 function hubTime(r){if(!r.ts)return '-';const t=new Date(r.ts*1000);if(isNaN(t))return '-';const p=n=>String(n).padStart(2,'0');return p(t.getMonth()+1)+'-'+p(t.getDate())+' '+p(t.getHours())+':'+p(t.getMinutes());}
 function hubOpenRow(r){
-  if(r.kind==='native'){menu.value='strategy_edit';showBacktest(r.id);}
+  if(r.kind==='native'){openBacktestReport(r.id);}
   else if(r.kind==='vendor'){showVendorResult(r.prefix);}
   else{menu.value='paper';showPaperRun(r.run_id);}
 }
@@ -4420,7 +4445,7 @@ return{menu,nav,navGroups,markets,coverage,analysis,models,backtests,mining,stra
   logPanel,logViewEl,activeLogEntry,onLogScroll,toggleLogPanel,clearLogs,scrollLogView,startLogResize,
   fd,d_dist,d_decay,d_main,d_acf,d_corr,mainView,switchMain,showCutoffs,cutoffs,checks,checkGroups,evalChecks,yearSort,yearlyRows,corrLoading,corrLoaded,corrData,loadCorr,summaryCards,detailFactor,stage,setStage,osRatio,changeOsRatio,
   anFilter,anSort,anPage,filteredAnalysis,sortedAnalysis,
-  bt,bt_nav,bt_dd,btMetrics,runBacktest,showBacktest,pageTrades,btMismatch,btCodeSnap,loadReportStrategy,
+  bt,bt_nav,bt_dd,btMetrics,runBacktest,showBacktest,openBacktestReport,pageTrades,btMismatch,btCodeSnap,loadReportStrategy,
   richGroups,fmtMetric,btRun,liveMetrics,btTab,qsLoaded,loadQS,btLiveChart,bt_daily,
   ed,monaco,loadStrategies,openStrategy,newStrategy,saveStrategy,runFromEditor,edDirty,ver,openVersions,viewVersion,restoreVersion,cmpVersions,verCmpStat,
   stList,stFilter,stMarket,stFreq,stSort,stShowBase,stRows,stMarketOpts,sd,sdRows,edLoading,stMetaOf,btStatOf,loadStList,openStDetail,openStratDrawer,pickStrategy,navActive,

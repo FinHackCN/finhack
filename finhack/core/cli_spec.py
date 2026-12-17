@@ -157,6 +157,15 @@ MODULES = {
 ACTION_ONE_LINERS = {'run': '执行', 'stop': '停止任务', 'list': '列出', 'show': '查看', 'save': '导出', 'count': '统计',
                       'fix': '检测并修复', 'init': '初始化 / 入库'}
 
+# 【v24 B182 2026-12-17】已下线的旧动作：实现类上已经没有同名方法，命令行按「动作不存在」处理（退出码 2 + 列可用动作），
+# 这里再补一句「改成用什么」，免得用户对着可用动作列表猜。
+RETIRED_ACTIONS = {
+    'factor': {
+        'calc': '已由 factor run task_list=<清单名> 取代——把公式写进 data/config/factorlist/alphalist/<市场>/x<频率>/ 下的清单'
+                '（finhack factor run market=cn_stock task_list=alpha101）',
+    },
+}
+
 
 def module_names():
     return list(MODULES)

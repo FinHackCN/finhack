@@ -11,6 +11,54 @@
 
 ---
 
+## oss-fixes — 2026-12-17（快照于 `versions/oss-fixes-20261217/`）
+
+开源项目自检第二轮：把已登记未修的功能缺陷与文档缺口一并修掉（台账 B176、B179～B186；自检清单 OSS-01 / 02 / 03 / 15 / 16 / 20）。
+每项都配了「修前红 → 修后绿」的测试：`tests/test_v24_code_gaps.py`（19 例）+ `tests/test_v24_precheck_hints.py`（11 例），
+在上一版 8dfec75 上 30 例里 28 例红、只有 2 例「修前修后都应绿」的通过；修后 30 例全绿。
+三版本全量：3.12（dev + akshare）1458 passed / 2 skipped；只装 `.[dev]` 的 3.13 1378 passed / 8 skipped；3.11 1378 passed / 8 skipped（各比上一版多 30 例）。
+文档自检 0 FAIL / 0 WARN。
+
+**改了什么：**
+1. **B176 删除项目模板里的旧版 rqalpha 宿主副本**（`finhack/widgets/templates/empty_project/trader/rqalpha/` 三个文件）。
+   框架加载宿主时「项目里的文件优先」，这份 2023 年的老转接头（读 `strategy/`）一直遮蔽着框架自带的新版（读 `strategies/{市场}/`）——
+   新项目里 `finhack trader run --vendor=rqalpha` 实际跑的是老版、找不到 `strategies/` 里的策略。删掉后新项目直接用框架宿主；
+   在此之前建的项目自带的副本不受影响（仍优先，删掉即可）。README / docs 四处与模板 `strategy/README.md` 的说明改成历史说明。
+2. **B179 回测中心 / 首页回测列表 / 策略中心点开一份报告时，编辑器跟着切到报告所属的策略**（dashboard 新增
+   `openBacktestReport` / `syncEditorToReport`：只读同步——不清报告、不动回测区间与引擎、不退出模型回测模式；编辑器里有未保存的修改时不切并提示）。
+   原来报告是 ma_cross 的、编辑器标题与代码还停在上一个策略，只剩一条错位提示条和手动按钮。
+3. **B180 读一个不存在的 SQLite 采集库不再把它建出来**（`sqlite_adapter.py`）：库文件不在时读操作（SELECT / table_exists / column_exists）
+   直接按「没有」返回、不落任何盘；父目录改到真正连库时才建；写操作（采集入库 / 建表）照旧建库。
+   原来 `finhack check` 在没有采集库的项目里跑一遍，项目就「有」了一个 0 表的 `tushare.sqlite` 和 `-shm`。
+4. **B181 训练数据为空 → `UserFacingError`**（lightgbm 与 sklearn 两个训练器）：命令行打印「训练数据为空：…请依次检查…」、退出码 4、不出 traceback
+   （原来是 ValueError：一屏 traceback + 退出码 1）。README / 命令行参考的退出码表、常见问题、模型训练同步。
+5. **B182 `factor calc` 旧动作下线**：实现类上去掉这个方法，命令按「动作不存在」处理（退出码 2、列出可用动作），
+   并由 `cli_spec.RETIRED_ACTIONS` 补一句「已由 factor run task_list= 取代」（原来不给 `formula` 是裸 AttributeError）。
+6. **B183 `factor analys_all` 不再把 `open` / `close` / `*_hfq` / `returns` 这些基础字段和 `pred_<模型id>` 当因子分析**：
+   跳过并打一句「跳过 N 个非因子项」；要单独看用 `factor analys --factor=<名>`（原来价格水平类「因子」在榜单前排霸榜）。
+7. **OSS-16 / OSS-20 回测预检提示**（`backtest_engine.py::_precheck_data`）：
+   - 分红送股：原来只拿区间中点那一天去查、查到空就告警——没有分红文件的项目与有文件的项目打同一句「corporate_actions 在 … 返回空」。
+     现在直接看文件：不在 → 写明路径与影响；在 → 数区间内的除权除息记录，为 0 才提示（有事件不误报）。
+   - 回测起点之前没有前序行情 → 提示「首个交易日拿不到前一根 bar、不会成交」（日线收盘守卫是有意的防未来设计，不改撮合）。
+   - 这两件事在回测结束的绩效行后面再提一遍（`回测提示 - …`）：预校验那几行在几千行日志的最上面，用户对着结果数字时早翻不到了。
+   仍是 warning 模式，不阻断回测；演示项目 ma_cross 80.7818% / 516 不变。
+8. **文档补缺**：
+   - 快速开始 §0：三条数据来源不再说「后面完全一样」——分红送股文件（`astock_finance_dividend.csv`，回测入账分红只认它；akshare 免费源没有这一步）
+     与「已有行情文件这条路跑模拟盘前先 `finhack kline cache`」两件事单列；§7 / §9 / 模拟盘与实盘 / 数据格式 §1.5 同步；
+     §3 把 `open_0 / close_0` 从 `factor init` 的产物里拿掉（它们是第 4 步 `factor run` 算的）；§4 / §6 的示例换成真实输出；§6 加「回测起点之前要有行情」。
+   - 回测与策略 / 常见问题 / Web界面 / 因子 / 命令行参考 / 模型训练：B179～B183 与预检提示的行为说明同步。
+
+**怎么判定 / 验证**：
+- 新增测试在上一版上红、本版上绿（数字见上）；相邻套件（v20 策略目录 / v19 命令行 / v18 策略中心单位与体检 / v18b / v18 因子分析日期）全绿。
+- dashboard 内联脚本 `node --check` 通过；B179 的五个行为用例用 node 直接执行页面里的真实函数。
+- 全新环境按新版快速开始走 1～8 步（不加文档以外的补救）：ma_cross 80.7818% / 516、ml_topn 1.3194% / 774、买入持有 22.7525%、模拟盘 -12.5407%，
+  与文档逐字相同（逐步的命令 / 退出码 / 日志留在交付报告里，不入库）。
+- `finhack check` 之后项目里没有 `tushare.sqlite`；`factor calc` 退出码 2；只拷当年行情 + 无分红文件的项目回测日志里出现两条预检提示与绩效行后的「回测提示」。
+
+**回滚**：`cp versions/oss-fixes-20261217/<名字>.before <原路径>`（对应关系见快照目录的 README）；回滚 dashboard.html 后重启 `finhack server run`。
+
+---
+
 ## oss-hygiene — 2026-12-17（快照于 `versions/oss-hygiene-20261217/`）
 
 开源项目自检（第一轮复核 + 可安全修复项）。不改任何运行逻辑；三版本全量测试无失败（3.12 含 akshare / MySQL 用例 1428 passed / 2 skipped；

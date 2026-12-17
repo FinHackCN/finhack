@@ -1,0 +1,129 @@
+# 数据格式
+
+项目 `data/` 目录下每类文件放在哪、长什么样、谁在读。读完本文你能：把手上已有的行情按契约放进项目、看懂因子 / 模型 / 回测 / 模拟盘的产物位置、知道行情文件读不出来时框架怎么处理。数据库与缓存的配置见 [数据库与存储.md](数据库与存储.md)，各数据源的接入契约见 [数据源接入规范.md](数据源接入规范.md)。
+
+## 0. 目录一览
+
+```text
+data/
+├── config/          # 全部配置：args.conf、db.conf、ts.conf、core.conf、constant.conf，以及 factorlist/（公式 / 指标清单）
+├── market/          # 行情与参考数据
+│   ├── kline/       #   K 线：codebased/（按代码分年）、timebased/（按日）
+│   └── reference/   #   股票列表、交易日历、复权因子、财务表 …
+├── factors/         # 因子库（基础字段、公式因子、指标、pred_<model_id>）
+├── models/          # 模型文件
+├── preds/           # 预测值的另一份落盘（主要用因子库里的 pred_<model_id>）
+├── backtest/        # 回测结果 <instance_id>.pkl
+├── paper/           # 模拟盘 {run_id}/ 三张表
+├── reports/         # 体检报告、回测报告页等
+├── db/              # 采集库（默认 tushare.sqlite）
+├── cache/           # 缓存（含运行时生成的 runtime/）
+├── logs/            # 日志（按模块 / 供给侧 / 动作分文件）
+└── running/ quote/  # 旧式目录，当前流程基本不写
+```
+
+## 1. 行情（market/）
+
+### 1.1 K 线的两种摆放
+
+**Codebased（按代码分组）**——适合读单只股票的完整历史：
+
+```text
+market/kline/codebased/{market}/{freq}/
+├── {year}/{code}.csv        # 如 cn_stock/1d/2024/000001.SZ.csv
+└── {year}.parquet           # 整年分片（parquet 缓存，finhack kline cache 生成）
+```
+
+**Timebased（按日期分组）**——适合读某一天的全部股票，主要用于 1 分钟数据：
+
+```text
+market/kline/timebased/{market}/{freq}/{year}/{month}/{day}/
+├── {market}_kline_merged.csv       # 合并后的 K 线
+└── {market}_kline_{source}.csv     # 某个数据源的数据（如 iquant / juejin）
+```
+
+市场代码：`cn_stock`（A 股）、`cn_index`（指数）、`cn_fund`（场内基金）、`cn_cb`（可转债）、`cn_future`、`hk_stock`、`us_stock`、`global_fx`、`global_cryptospot` 等；频率 `1d` / `1m`。
+
+### 1.2 文件格式
+
+- **CSV**：**没有表头行**，列顺序固定 `time,code,open,high,low,close,volume,amount`；时间统一写成 `YYYY-MM-DD HH:MM:SS+08:00`（所有市场同一刻法）。一行示例：
+
+  ```text
+  2024-10-17 09:30:00+08:00,000537.SZ,8.91,8.99,8.91,8.94,275900.0,2467429.0
+  ```
+
+  自己读：`pd.read_csv(path, header=None, names=['time','code','open','high','low','close','volume','amount'])`。
+- **单位**：**A 股日线 volume 是「手」、amount 是「千元」；分钟线是「股 / 元」**。采集器写文件时自动换算；自己放文件喂错不会报错，只会算出错的结果。`factor init` 入库时统一换成「股 / 元」。
+- **复权**：文件里是不复权价，复权靠 `reference/{market}/{market}_adj.csv`（列 `code,date,adj_factor`，日期 YYYYMMDD）。复权只用因子的**比值**（后复权 ÷ 首日因子、前复权 ÷ 末日因子），基准可任选。
+
+### 1.3 引擎怎么读
+
+`finhack kline cache market=… freq=1d year=…` 把某年的 CSV 转成整年分片 `{year}.parquet`（不带 `market` / `freq` 时处理全部）。读取按优先级：
+
+1. **整年分片**：单年份查询且标的数 > 100——列式存储，批量读快；
+2. **Timebased**：1 分钟数据且标的数 > 50——按日期分区，少读文件；
+3. **Codebased CSV**：其余情况（日线、少量标的、跨年份）——按股票分区，适合读单只的历史。
+
+跨年份查询不读整年分片（避免一次读多个大文件）；空的年份文件、不存在的年份文件是常态（还没上市 / 没采到），照常跳过，不告警。
+
+### 1.4 行情文件读不出来时（损坏 / 权限 / 列数不对）
+
+行情文件**在、但读不出来**（文件损坏、没有读权限、列数不对、写到一半被掐断）不算「没有这段数据」。框架按项目 `data/config/core.conf` 的 `[kline] corrupt_policy` 处理，年份 CSV、整年分片、timebased 日文件三条读取路径都支持：
+
+| 取值 | 行为 | 退出码 |
+|---|---|---|
+| `error`（**默认**） | 报错中止，消息写明是哪个文件、怎么修（重新采集对应标的这段时间的行情，或从备份恢复）。年份 CSV 坏时先试从整年分片把这一年补回来（逐个核对），补上了照常跑、补不上才报错 | 4 |
+| `warn` | 带着缺口继续，每个坏文件记一条 ERROR；命令结束前汇总列出本次读到的坏文件（已补回 / 带着缺口 / 跳过各几个） | 0 |
+| `skip` | 静默跳过（2026-12-16 之前的行为） | 0 |
+
+```ini
+# data/config/core.conf
+[kline]
+corrupt_policy=error        # error / warn / skip；环境变量 FINHACK_KLINE_CORRUPT_POLICY 可临时覆盖
+```
+
+- 判定规则：文件里的行一行都解析不出时间。列数变多的坏文件 `read_csv` 不报错而是整体错位，列数变少则补 NaN，两种都按这个规则自己判。
+- 只有个别坏行（时间解析不出 / 没有收盘价，多半是最后一行写到一半被掐断）的文件**不算读不出来**：运行时丢弃这些行，并对每个文件告警一次（2026-12-16 之前这些 NaN 行会原样进入行情）。
+- **行为变化（2026-12-16 起）**：带着坏行情文件的项目，回测 / 因子计算从「无声地少一段」变成退出码 4；要旧行为把 `corrupt_policy` 设成 `skip`。
+
+### 1.5 参考数据（market/reference/）
+
+每个市场一个目录：`cn_stock_list.csv`（股票列表）、`cn_stock_calendar.csv`（交易日历）、`cn_stock_adj.csv`（复权因子：`code,date,adj_factor`），tushare 采集的还有 `astock_finance_*.csv`（分红 / 预告 / 快报 / 利润表 / 资产负债表 / 现金流 …）、`astock_price_daily_basic.csv` 等；`cn_index/`、`cn_fund/`、`cn_cb/`、`cn_future/` 各有自己的列表（与复权因子）。都是 UTF-8、逗号分隔的 CSV。`factor init` 按这里的股票列表取标的。
+
+## 2. 因子（factors/）
+
+**矩阵型因子**（主存储）：
+
+```text
+factors/matrix/{market}/{freq}/{年}/{代码}/{因子名}.pkl
+```
+
+每个 pkl 是一个 pandas Series（或单列 DataFrame），MultiIndex `(code, time)`，float64。基础字段（`open` / `close` / `*_hfq` / `returns` …）、公式因子（`alpha101_047`）、技术指标（`MA_5_0`、`BBANDS_20_0` …）、模型预测（`pred_<model_id>`）都在这里，`factor init` / `factor run` / `trainer run` 写，回测 / 训练 / 分析读。指标因子名里的 `_0` 表示原始价口径。
+
+`factors/` 下另有 `single_factors*/`、`code_factors/`、`date_factors/` 等目录——旧流程与中间产物（`*_tmp` 为临时目录），当前流程不依赖它们。
+
+因子组合的读取缓存：`data/cache/factors/{market}/{freq}/factors_{hash}.pkl`（文件名是因子组合与参数的哈希，变了就自动重算）。
+
+## 3. 模型与预测
+
+- 模型：`models/lgb_model_<model_id>.txt`——LightGBM 原生文本格式（树、参数、特征重要度），`<model_id>` 是训练参数的哈希。
+- 预测：入库为因子 `pred_<model_id>`（见上节），`preds/` 另有一份落盘。
+- 训练记录：MySQL 的框架库（`auto_train`、`train_runs` 等），不在文件里。
+
+## 4. 回测与模拟盘的产物
+
+- 回测：`backtest/<instance_id>.pkl`——日权益 `daily_history`、成交 `trades`、绩效 `performance`、策略源码等；`<instance_id>` 形如 `20261216_232239_2606855_cn_stock_ma_cross`（日期_时间_序号_市场_策略），日志最后一行「回测结果已保存: …」给出全路径，`finhack trader show --id=` 与 dashboard 的回测中心读它。
+- 模拟盘：`paper/{run_id}/` 下 `orders` / `fills` / `snapshots` 三张表（csv + parquet）与 `run_meta.json`；`{run_id}` 形如 `paper_<时间>_<市场>_<策略>_<频率>_<撮合模式>`。字段见 [模拟盘三张表schema.md](模拟盘三张表schema.md)。
+- 模拟盘与外部引擎的统一结果：项目根的 `backtest/<vendor>_results/`（如 `backtest/unitrader_results/`，VendorResult 五表），多引擎对账页用。
+
+## 5. 报告（reports/）
+
+- `check_report.{json,md,html}`：`finhack check` 的体检报告，dashboard 的数据管理页读它。
+- `index.html` 与 `static/`：旧式的回测报告页（Jinja2 渲染）；dashboard 是框架内置的单页（不在这里），回测报告在网页里看，或用 `finhack trader show`。
+- 项目自己的 `dashboard.html` 若放在这里会**优先于**框架内置的那份被加载（老项目才有）。
+
+## 6. 缓存与运行时（cache/）
+
+- `cache/runtime/constant.py`、`global_var.py`：框架在项目里生成的常量模块（来自 `constant.conf` / `global_var.conf`，`{BASE_DIR}` 等占位符已替换）——引擎模块都从这里 import 路径常量，所以只能在项目目录下 import 引擎模块。
+- `cache/factors/`：因子组合读取缓存（见第 2 节）；`cache/price/`、`cache/market/`、`cache/kv/` 等：行情 / 元数据的文件缓存；采集检查点在 `cache/checkpoints/`。
+- 缓存类型可选 Redis（`db.conf [redis]`），没有 Redis 时自动用文件缓存；想固定用文件缓存把 `core.conf [cache] type` 改成 `file`。

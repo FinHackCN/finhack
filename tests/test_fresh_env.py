@@ -477,16 +477,20 @@ class TestTrainerEmptyData:
         assert trainer.getLGBTrainData() == (None, None, None, None)    # 验证集为空同样不行
 
     def test_start_train_raises_with_hint(self, monkeypatch):
+        """【v24 B181】「训练数据为空」是缺前置数据、不是程序 bug：抛 UserFacingError（命令行退出码 4、不出 traceback），
+        消息不变（写清依次检查什么）。原来是 ValueError（traceback + 退出码 1）。"""
         import pandas as pd
+        from finhack.library.user_error import UserFacingError
         import finhack.trainer.recorder as rec
         lt, trainer = self._trainer(monkeypatch, pd.DataFrame(), pd.DataFrame())
         monkeypatch.setattr(lt.DB, 'select_to_df', lambda *a, **k: pd.DataFrame())
         for name in ('ensure_tables', 'finish_run', 'sync_model_row', 'code_version'):
             monkeypatch.setattr(rec, name, lambda *a, **k: 'run-1')
         monkeypatch.setattr(rec, 'new_run', lambda *a, **k: 'run-1')
-        with pytest.raises(ValueError, match=r"训练数据为空.*finhack factor init market=cn_stock freq=1d.*finhack factor run"):
+        with pytest.raises(UserFacingError, match=r"训练数据为空.*finhack factor init market=cn_stock freq=1d.*finhack factor run") as ei:
             trainer.start_train(market='cn_stock', freq='1d', start_date='20230101', valid_date='20230701',
                                 end_date='20240331')
+        assert ei.value.exit_code == 4 and not isinstance(ei.value, ValueError)
 
 
 # ---------------------------------------------------------------------------

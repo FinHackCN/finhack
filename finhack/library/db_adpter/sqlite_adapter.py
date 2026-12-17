@@ -42,18 +42,28 @@ class SQLiteAdapter(DbAdapter):
             self.retry_delay = float(config.get('retry_delay', 1.0))
             self.busy_timeout = int(config.get('busy_timeout', 30000))
         
-        # 非内存数据库需要检测路径
+        # 【v24 B180 2026-12-17】父目录不再在实例化时创建，改到「真正要连库」时（_ensure_parent_dir）:
+        # 实例化适配器本身不落盘；库文件不存在时读操作直接按「没有」返回（_db_file_missing）。
+    
+    def _ensure_parent_dir(self):
+        """真正要连库（读已存在的库 / 写入）之前才建父目录。"""
         if self.db_path not in (':memory:', ''):
-            abs_path = os.path.abspath(self.db_path)
-            parent_dir = os.path.dirname(abs_path)
-            
-            # 递归创建父目录（如果不存在）
+            parent_dir = os.path.dirname(os.path.abspath(self.db_path))
             if parent_dir:  # 避免空路径（如当前目录）
                 os.makedirs(parent_dir, exist_ok=True)
+    
+    def _db_file_missing(self) -> bool:
+        """库文件还不存在（内存库除外）。
+
+        【v24 B180 2026-12-17】读操作遇到这种情形直接按「没有」返回：原来一样去连，sqlite3.connect 会把库文件建出来、
+        PRAGMA journal_mode=WAL 再带上 -shm——`finhack check` 在没有采集库的项目里跑一遍，项目就「有」了一个 0 表的
+        tushare.sqlite。写操作（采集入库 / 建表）不受影响，照旧建库。"""
+        return self.db_path not in (':memory:', '') and not os.path.exists(self.db_path)
     
     def get_engine(self):
         """获取SQLAlchemy引擎，优化多线程支持和连接池配置"""
         try:
+            self._ensure_parent_dir()
             uri = f"sqlite:///{self.db_path}"
             return create_engine(
                 uri,
@@ -72,6 +82,7 @@ class SQLiteAdapter(DbAdapter):
     @dbMonitor
     def get_connection(self):
         """获取数据库连接，添加重试机制"""
+        self._ensure_parent_dir()
         retries = 0
         last_error = None
         
@@ -248,6 +259,8 @@ class SQLiteAdapter(DbAdapter):
         result_list = []
         # 【v19 R4】这条路径没挂 dbMonitor、异常在这里被咽掉：记下来，调用方用 last_db_error() 区分「出错」与「没有行」
         clear_db_error()
+        if self._db_file_missing():        # 【v24 B180】库文件不存在：按「没有行」返回，不去连（连了会把库建出来）
+            return []
         conn, cursor = self.get_connection()
         try:
             cursor.execute(sql)
@@ -268,6 +281,8 @@ class SQLiteAdapter(DbAdapter):
         # 预处理SQL，确保兼容SQLite语法
         sql = self._adapt_sql_for_sqlite(sql)
         
+        if self._db_file_missing():        # 【v24 B180】同 select_to_list
+            return pd.DataFrame()
         conn, cursor = self.get_connection()
         try:
             cursor.execute(sql)
@@ -630,6 +645,8 @@ class SQLiteAdapter(DbAdapter):
     
     def table_exists(self, table_name: str) -> bool:
         """检查表是否存在"""
+        if self._db_file_missing():        # 【v24 B180】库都还没有 = 表一定不存在
+            return False
         try:
             conn, cursor = self.get_connection()
             try:
@@ -716,6 +733,8 @@ class SQLiteAdapter(DbAdapter):
                 
     def column_exists(self, table: str, column: str) -> bool:
         """检查表中是否存在指定列"""
+        if self._db_file_missing():        # 【v24 B180】库都还没有 = 列一定不存在
+            return False
         try:
             conn, cursor = self.get_connection()
             try:
@@ -796,6 +815,8 @@ class SQLiteAdapter(DbAdapter):
 
     def get_database_info(self) -> dict:
         """获取数据库配置信息，用于调试和性能分析"""
+        if self._db_file_missing():        # 【v24 B180】没有库就没有配置可读
+            return {}
         try:
             conn, cursor = self.get_connection()
             info = {}

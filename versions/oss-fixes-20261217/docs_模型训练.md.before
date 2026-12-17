@@ -1,0 +1,100 @@
+# 模型训练
+
+`finhack trainer run` 用因子库里的因子当特征、未来收益当标签，训练一个 LightGBM（或 sklearn）模型，把**预测值**存成因子 `pred_<model_id>`——回测策略按因子取它来选股。训练记录进 MySQL 的框架库，dashboard 的模型管理页读它。读完本文你能：训练出一个模型、知道数据怎么切、产物在哪、怎么用它回测、出了问题看哪里。
+
+- [1. 一条命令](#1-一条命令)
+- [2. 数据怎么切](#2-数据怎么切)
+- [3. 参数](#3-参数)
+- [4. 产物](#4-产物)
+- [5. 评分与常见现象](#5-评分与常见现象)
+- [6. 用模型回测](#6-用模型回测)
+- [7. 批量与滚动训练](#7-批量与滚动训练)
+- [8. dashboard](#8-dashboard)
+
+## 1. 一条命令
+
+```bash
+finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
+    start_date=20190101 valid_date=20220101 end_date=20231231 loss=l2 device=cpu \
+    matrix_list=alpha101_001,alpha101_002,alpha101_003,alpha101_004,alpha101_005,alpha101_006,alpha101_007,alpha101_008,alpha101_009,alpha101_010
+```
+
+```text
+Saved model: …/data/models/lgb_model_<model_id>.txt
+pred 入库为因子: pred_<model_id> (48295 行)
+score(IC)=0.0103 (479 个交易日)
+```
+
+`<model_id>` 是按全部参数算的哈希（同参数重跑得到同一个 id）；日志里 `lgb_model_` 后面那一串就是，记下来，回测要用。同样的参数再跑一次会命中缓存直接跳过，要重训加 `replace=true`。
+
+前提：行情已经 `factor init` 成基础字段、特征因子已经 `factor run` 算出来；否则命令以一段 traceback 结束（退出码 1），异常消息里写了依次检查什么。训练器必须用 `--vendor` 指定（`lightgbm` / `sklearn`），不写会列出可用的并退出码 2。macOS 上缺系统库 libomp 时 `import lightgbm` 会失败，`brew install libomp`。
+
+## 2. 数据怎么切
+
+```text
+start_date          valid_date          end_date            end_date + 3 年
+   |–––– 训练 ––––––|––––– 验证 ––––––––|––––––– 预测 –––––––––––––––––––|
+```
+
+- 训练 `[start_date, valid_date)`、验证 `[valid_date, end_date)`（早停与评分用）、预测 `[end_date, end_date + 3 年)`。
+- **预测段要有因子才算得出来**：`factor init` / `factor run` 的 `end_date` 要覆盖到预测段终点（本例 20261231）。缺了会把训练期末的值一路填到底——日志会告警「ffill 将产生冻结预测」。
+- 只想要某个日期之前的预测，把 `end_date` 提前。
+- 标签：默认 `label=abs shift=5`——未来第 5 个交易日的收益（`(close[t+5] / open[t+1]) - 1` 口径，见 dashboard 的标签清单：`abs` 绝对收益、`rnd` 等）。
+- 特征：`matrix_list`（矩阵因子，逗号分隔，必填）+ 可选 `vector_list`；`codes=` 只用部分标的。
+
+## 3. 参数
+
+| 参数 | 含义 | 默认（args.conf [trainer]） |
+|---|---|---|
+| `matrix_list` | 特征因子（必填） | — |
+| `start_date` / `valid_date` / `end_date` | 三个切点 | 20160101 / 20220101 / 20230101 |
+| `label` / `shift` | 标签类型 / 天数 | abs / 5 |
+| `loss` | lightgbm 损失（l2 / mse …） | mse |
+| `device` | gpu / cpu（没有 GPU 的机器写 cpu） | gpu |
+| `replace` | 同参数已有缓存时跳过；`true` 重训 | False |
+| `param` | 覆盖 lightgbm 超参（JSON） | — |
+| `filter_name` | 样本过滤（如去掉停牌 / ST） | — |
+| `min_f` / `max_f` | 自动选特征时的数量范围 | 16 / 128 |
+| `process` | 并行进程数 | 1 |
+| `freq` / `market` | 因子库频率 / 市场 | 1d / cn_stock |
+
+## 4. 产物
+
+| 产物 | 位置 | 谁用 |
+|---|---|---|
+| 模型文件 | `data/models/lgb_model_<model_id>.txt` | 每日预测（dashboard「立即产出今日 pred」） |
+| 预测值 | 因子库里的 `pred_<model_id>`（`data/factors/matrix/cn_stock/1d/<年>/<代码>/pred_<model_id>.pkl`）；另有一份 `data/preds/` | 回测策略 `ml_topn`、因子分析、模型对比 |
+| 训练记录 | MySQL `auto_train`（参数、特征、IC 等）与 `train_runs / train_windows` | dashboard 模型管理、模型监控 |
+
+框架库或框架表不存在时会自动建（日志「框架库缺表 … 已自动建好」）；MySQL 连不上则命令明确报错并说明怎么办（不会静默回退到内存库）。只有入库这一步失败时（日志「auto_train 入库降级」），模型与预测照常落盘，模型管理页里则看不到这条记录。
+
+## 5. 评分与常见现象
+
+- `score(IC)=… (N 个交易日)`：每个交易日截面上的 Spearman IC 均值；**截面不足 10 只的交易日不计分**——两三只标的试跑会显示 `0 个交易日`，模型和预测都已经生成，换成几十只就有分数。
+- 0.01～0.05 的日频 IC 在 A 股是正常量级；演示项目 10 个 alpha 因子、100 只标的、2019～2023 训练 + 验证，是 0.0103（479 个交易日）。
+- `pred` 入库为因子后，可以在「因子分析」里当普通因子分析（IC / 分层），看预测值本身的质量。
+- 训练用的标的太少、预测段因子缺失、特征整列为 NaN，日志里都有明确告警。
+- macOS 上 `import lightgbm` 报 `Library not loaded: @rpath/libomp.dylib`：`brew install libomp`。
+
+## 6. 用模型回测
+
+```bash
+finhack trader run --vendor=backtest strategy=ml_topn model_id=<model_id> top_n=5 hold_days=5 \
+    start_time=2024-01-02 end_time=2025-12-31
+```
+
+`ml_topn` 每个交易日 09:35 取当天截面 `pred_<model_id>`，买预测值最高的 `top_n` 只、不在目标里的卖掉，每 `hold_days` 个交易日换仓。预测段覆盖到的日期都能跑；预测段之外的日期没有预测值，策略什么都不做。策略源码见 `strategies/cn_stock/ml_topn.py`。演示项目里这条命令的结果是「总收益 1.3194% … 交易次数 774」——只用来证明链路通，不是一条值得抄的曲线。
+
+## 7. 批量与滚动训练
+
+- `finhack trainer auto --vendor=lightgbm`：按 `data/config/factorlist/trainlist/` 批量训练多组特征 / 参数。
+- dashboard「模型训练」页：**滚动 walk-forward**（在一段区间里按窗口滚动训练多次，每次只保留样本外预测）、**超参搜索**（给定范围随机 / 网格搜索）、**存模板**。
+- 「模型管理」页：**立即产出今日 pred**（对全部模型算当天的预测值，供模拟盘 / 实盘用）、**模型监控**（调度任务 `model_monitor`，每个交易日盘前自动评估全部模型最近的 IC）、对比最近 20 个按 IC 排序。
+
+## 8. dashboard
+
+![模型训练](assets/model-training.png)
+
+![模型管理](assets/model-management.png)
+
+每页的详细说明见 [Web界面.md](Web界面.md)。

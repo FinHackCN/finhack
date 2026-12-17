@@ -15,8 +15,10 @@
 
 ## 模板 `trader/` 下的旧宿主副本
 
-模板还带着 `trader/qmt`、`trader/miniqmt`、`trader/rqalpha`、`trader/sim` 四个旧版宿主的项目级副本。框架加载
-宿主时**项目里的副本优先于框架自带的同名实现**（这是给项目覆盖框架行为的口子）。其中 `qmt` / `miniqmt` / `sim`
-框架里没有，只能用项目副本；而 `rqalpha` 框架自带了新版（读 `strategies/{市场}/`），会被项目里的旧副本挡在后面——
-所以在新项目里 `finhack trader run --vendor=rqalpha` 实际跑的是读 `strategy/` 的旧版。想用框架的新版，
-删掉项目里的 `trader/rqalpha/` 目录即可（不影响别的）。
+模板还带着 `trader/qmt`、`trader/miniqmt`、`trader/sim` 三个旧版宿主的项目级副本。框架加载宿主时**项目里的副本优先于
+框架自带的同名实现**（这是给项目覆盖框架行为的口子）。这三个框架里没有，只能用项目副本。
+
+rqalpha 不在其中：框架自带了新版宿主（读 `strategies/{市场}/`），`finhack trader run --vendor=rqalpha` 直接用它。
+2023 年的老版 rqalpha 转接头（读 `strategy/` 的那份）已经从模板里去掉；**在这之前建的项目**如果项目里还留着
+trader/rqalpha 目录，它仍会按「项目里的副本优先」挡住框架的新版（表现为找不到 `strategies/` 里的策略）——
+删掉那个目录即可（不影响别的）。

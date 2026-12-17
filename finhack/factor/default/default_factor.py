@@ -99,10 +99,28 @@ class DefaultFactor:
         factorAnalyzer.alphalens(factor_name=factor_name, market=market, freq=freq, code_list=stock300,
                                  start_date=start_date, end_date=end_date)
 
+    @staticmethod
+    def _is_not_factor(name):
+        """基础字段（open / close / *_hfq / returns …）与训练产出（pred_<模型id>）也躺在因子库目录里，但它们不是因子。"""
+        from finhack.factor.default.baseFields import FIELDS, HFQ_FIELDS
+        return name in FIELDS or name in HFQ_FIELDS or name.startswith('pred_')
+
     def analys_all(self):
         market = getattr(self.args, 'market', 'cn_stock')
         freq = getattr(self.args, 'freq', '1d')
         factor_list = factorManager.list_factors(market=market, freq=freq)
+        # 【v24 B183 2026-12-17】因子库目录里还有 factor init 写的基础字段（open / high / low / close / volume / amount /
+        # vwap / returns 与 *_hfq）和训练产出的 pred_<模型id>。原来它们也被逐个当成因子算 IC / IR——价格水平类「因子」
+        # 没有选股含义，却因为数值稳定在榜单前排霸榜。analys_all 跳过它们；要单独看用 factor analys --factor=<名>。
+        skip = {f for f in factor_list if self._is_not_factor(f)}
+        if skip:
+            shown = ', '.join(sorted(skip)[:12]) + ('…' if len(skip) > 12 else '')
+            print(f"analys_all 跳过 {len(skip)} 个非因子项（基础字段 / 预测值）：{shown}"
+                  f"——要单独分析它们用 finhack factor analys --factor=<名>")
+            factor_list = [f for f in factor_list if f not in skip]
+        if not factor_list:
+            print(f"因子库里没有可分析的因子（{market}/{freq}）：先 finhack factor run market={market} task_list=<清单名>")
+            return 0
         stock300 = self.args.stock300.split(',') if getattr(self.args, 'stock300', '') else []
         start_date, end_date = self._analys_dates()
         for factor in factor_list:
@@ -167,14 +185,9 @@ class DefaultFactor:
             factorMining.kimi(self.args.prompt, self.args.model, stock300,
                               market=market, freq=freq, start_date=start_date, end_date=end_date)
 
-    def calc(self):
-        formula = self.args.formula
-        print(formula)
-        market = getattr(self.args, 'market', 'cn_stock')
-        freq = getattr(self.args, 'freq', '1d')
-        df_alpha = alphaEngine.calc(formula=formula, name="alpha", market=market, freq=freq)
-        print(df_alpha)
-        factorAnalyzer.alphalens(factor_name='alpha', df=df_alpha, market=market, freq=freq)
+    # 【v24 B182 2026-12-17】旧动作 calc 已移除：它按 formula= 临时算一个因子、把整张表 print 出来再跑 alphalens，
+    # 不给 formula 时是裸 AttributeError（Namespace 没有 formula）。现在命令行按「动作不存在」处理——退出码 2、
+    # 列出可用动作，并由 cli_spec.RETIRED_ACTIONS 指明改用 finhack factor run task_list=<清单名>。
 
     def newlist(self):
         pass
