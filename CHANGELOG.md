@@ -11,6 +11,37 @@
 
 ---
 
+## docs-site — 2026-12-18（无快照：只新增文档站配置，不改运行逻辑）
+
+两件事：① GitHub wiki 从 2023-12 的老版同步到重写版；② 加 GitHub Pages 文档站。都不改任何一篇 `docs/` 文档的内容。
+
+**① wiki**：老版 wiki 是 2023-12 的 11 页（首页写着「bug 比较多，未经过测试，仅供学习使用」），与重写后的 `docs/` 17 篇完全脱节。
+现在 wiki = `docs/` 17 篇 + 目录页（Home）+ 侧边栏 + 页脚；11 个老页保留页名、内容改成一行跳转（旧链接不 404）；
+图片指向 main 分支的 `docs/assets/`；文档之间的相对 `.md` 链接转成 wiki 页链接。wiki 是独立仓库（`FinHackCN/finhack.wiki`），
+不随本仓库的提交走；`docs/` 以后有改动要重新同步一次。
+
+**② 文档站**：`mkdocs.yml`（material 主题、中文搜索、离线包，导航与 `docs/` 目录一致）+ `.github/workflows/pages.yml`
+（推送到 main 且改了 `docs/`、`mkdocs.yml` 或该工作流时触发：`mkdocs build --strict` → 产物自检 → 部署到
+<https://finhackcn.github.io/finhack/>）+ `requirements-docs.txt`（钉实测版本：mkdocs 1.6.1 / material 9.7.7 / pymdown-extensions 12.3）。
+四个 action 都钉到 40 位提交哈希；工作流权限只有 `contents: read` / `pages: write` / `id-token: write`。
+`docs/` 里 4 处指向仓库根文件的相对链接（`../CHANGELOG.md` 这种）改成 GitHub 绝对链接——mkdocs `--strict` 不认出目录的相对链接。
+README「文档」一节加入文档站与 wiki 两个入口。
+
+**一次性设置**：仓库 Settings → Pages → Build and deployment → Source 必须是「GitHub Actions」（2026-12-18 经 API 核对已是）；
+不是的话工作流会在 deploy 步报「Pages site not found」——那不是构建问题。
+
+**怎么判定 / 验证**：
+- 本地：`pip install -r requirements-docs.txt && python -m mkdocs build --strict --site-dir site` 通过；`tests/test_pages_site.py` 8 例守着
+  触发条件 / 钉哈希 / 最小权限 / 导航覆盖全部文档页 / README 有文档站入口。
+- 线上：推送后 Actions 里「Pages」工作流的 build 与 deploy 都成功；<https://finhackcn.github.io/finhack/> 返回 200，
+  `sitemap.xml` 列出的页面逐个 200，`search/search_index.json` 存在。
+- wiki：逐页打开无 404；页内链接都指向存在的 wiki 页；`docs/assets/` 的图片都能显示。
+
+**回滚**：文档站 = `git revert` 加它的提交（或删掉 `mkdocs.yml` / `.github/workflows/pages.yml` / `requirements-docs.txt` /
+`tests/test_pages_site.py`），站点会在下一次部署后变成 404；wiki = 在 wiki 仓库里 `git revert` 到 `161f494` 之前的提交。
+
+---
+
 ## deps-and-zipline — 2026-12-17（快照于 `versions/v27-deps-and-zipline-20261217/`）
 
 两件事一次提交：① typing-extensions 不再钉死、外部回测引擎进 extras（B191）；② 第 3 个外部引擎 zipline 宿主在按文档新建的项目里跑通（B189 / B190 的 zipline 部分、新登记 B193）。
