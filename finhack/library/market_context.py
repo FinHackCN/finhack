@@ -91,7 +91,12 @@ MARKET_CONFIG: Dict[str, dict] = {
         # commission）的唯一实际来源——adapter 规则表的 0.0 从未进扣费路径，原 5.0 使
         # 小额回测每笔被收 5 HKD 最低佣金。券商实有最低佣金时 CLI min_commission=
         # 显式覆盖（优先级最高）。一致性由 tests/test_fee_consistency.py 锁定。
-        'fees': _fees(close_tax=0.0013, open_commission=0.0003, close_commission=0.0003,
+        # 【F10b 2026-12-19】open/close_commission 万 3 → 千一：同样与 adapter 规则表对齐
+        # （HKStockMarketAdapter 默认 stock 0.001 / hk_trading_rules_versions「0.1%（千分之一）」）。
+        # 原万 3 是 A 股口径的占位值，港股回测每边少收 2/3 佣金。CLI 显式费率仍最高优先；
+        # 对赌测试 tests/test_fee_consistency.py::test_commission_rates_consistent_with_adapter_rules
+        # 遍历全市场锁两源一致。印花税 close_tax 仍按本表（0.0013；versioned 模式按历史税率）。
+        'fees': _fees(close_tax=0.0013, open_commission=0.001, close_commission=0.001,
                       min_commission=0.0, slip_value=0.001),
         't_plus': 0, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
@@ -110,7 +115,11 @@ MARKET_CONFIG: Dict[str, dict] = {
         # rules_versions 零佣金时代 min_commission=0.0）。原 5.0 使 us 回测买 1 股 AAPL
         # 单边被收 5 USD（万 3 应 0.06，高估 ~80 倍；F10 探针净盈亏 -5.72 实证）。
         # 券商实有最低佣金时 CLI min_commission= 显式覆盖。
-        'fees': _fees(close_tax=0.0, open_commission=0.0003, close_commission=0.0003,
+        # 【F10b 2026-12-19】open/close_commission 万 3 → 0：与 adapter 规则表对齐
+        # （USStockMarketAdapter 默认 stock/etf 0.0 / us_trading_rules_versions「零佣金」）。
+        # 原万 3 使零佣金时代的 us 回测凭空多付佣金。规则表里的 sec_fee /
+        # trading_activity_fee 属监管费，本表无对应字段、未带入（待另行立项）。
+        'fees': _fees(close_tax=0.0, open_commission=0.0, close_commission=0.0,
                       min_commission=0.0, slip_value=0.001),
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,

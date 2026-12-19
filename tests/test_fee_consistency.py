@@ -55,6 +55,31 @@ def test_min_commission_consistent_with_adapter_rules(market):
     assert cfg_min in set(rules.values())
 
 
+def _adapter_primary_commission_rates(market):
+    """adapter 规则表主产品（首项）的开/平佣金率 (open, close)。"""
+    from finhack.trader.backtest.markets import MARKET_ADAPTERS
+    commission = MARKET_ADAPTERS[market]()._get_default_config()['trading_rules']['commission']
+    primary = next(iter(commission.values()))
+    return primary['open_commission'], primary['close_commission']
+
+
+@pytest.mark.parametrize('market', _configured_markets())
+def test_commission_rates_consistent_with_adapter_rules(market):
+    """对赌（2026-12-19）：全市场 MARKET_CONFIG 开/平佣金率 == adapter 规则表主产品费率。
+
+    两源任一漂移即红——此前 hk（万 3 vs 千一）/ us（万 3 vs 零佣金）漂了无人知晓，
+    因为扣费只读 MARKET_CONFIG。cn_fund 主产品 stock_etf 万 3 与配置一致（货币 ETF
+    零佣金属产品级例外，不在此断言范围）。
+    """
+    from finhack.library.market_context import get_fees
+    fees = get_fees(market)
+    open_rate, close_rate = _adapter_primary_commission_rates(market)
+    assert fees['open_commission'] == open_rate, (
+        f'{market} 开仓佣金率双源漂移: MARKET_CONFIG={fees["open_commission"]} adapter={open_rate}')
+    assert fees['close_commission'] == close_rate, (
+        f'{market} 平仓佣金率双源漂移: MARKET_CONFIG={fees["close_commission"]} adapter={close_rate}')
+
+
 def _tc_after_market_defaults(market, cli=None):
     """走真实注入链：BacktestTrader._apply_market_defaults → TradeCenter。"""
     from finhack.trader.backtest.backtest_trader import BacktestTrader
@@ -66,8 +91,8 @@ def _tc_after_market_defaults(market, cli=None):
 
 
 @pytest.mark.parametrize('market,amount,symbol', [
-    ('us_stock', 200.0, 'AAPL'),          # 1 股 ~200 USD：万 3 = 0.06 USD
-    ('hk_stock', 16000.0, '00001.HK'),    # 100 股长和：万 3 = 4.8 HKD（< 旧最低 5）
+    ('us_stock', 200.0, 'AAPL'),          # 1 股 ~200 USD：零佣金 → 0（对齐 adapter 前 万 3 = 0.06）
+    ('hk_stock', 4000.0, '00001.HK'),     # 千一 = 4 HKD（< 旧最低 5；对齐 adapter 前 万 3 按 16000 HKD 计 4.8）
 ])
 def test_small_order_no_longer_hits_five_unit_minimum(market, amount, symbol):
     """F10 主断言：us/hk 小额订单佣金=费率×金额，不再被 5 元最低佣金兜底。"""
@@ -84,6 +109,21 @@ def test_us_one_share_buy_commission_below_ten_cents():
     from finhack.trader.backtest.models.enums import Side
     tc, _ = _tc_after_market_defaults('us_stock')
     assert tc._calculate_commission(200.0, Side.BUY, 'AAPL') < 0.1
+
+
+@pytest.mark.parametrize('market,amount,symbol,expected', [
+    ('us_stock', 200.0, 'AAPL', 0.0),          # 零佣金：1 股 200 USD → 0（对齐前万 3 = 0.06）
+    ('hk_stock', 16000.0, '00001.HK', 16.0),   # 千一：100 股长和 16000 HKD → 16 HKD（对齐前万 3 = 4.8）
+])
+def test_us_hk_commission_amount_follows_adapter_rate(market, amount, symbol, expected):
+    """对赌（数值侧）：走真实注入链的佣金金额恰为 adapter 费率×金额；CLI 显式费率仍最高优先。"""
+    from finhack.trader.backtest.models.enums import Side
+    tc, settings = _tc_after_market_defaults(market)
+    assert tc._calculate_commission(amount, Side.BUY, symbol) == pytest.approx(expected)
+    assert tc._calculate_commission(amount, Side.SELL, symbol) == pytest.approx(expected)
+    tc2, s2 = _tc_after_market_defaults(market, cli={'open_commission': 0.0003})
+    assert s2['open_commission'] == 0.0003
+    assert tc2._calculate_commission(amount, Side.BUY, symbol) == pytest.approx(amount * 0.0003)
 
 
 def test_cn_family_keeps_broker_minimum_commission():
