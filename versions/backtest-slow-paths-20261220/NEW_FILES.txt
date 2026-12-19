@@ -1,0 +1,6 @@
+finhack/library/parquet_filter.py
+tests/test_parquet_filter.py
+tests/test_klines_adjust_dispatch.py
+tests/test_parquet_cache_pushdown.py
+tests/test_preload_time_filter_pushdown.py
+tests/test_preload_config.py

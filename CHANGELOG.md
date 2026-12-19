@@ -11,6 +11,81 @@
 
 ---
 
+## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
+
+用户批准按 `artifacts/backtest-performance-optimization-plan.md`（tasks/08-11月04日-18-42）的 A→C→B 落地；
+落地时 F11（`c763c3c`）已把预加载的代码下推做掉，本批只补剩下的一半（时间范围）。
+
+**改了什么:**
+1. `DataInterface.get_klines` 的复权按标的数分派（`_apply_adjustment_auto`）：≥30 只走整表版 `_apply_adjustment_fast`，
+   少于 30 只仍走逐标的版（阈值与 `factor/default/baseFields.py` 一致）。
+2. 修 `_apply_adjustment_fast`：基准因子改在「还原行序之后」取（原来按时间排序后的行序取 anchor、按原行序取
+   当日因子，输入没按时间排序时两者错位）。
+3. 新增 `finhack/library/parquet_filter.py`：`build_kline_filter` / `time_scalar` / `KlinePushdownError`——把
+   「时间窗口 + 代码集合」做成 `pq.read_table(filters=…)`，时间标量按文件 time 列的时区 localize。
+4. `DataInterface._try_load_parquet_cache`（1m parquet 主路径 + 全空查询的兜底）带下推；带过滤的读取失败
+   退回整年读，整年读失败仍走 `kline_corrupt_policy`。
+5. `DataCenter`：新增 `_read_year_parquet`（取代 F11 的 `_preload_code_filter`），`_load_year_months` 与旧接口
+   `preload_monthly_data` 都下推「月份范围 + code in universe」（期货只下推时间范围）。
+6. 1m 预加载配置开关接通：`collect_preload_settings`（trader：命令行 > 配置文件，写进 `context['settings']`）、
+   `resolve_preload_options`（dict / 对象两种语境）、`ensure_monthly_data_loaded(extra_months=None)`
+   （显式 > 配置 > 默认 1）、引擎两处调用解析一次并把月数传下去、日志改说实际加载的月数。
+
+**为什么:** 三条慢路径让「默认策略开前复权的 1m 回测」与「全空 1m 查询」慢到不可用——
+- 前复权：逐标的版每只标的全表比较一次因子子表再 `update` 回写，O(标的数²)；500 只 × 90 天 47~49 秒（未复权 0.2 秒），
+  策略每天一次 = 每个交易日白等一分钟（整表版 12-12 就有了，但只有因子基础字段在用）。
+- parquet 兜底：整年 3.1 亿行全部物化后才在 pandas 侧过滤；20 个无行情代码的一次空查询 18~114 秒、峰值 38~41 GB，
+  最后返回 0 行（窗口落在周末/节假日同样触发）。
+- 1m 预加载：F11 只下推代码，500 只票仍要物化「这些票的整年数据」（≈2,800 万行）再按月过滤，单个年文件 17~117 秒。
+- 配置开关：引擎与 DataCenter 都写 `hasattr(context, 'data_config')`，而命令行路径的 context 是 dict——
+  配了 `preload_data: false` 照样预加载；日志写「额外预加载前 3 个月」，实际 1 个月。
+
+**行为变化:**
+- 价格数值不变：三条路径的返回值与修前逐位一致（见验证）。回测的成交 / 净值 / 绩效逐位一致。
+- `preload_data` / `preload_extra_months` 现在在命令行回测里生效：`finhack trader run … preload_data=false` 或
+  `preload_extra_months=0`（裸参数，也可写在 args.conf 的 `[trader-backtest]` / trader.conf）。默认（开启、
+  当前月 + 前 1 个月）= 此前实际行为。
+- 引擎日志「额外预加载前 3 个月」→「当前月 + 前 1 个月」（说的是实际月数）；预加载日志
+  「代码过滤下推: …」→「过滤下推: 起~止 universe N 只 → M 行」。
+- 读 parquet 时带过滤的读取失败 → 退回整年读并打 WARNING（不算「文件读不出来」）；整年读失败按
+  `corrupt_policy`（默认 error 抛 UserFacingError，与修前相同）。过滤条件造不出来（时区认不出、边界落在夏令时缺口）同样退回整读。
+- 多标的（≥30）的前/后复权 `get_klines` 改走整表版；整表版对带时区等对不上的输入仍自动退回逐标的版。
+
+**验证（本机，load 10~19，绝对值偏高、只看同负载下的相对值）:**
+- 真实整年文件（cn_stock 1m 2024.parquet，4.8 GB / 3.1 亿行），修前整读 vs 修后下推 **逐位一致**：
+  `_try_load_parquet_cache` 500 码 × 8 日窗口 924,000 行 × 8 列、5 码跨年 18,000 行；预加载 2024-01 月缓存
+  2,542,080 行 × 8 列。同负载：500 码窗口 121s → 72s、20 个无行情代码 114s → 0.6s、5 码跨年 225s → 22s、
+  预加载单月 136s → 21s；峰值内存 37~41 GB → 6 GB。
+- 前复权（真实数据）：500 只 × 90 天 front / back 与逐标的版逐位一致，47~49s → 1.0~1.9s；1m 子集（8 只 / 40 只，
+  输入未按时间排序）逐位一致。
+- 端到端 4 日 1m 探针（`finhack trader run --vendor=backtest market=cn_stock start_time=2024-01-02 end_time=2024-01-05
+  freq=1m strategy=simple_1m_strategy cash=1000000`）：**380s → 37s**，启动 135s → 18s，每天 54~57s → 3.6~4.2s，
+  峰值 8.5 GB → 6.7 GB；220 笔成交 / 4 天净值 / 7 项绩效与改前**逐位一致**；`preload_extra_months=0` 同样逐位一致（30s）。
+- tests：新增 71 例 + 更新 7 例（`test_parquet_filter` 19、`test_klines_adjust_dispatch` 9、
+  `test_parquet_cache_pushdown` 10、`test_preload_time_filter_pushdown` 7、`test_preload_config` 26；
+  F11 的 `test_preload_code_filter_pushdown` 7 例按新形状更新）。对赌用例修前红（分派 3 例、兜底下推 3 例、
+  时间下推 6 例）；整表版未排序输入 2 例「撤回修复 → 红 → 恢复 → 绿」验证过。
+  全量 pytest **1751 passed / 5 skipped**。
+
+**判定规则（回滚触发）:**
+- `pytest tests/test_parquet_filter.py tests/test_klines_adjust_dispatch.py tests/test_parquet_cache_pushdown.py
+  tests/test_preload_time_filter_pushdown.py tests/test_preload_config.py tests/test_preload_code_filter_pushdown.py`
+  （78 例）不是全绿。
+- 4 日 1m 探针（命令见上）超过 120 秒；或日志里不再出现 `[预加载] 过滤下推:`；或启动阶段出现
+  「过滤下推失败，退回整文件读取」/「过滤条件构造失败」（下推被拒 → 退回整读：结果仍对，性能回到修前）。
+- 任一回测里出现「应用复权（整表版）失败…改用逐标的版」且输入不带时区；或怀疑复权价不对——用
+  `DataInterface._apply_adjustment`（逐标的版，原算法仍在）对同一条查询对照。
+
+**登记（未带入，另行立项）:**
+- `preload_data=false` 的按需加载模式此前在命令行里从未真正跑过；首次实跑第 3 天起 8 笔卖单因
+  「不在市场数据中（可用标的只剩 2 只）」被跳过，结果与预加载模式不同（177 笔 vs 220 笔）——撮合行情在
+  按需加载下只覆盖部分持仓标的，是该模式的既有问题，与本批无关（本批三处改动的返回值均逐位一致）。
+- parquet 布局未动：行组横跨全年，时间条件在行组级裁不掉，几百只票的窗口查询仍要解码大半个文件
+  （下推后剩 ~4~70 秒，取决于负载）。再往下降要改布局（按月切分 / 按时间排序重写，见 M6-3 基准）。
+- `PRELOAD_CONFIG_GUIDE.md` 里的 YAML `data:` 段写法未改（文档比代码旧）；本批接通的是命令行 / args.conf 路径。
+
+---
+
 ## m3-11-collector-fix — 2026-12-19（用户裁决 14:42Z；快照于 `versions/m3-11-collector-fix-20261219/`）
 
 **改了什么:**
