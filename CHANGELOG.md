@@ -11,6 +11,57 @@
 
 ---
 
+## m3-11-collector-fix — 2026-12-19（用户裁决 14:42Z；快照于 `versions/m3-11-collector-fix-20261219/`）
+
+**改了什么:**
+1. `collector fix` 现在能按日期补「按交易日整批抓」的四张表：`tsAStockIndex.index_daily`（astock_index_daily）、
+   `tsFund.fund_daily`（fund_daily）、`tsCB.cb_daily`（cb_daily）、`tsFuntures.fut_daily`（futures_daily）各加可选参数
+   `target_date`（YYYYMMDD）。传了就只做这一天：取数 → 删库里这一天的旧数据（必须真的删掉）→ 写入 → 回读核对行数；
+   不传时增量采集路径一行没改。
+2. `tsSHelper` 新增两个静态方法：`fetchTradeDateData`（按 `trade_date=一天` 取一次；限流 / 其它异常最多重试 3 次、
+   每次 15 秒；当天额度用完 / 无接口权限不重试；不抛异常）与 `replaceTradeDateData`（上面的单日期写入流程）。
+3. `TushareCollector._fix_single_date_data` 改为按类属性 `SINGLE_DATE_METHODS` 判定（daily / daily_basic / index_daily /
+   fund_daily / cb_daily / fut_daily 走单日期模式），不再对后四个方法调「不带日期的原方法」。
+   `fix()` 里的市场→表→方法映射从函数内局部变量提为类属性 `FIX_DATA_MAPPINGS`（纯位置移动，内容未变），供守护测试逐表核对。
+4. 新增 `tests/test_collector_fix_by_date.py`（63 例）。
+
+**为什么:** 生产上 `astock_index_daily` 缺 7 个交易日（03-04~03-11、09-18），`finhack collector fix` 一个都没补上——
+`_fix_single_date_data` 原来只认 `daily` / `daily_basic` 支持 `target_date`，其余落到「不带日期调用原方法」的兜底，
+而这些方法是从全表最大日期往后抓的。临时库 + 假接口重放（`work/m3_11_fix/u1_replay_before.py`）：缺的一天没补上
+（fixed=[] / failed=[缺日]），接口被调 **19,984 次**，库里最新一天的行被删掉且没回来；修后同一场景只调 **1 次**、
+就是缺的那一天，其它日期一行没动。
+
+**行为变化:**
+- `collector fix` 遇到这四张表缺交易日：只动这一天，不再删最新交易日重抓。（原来：每重试一次就把最新日删掉重抓一遍，
+  7 个缺失日 × 3 次 = 21 遍；若重抓失败把表清空，下一轮还会从 2000-01-04 全量重扫。）
+- 数据源在指定日期没有数据、无视 `trade_date` 返回了别的日期、这一天旧数据删不掉、写入后行数与数据源不等 → 不写、返回 False。
+- 额度用完 / 无接口权限不再被 `@tsMonitor` 当「未知异常」重试 10 次（原路径会）；限流与其它异常的重试有上限。
+- `target_date=None`（默认）与 `collector run` 的增量采集路径：未改。
+
+**验证:** 新测试 63 例先红后绿——改任何代码前 31 failed / 32 passed；只提升映射后仍是 4 个新方法真红
+（`fixed_days == []`、最新日行数丢失）、`daily` / `daily_basic` 绿；改完全绿。相关的 4 个既有测试文件 75 passed。
+全量 pytest `tests/` **1635 passed / 5 skipped**（带 `-x` 的一次在 `test_oob_hardcoded_paths` 一条用例上停下：单跑 8 passed、
+不带 `-x` 的全量跑通过，顺序相关的偶发，与本批无关）。修后重放 `u1_replay_after.py`：fixed=[缺日]、接口 1 次。
+
+**判定规则（回滚触发）:**
+- `pytest tests/test_collector_fix_by_date.py -q` 不是全绿；或 `test_every_table_in_fix_is_repaired_by_date` 红（往 `fix()` 加了按日抓的表却没加单日期支持）。
+- 生产上 `collector fix` 的日志里再出现「不支持按日期修复，改为调用不带日期的原方法」且方法是上面四个之一。
+- 单日期修复的接口调用次数 > 修复的日期数（一个日期一次，除非发生了重试）。
+
+**同批数据操作（纯数据，无代码改动；备份在任务工作区 `work/repair/backup_m3-11_20261219/`）:**
+- timebased 空壳 4,638 个（cn_index 372 / cn_cb 345 / cn_fund 3,921；均为 1 行列错位、2026-03 批量写入）移到备份
+  `timebased_shells/`（保持相对路径，sha256 逐一核对），同目录 merged 未动；245 个日目录因此不再有 csv。
+- `codebased/cn_cb/1d/2010` 从 DB 重生成：20 个文件 2,819 行 == DB 完整键（原 5,126 行 = 2,563 键 ×2、少 256 键），
+  取值最大差 0，与 parquet 键集合相等。
+- `codebased/cn_future/1d/2026` 的 16 个 `.SHFE/.CFFEX` 外来命名陈旧文件（40 行列错位、07-18 写入；DB 里没有这些代码，
+  同合约的 `.CFX/.SHF` 文件本就每晚从 DB 导出）移到备份；余下 1,965 个文件 232,028 行 == DB 完整键。
+- 2026-09-12（周六）：`index_daily(trade_date=20260912)` 返回空，库里仍是 0 行（全表 2,769,616 未变）。
+- 每日体检：告警 3 → **0**，无新增；读取冒烟 12/12（并存的日读 merged 行数相等，原只有空壳的日读到 0 行不报错）。
+
+**ROLLBACK:** `cp versions/m3-11-collector-fix-20261219/*.before` 回对应原位（6 个文件，文件名里的 `_` 对应 `/`）
++ 删 `tests/test_collector_fix_by_date.py`。数据回滚：空壳与 16 个期货文件从备份目录按相对路径 `mv` 回
+`data/market/kline/` 对应位置；cn_cb/2010 用备份目录里的 `codebased_before.tar.gz` 解包覆盖。
+
 ## m3-10-data-fix — 2026-12-19（纯数据操作，无代码改动；用户裁决 12:20Z；备份在任务工作区，非本仓）
 
 M3 数据质量第 10 批：补 DB `astock_index_daily` 的洞，并把 timebased 2025-09-17 之后的日子与下游两层对齐。
