@@ -2311,7 +2311,7 @@ _SUPPLY_ROWS = [
          markets=['us_stock'], freq='1m', calendar='us_weekday', deadline='11:30'),
     dict(group='tl', src='bn', label='bn（crypto 1m）', task=None,
          markets=['global_cryptospot', 'global_cryptoswap'],
-         freq='1m', calendar='always', deadline='08:30',   # 2026-12-20: 采集器改北京 08:10 后跑(UTC 日 08:00 收盘)，原 00:30 运行/02:30 截止
+         freq='1m', calendar='always', deadline='09:30',   # 2026-12-20: 采集器改北京 08:10 后跑(UTC 日 08:00 收盘)；查重 300 次+下载上传后实测落盘 08:30~09:15，原 00:30 运行/02:30 截止
          note='外部推送'),
 ]
 
