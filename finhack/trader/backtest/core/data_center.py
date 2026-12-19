@@ -1209,6 +1209,20 @@ class DataCenter:
         logger.debug(f"[预加载] {year}年日线CSV完成，{total_cached}条记录，耗时{elapsed:.2f}秒")
         print(f"[预加载] ✓ {year}年日线CSV完成！{total_cached}条记录", flush=True)
 
+    @staticmethod
+    def _preload_code_filter(universe, market: str = None):
+        """预加载时下推给 Parquet 读取器的代码过滤条件；None = 不过滤（整读）。
+
+        codebased parquet 的 row group 横跨全年且 code 的 min/max 统计覆盖几乎整个代码空间
+        （cn_stock 1m 2024：4.5 GB / 332 组 / 3.1 亿行，按统计裁剪 331/332 组）——按 row group
+        裁不掉，但 Arrow 的过滤下推在扫描时只保留命中行：单标的实测 0.2s / 峰值 RSS 0.36 GB
+        （整读 30 GB+ 仍在涨）。期货不过滤（下方按 base code 匹配，精确串会误裁）。
+        """
+        if not universe or market == 'cn_future':
+            return None
+        # DNF：一个合取项（code in (...)）；去重排序便于比对与复用
+        return [[('code', 'in', sorted({str(c) for c in universe}))]]
+
     def _load_year_months(self, market: str, year: int, months_to_load: List[tuple],
                           universe: List[str], frequency: str):
         """加载指定年份的多个月份数据（只读取一次Parquet）- 优化版
@@ -1311,11 +1325,29 @@ class DataCenter:
             # 【优化3】使用多线程读取（暂不使用过滤条件下推，因为时间类型匹配复杂）
             # 注意：PyArrow的filters对带时区的时间戳支持有限，暂时回退到加载后过滤
             logger.debug(f"[预加载] 使用多线程读取Parquet")
-            table = pq.read_table(
-                parquet_file,
-                columns=required_columns,
-                use_threads=True  # 【优化】启用多线程
-            )
+            # 【F11 2026-12-19】代码过滤下推（见 _preload_code_filter）：此前整文件 read_table→
+            # to_pandas 后才在 pandas 侧过滤，v13a（cn_stock 1m 单标的 3 日窗口）实测 RSS 30 GB+
+            # 仍在涨。无 universe / 期货时与原路径逐字相同；pandas 侧过滤原样保留兜底。
+            code_filter = self._preload_code_filter(universe, market)
+            try:
+                table = pq.read_table(
+                    parquet_file,
+                    columns=required_columns,
+                    use_threads=True,  # 【优化】启用多线程
+                    filters=code_filter,
+                )
+            except Exception as read_err:
+                if code_filter is None:
+                    raise
+                # 过滤下推不被该文件支持（旧文件 / 类型问题）→ 退回整读，宁慢勿漏
+                logger.warning(f"[预加载] 过滤下推失败，退回整文件读取: {parquet_file}, {read_err}")
+                table = pq.read_table(
+                    parquet_file,
+                    columns=required_columns,
+                    use_threads=True,
+                )
+            if code_filter:
+                print(f"[预加载] 代码过滤下推: universe {len(universe)} 只 → {table.num_rows:,}行", flush=True)
             df = table.to_pandas()
             logger.debug(f"[预加载] {year}年Parquet原始数据: {len(df):,}行")
 
