@@ -1427,3 +1427,44 @@ selftest 四条均为 shift/delay/fwd 无 delta。
   label 域 delta/shift 负期对称放行且值正确（labels.py 'mv' 契约不变）。
 
 **结果（回填）:** KEEP——修复有效（红→绿）、零回归（数值 20/20 + 既有套件全绿）。
+
+## audit-v2-followup — 2026-12-19（快照于 `versions/audit-v2-followup-20261219/`）
+
+回测引擎审计 v2 的遗留项按用户裁决收口：P3 缩减分支、verify.sh 重锚、探针补部署、hk/us 佣金率口径；
+F9 平今/平昨拆分顺序保持现状（FIFO、平昨优先，与 API 默认 close_today=False 一致），不改。
+
+**改了什么:**
+- P3（`5a347d6`）：`_execute_trade_sync` 期货/合约「持仓不足缩减卖出量」分支的 fill_amount / tax 按实际成交量
+  重算——此前 trade.amount、order.filled_amount、avg_fill_price 按申请量虚高，trade.tax 与实扣 total_cost
+  口径不一致（现金结算走 trade.volume，不受影响）。tests/test_sell_reduce_recompute.py 3 例（修前 2 红）。
+- hk/us 佣金率向 adapter 规则表对齐（`534bc42`，F10b）：`MARKET_CONFIG` 的 hk open/close 万 3 → 千一
+  （HKStockMarketAdapter stock 0.001）、us 万 3 → 0（USStockMarketAdapter stock/etf 0.0）。原万 3 是
+  A 股口径的占位值。CLI 显式费率仍最高优先。
+- verify.sh ma_cross 基线重锚（`b820e30`）：-4.1541% / -41540.74 → **-4.1320% / -41320.32**（夏普 -1.51 /
+  最大回撤 -5.73% / 盈利日占比 31.25% / 20 笔）。
+- 探针补部署（demo_project 侧，不入仓）：v2b / v8 / v13a / v13b / v14 / v16 六个策略从
+  `tests/backtest_bugverify/strategies/` 原样复制到 `demo_project/strategies/`，`verify.sh full` 自 12-12 起
+  首次能全量执行。
+
+**重锚依据:** 实值自 d1f2334（B01b，2026-12-10）起即为 -4.1320%，12-12 与 12-19 在 HEAD 两次实测同值、
+跨 30+ 提交稳定 7 天；P3 修复前后去掉 `[性能]` 汇总行（该行输出顺序不定）后 446 行日志逐行相同。
+
+**为什么做:** 用户裁决（2026-12-19）：待裁决事项按建议办——重锚批准并要求记录依据；探针补部署批准；
+F9 顺序保持现状；佣金率口径对齐并补对赌测试。
+
+**基线（改前）:** pytest 全量 1557 passed / 5 skipped；us factor_rt_us 净盈亏 +4.12 USD、hk factor_rt_hk
++103.92 HKD；`verify.sh quick/full` 基线即红（ma_cross 锚过期 + 6 个探针未部署）。
+
+**KEEP 判定:** `tests/test_fee_consistency.py` 25/25——新增对赌两条：全市场「MARKET_CONFIG 开/平佣金率 ==
+adapter 规则表主产品费率」参数化 9 例 + 数值侧 2 例（us 200 USD → 0、hk 16000 HKD → 16，CLI 显式费率仍优先）；
+对齐前 4 红（hk/us 各两例）。探针：us +4.28 USD（+0.16 = 两边万 3 佣金）、hk +98.17 HKD（-5.75 = 千一与
+万 3 之差）；ma_cross -4.1320% 不变。`verify.sh full` 实跑：**新锚 ma_cross 命中**，v1/v2/v3/v4/v9/v8/v11a-d/
+v12/v13b/v14/v16/v18/v2b/v19/v19b/v20 锚点全过；两处红——①pytest 步 1 failed / 1571 passed，红的是
+`test_legacy_hosts_closeout.py`（同日另一批在途改动的未提交新测试，模板 args.conf 正在改，与本批无关）；
+②v13a（cn_stock 1m）：预加载把整年 parquet（`codebased/cn_stock/1m/2024.parquet`）全量读入
+（data_center.py「按年份批量加载」自 d875b54 起无过滤下推），单标的 3 日窗口吃到 30 GB+ 仍在涨、日志
+5 分钟不动，为保共享机器手动终止——待立项（按 code 做过滤下推 / row group 裁剪）。
+
+**未带入 / 另行立项:** adapter 规则表里的监管费（us sec_fee / trading_activity_fee、hk 交易费/征费/交收费）
+本表无对应字段；hk 印花税本表 0.0013 vs adapter 默认 0.001（versioned 模式按历史税率）；cn_cb / cn_index
+的 close_tax 两源不一致（本表 0.0 / adapter 0.001）。
