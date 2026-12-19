@@ -1468,3 +1468,54 @@ v12/v13b/v14/v16/v18/v2b/v19/v19b/v20 锚点全过；两处红——①pytest �
 **未带入 / 另行立项:** adapter 规则表里的监管费（us sec_fee / trading_activity_fee、hk 交易费/征费/交收费）
 本表无对应字段；hk 印花税本表 0.0013 vs adapter 默认 0.001（versioned 模式按历史税率）；cn_cb / cn_index
 的 close_tax 两源不一致（本表 0.0 / adapter 0.001）。
+
+## audit-v2-followup2 — 2026-12-20（快照于 `versions/audit-v2-followup2-20261220/`）
+
+用户裁决第二批落地：① v13a 整年预加载立项修；② 未带入的费种向 adapter 规则表对齐（us 监管费、hk 交易费/
+征费/交收费；印花税以规则表为单一真源），规则表本身没写的费种只登记、不自造。
+
+**改了什么:**
+- F11（`c763c3c`）：`DataCenter._load_year_months` 把 `code in universe` 下推给 Parquet 读取器
+  （`pq.read_table(filters=[[('code','in',…)]])`，扫描时只保留命中行）。此前整年全市场 parquet 全量
+  `read_table`→`to_pandas` 后才在 pandas 侧过滤；codebased parquet 的 row group 横跨全年、code 的
+  min/max 统计覆盖几乎整个代码空间（cn_stock 1m 2024：4.5 GB / 332 组 / 3.1 亿行，按统计裁剪命中
+  331/332 组）——按 row group 裁不掉。无 universe / 期货（按 base code 匹配）不过滤，与原路径逐字相同；
+  过滤下推被文件拒掉时退回整读。
+- F10c（`c32ee55`）：`MARKET_CONFIG` hk 印花税 close_tax 0.0013→**0.001**（规则表 stamp_tax_sell），
+  补双边交易费 0.00005 / 交易征费 0.000027 / 交收费 0.00002（封顶 200 HKD）；us 补卖出侧 SEC 费
+  0.0000131 / 交易活动费 0.000119。引擎 `TradeCenter._calculate_tax` = 印花税 + 新增
+  `_calculate_regulatory_fees`，口径同 HK/US CommissionCalculator（us 两项带 adapter 计算器的上下限
+  [0.01, 5.9565] / [0.0001, 5.95]——规则表未单列，登记在方法注释）。`_apply_market_defaults` 把新键注入
+  settings；未配置的市场监管费恒 0、费率字典逐键不变。
+
+**为什么做:** v13a 是 verify full 自 12-19 探针补部署后唯一还红的一处（预加载 30 GB+ 仍在涨、5 分钟日志
+不动，为保共享机器手动终止）；费种对齐是审计 v2「费率双源」的收尾——规则表是单一真源。
+
+**基线（改前）:** verify full ❌（pytest 外部在途 1 例 + v13a）；pytest 1571 passed；单标的 1m 预加载整读
+4.5 GB parquet；us factor_rt_us +4.28 USD、hk factor_rt_hk +98.17 HKD（F10b 后）。
+
+**KEEP 判定:**
+- F11：单标的过滤读实测 **0.2s / 峰值 RSS 0.36 GB / 57,840 行**；v13a 探针 **28s 跑完、RSS 峰值 ~5.5 GB、
+  `[VERIFY-v13a-visibility]` / `[VERIFY-v13a-schedule]` OK**。tests/test_preload_code_filter_pushdown.py 7 例
+  （对赌 4 例修前红 / 对照 3 例绿；突变——关掉过滤后对赌 4 红、对照 3 绿）。
+- F10c：tests/test_fee_consistency.py 25→**56**——对赌①印花税与监管费逐键等于规则表；②引擎「佣金+税费」
+  == adapter 自带计算器 total_fee（金额 100~1,000,000 × 买卖，覆盖下限/上限夹逼）+ hk 交收费封顶；对照：
+  cn_stock / cn_future / cn_fund / crypto 监管费恒 0。突变（换回修前形态）：对赌 21 红、其余 35 绿。
+- 探针：us factor_rt_us +4.28→**+4.24 USD**（卖出 SEC 费下限 0.01 + TAF）；hk factor_rt_hk
+  +98.17→**+98.62 HKD**（印花税降 0.0003 − 双边费 0.000194，按成交额）。
+- native↔bt 对账 A/B（us/hk 10 例，对照 12-12 基线）：9 例 verdict/branch 不变（MATCH 8、KNOWN_DIFF 1），
+  gap 随 native 侧新费小幅变动（如 top10_hk 2.19→1.27bp）；1 例 `factorrsius_us_1d` MATCH(2 笔)→
+  NO_TRADES(0/0)——在 F10c 之前的干净 worktree（c763c3c）上同样复现、两引擎同变，非本批引入，另行归因。
+- pytest 全量 **1673 passed / 5 skipped**；ma_cross -4.1320% / -41320.32 不变。
+- `verify.sh full`：**✅ ALL GREEN（exit 0；日志 /tmp/verify.v4hnCZ）**——pytest 1673 passed / 5 skipped +
+  全部探针锚点（含 v13a、12-19 补部署的 v2b/v8/v13b/v14/v16）+ 新锚 ma_cross。自 12-12 留档的
+  「verify quick/full 基线即红」以来首次全绿。
+
+**登记 / 未带入（不自造）:**
+- 规则表 hk `COMMISSION_VERSIONS` v2000 基线 `stamp_tax_sell=0.001` 与其注释「2021 年从 0.13% 下调」及
+  v20210801 增量「从 0.0013 降至 0.001」矛盾（2021-08-01 前应为 0.0013）——未改表；引擎 versioned 模式的
+  hk 历史税率暂仍走 `_calculate_tax` 里的时间表，待表基线修正后再切到「只读规则表」。
+- backtrader / zipline 外部宿主的佣金模型只带佣金 + 印花税，未带监管费——对账 gap 量级约
+  hk 双边 0.000097×金额、us 卖出 0.0000131×金额 + TAF。
+- adapter 的 us `trading_activity_fee` 在计算器里按成交额计（真实 FINRA TAF 按每股）——按规则表/计算器
+  现状带入，不改语义。
