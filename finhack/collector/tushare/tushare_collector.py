@@ -67,6 +67,57 @@ class TushareCollector:
         # 用于检测循环依赖：记录当前正在检查的依赖项
         self._checking_dependencies = set()
 
+    # fix() 的「市场 → 日历表 / 采集类 / 表→方法」映射。放在类上是为了让 tests/test_collector_fix_by_date.py
+    # 逐表核对：按交易日整批抓的方法都在 SINGLE_DATE_METHODS 里（新加一张表却没加单日期支持，测试先红）。
+    FIX_DATA_MAPPINGS = {
+        'cn_stock': {
+            'calendar': 'astock_trade_cal',
+            'collector_class': tsAStockPrice,
+            'table_method_mappings': {
+                'astock_price_daily': 'daily',
+                'astock_price_daily_basic': 'daily_basic'
+            }
+        },
+        'cn_fund': {
+            'calendar': 'astock_trade_cal',
+            'collector_class': tsFund,
+            'table_method_mappings': {
+                'fund_daily': 'fund_daily'
+            }
+        },
+        'cn_index': {
+            'calendar': 'astock_trade_cal',
+            'collector_class': tsAStockIndex,
+            'table_method_mappings': {
+                'astock_index_daily': 'index_daily'
+            }
+        },
+        'cn_cb': {
+            'calendar': 'astock_trade_cal',
+            'collector_class': tsCB,
+            'table_method_mappings': {
+                'cb_daily': 'cb_daily'
+            }
+        },
+        'cn_future': {
+            'calendar': 'futures_trade_cal',
+            'collector_class': tsFuntures,
+            'table_method_mappings': {
+                'futures_daily': 'fut_daily'
+            }
+        },
+        'fx_daily': {
+            'calendar': None,  # 外汇没有日历，每天都有数据
+            'collector_class': tsFX,
+            'table_method_mappings': {
+                'fx_daily': 'fx_daily'
+            }
+        }
+    }
+    # 【M3-11 2026-12-19】支持 target_date（只取这一天、不动别的日期）的采集方法。_fix_single_date_data 对它们
+    # 传 target_date；不在此列的方法才走「不带日期调用原方法」的兜底。
+    SINGLE_DATE_METHODS = frozenset(['daily', 'daily_basic', 'index_daily', 'fund_daily', 'cb_daily', 'fut_daily'])
+
 
     def check_dependency(self, table_name):
         """检查依赖表是否存在，如果不存在但是有创建该表的功能则尝试创建"""
@@ -1145,52 +1196,8 @@ class TushareCollector:
             self.abort_reason = ''
             self._fix_fail_streak = 0
             
-            # 定义数据映射关系
-            data_mappings = {
-                'cn_stock': {
-                    'calendar': 'astock_trade_cal',
-                    'collector_class': tsAStockPrice,
-                    'table_method_mappings': {
-                        'astock_price_daily': 'daily',
-                        'astock_price_daily_basic': 'daily_basic'
-                    }
-                },
-                'cn_fund': {
-                    'calendar': 'astock_trade_cal',
-                    'collector_class': tsFund,
-                    'table_method_mappings': {
-                        'fund_daily': 'fund_daily'
-                    }
-                },
-                'cn_index': {
-                    'calendar': 'astock_trade_cal',
-                    'collector_class': tsAStockIndex,
-                    'table_method_mappings': {
-                        'astock_index_daily': 'index_daily'
-                    }
-                },
-                'cn_cb': {
-                    'calendar': 'astock_trade_cal',
-                    'collector_class': tsCB,
-                    'table_method_mappings': {
-                        'cb_daily': 'cb_daily'
-                    }
-                },
-                'cn_future': {
-                    'calendar': 'futures_trade_cal',
-                    'collector_class': tsFuntures,
-                    'table_method_mappings': {
-                        'futures_daily': 'fut_daily'
-                    }
-                },
-                'fx_daily': {
-                    'calendar': None,  # 外汇没有日历，每天都有数据
-                    'collector_class': tsFX,
-                    'table_method_mappings': {
-                        'fx_daily': 'fx_daily'
-                    }
-                }
-            }
+            # 定义数据映射关系（字面量在类属性 FIX_DATA_MAPPINGS 上）
+            data_mappings = self.FIX_DATA_MAPPINGS
             
             # 获取日期范围 - 支持从参数中读取或使用默认的10年范围
             start_date, end_date = self._get_date_range()
@@ -1780,15 +1787,19 @@ class TushareCollector:
                         self._note_api_error(e)
                         return False
                 else:
-                    # 对于支持单日期修复的方法，使用新的target_date参数进行单日期修复
-                    if method_name in ['daily', 'daily_basic']:
-                        Log.logger.info(f"使用增强的{method_name}方法修复日期 {trade_date} 的数据")
+                    # 【M3-11 2026-12-19】按交易日整批抓的方法（daily / daily_basic / index_daily / fund_daily /
+                    # cb_daily / fut_daily）都走单日期模式：只取这一天、不动别的日期。
+                    # 原来只有 daily / daily_basic 走这里，其余落到下面的兜底——那等于把「从最新日往后」的增量采集
+                    # 跑一遍：最新交易日被删掉重抓，要补的那一天却补不到（astock_index_daily 缺 7 个交易日，
+                    # 7×3 次重试 = 最新日被删重抓 21 遍；若重抓失败把表清空，下一轮还会从 2000-01-04 全量重扫）。
+                    if method_name in self.SINGLE_DATE_METHODS:
+                        Log.logger.info(f"使用 {method_name} 的单日期模式修复日期 {trade_date} 的数据")
                         return method(self.pro, self.db, target_date=trade_date)
                     else:
-                        # 对于其他类型的数据，尝试调用原方法
-                        # 注意：大多数Tushare API无法获取历史特定日期的数据
-                        # 这里仅作为fallback，实际效果可能有限
-                        Log.logger.warning(f"方法 {method_name} 可能无法获取历史日期 {trade_date} 的数据，尝试调用...")
+                        # 对于其它类型的数据，尝试调用原方法
+                        # 注意：这是「不带日期」的全量 / 增量采集——补不到指定的历史日期，还会重采最新交易日的数据。
+                        # fix() 映射里的按日表已全部在 SINGLE_DATE_METHODS 中；新加方法请加单日期支持，不要依赖这条兜底。
+                        Log.logger.warning(f"方法 {method_name} 不支持按日期修复，改为调用不带日期的原方法（补不到 {trade_date}，且会重采最新数据）...")
                         return method(self.pro, self.db)
             else:
                 Log.logger.error(f"方法 {method_name} 不存在于类 {collector_class}")

@@ -224,7 +224,10 @@ class tsFund:
         tsSHelper.getDataWithLastDate(pro,'fund_portfolio','fund_portfolio',db,'ann_date')
     
     @tsMonitor
-    def fund_daily(pro,db):
+    def fund_daily(pro, db, target_date=None):
+        """场内基金日线。target_date（YYYYMMDD）= 只补这一天（collector fix 用），不动其它日期；见 tsSHelper.replaceTradeDateData。"""
+        if target_date is not None:
+            return tsSHelper.replaceTradeDateData(pro, 'fund_daily', 'fund_daily', db, target_date)
         tsSHelper.getDataWithLastDate(pro,'fund_daily','fund_daily',db)
     
     @tsMonitor

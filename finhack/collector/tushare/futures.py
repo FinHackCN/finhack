@@ -53,8 +53,11 @@ class tsFuntures:
         if not tsSHelper.replaceTable(table, db):
             return False
 
-    @tsMonitor    
-    def fut_daily(pro,db):
+    @tsMonitor
+    def fut_daily(pro, db, target_date=None):
+        """期货日线。target_date（YYYYMMDD）= 只补这一天（collector fix 用），不动其它日期；见 tsSHelper.replaceTradeDateData。"""
+        if target_date is not None:
+            return tsSHelper.replaceTradeDateData(pro, 'fut_daily', 'futures_daily', db, target_date)
         table='futures_daily'
         tsSHelper.getDataWithLastDate(pro,'fut_daily','futures_daily',db)
         

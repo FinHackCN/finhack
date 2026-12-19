@@ -1,0 +1,5 @@
+NEW_FILES（m3-11-collector-fix，2026-12-19）
+tests/test_collector_fix_by_date.py
+versions/m3-11-collector-fix-20261219/NEW_FILES.txt
+
+回滚：cp 本目录 6 个 *.before 回原位（文件名里的 _ 对应 /）+ 删上面的测试文件；详见 CHANGELOG.md 的 m3-11-collector-fix 条目

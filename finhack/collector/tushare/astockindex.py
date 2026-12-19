@@ -93,7 +93,7 @@ class tsAStockIndex:
                 continue
 
     @tsMonitor
-    def index_daily(pro, db):
+    def index_daily(pro, db, target_date=None):
         """指数日线 —— 按 trade_date 逐日抓(1次调用返回当天全部~8000个指数)。
 
         【效率优化】原实现按 ts_code × 日期 双重循环, 每行一次 API 调用, 8000指数×数千日=百万级
@@ -101,8 +101,13 @@ class tsAStockIndex:
         调用量从 (代码×日) 降到 (日), 全量回填 ~6300 个交易日按限速约十几分钟, 之后每天增量 1 次。
         500/min 是硬天花板, 并发无益, 故顺序抓贴着限速即可。
         注: 起点取全表最大交易日(增量)。若要给空代码补全历史, 把下方 start 改回 '20000104' 跑一次。
+
+        target_date（【M3-11 2026-12-19】，collector fix 补某一天用）: 只取这一天的全部指数, 删掉库里这一天的旧数据后
+        写入并回读核对行数, 其它日期一行不动; 返回 True=已写入 / False=没写(原因见日志)。不传时就是上面的增量模式。
         """
         table = "astock_index_daily"
+        if target_date is not None:
+            return tsSHelper.replaceTradeDateData(pro, 'index_daily', table, db, target_date)
         # 起点 = 全表最大交易日(增量续传); getLastDateAndDelete 会删掉当天以便完整重抓
         lastdate = tsSHelper.getLastDateAndDelete(table, 'trade_date', ts_code='', db=db)
         start = datetime.datetime.strptime(lastdate, "%Y%m%d")

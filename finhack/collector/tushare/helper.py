@@ -660,6 +660,91 @@ class tsSHelper:
         """
         return DB.delete_strictly(sql, db, what=what, retries=retries, wait_seconds=wait_seconds, sleep=sleep)
 
+    @staticmethod
+    def fetchTradeDateData(pro, api, day, retries=3, wait_seconds=15):
+        """按交易日取一次数据：pro.{api}(trade_date=day)。返回 (df, reason)，不抛异常。
+
+        给单日期修复（tsSHelper.replaceTradeDateData）用。为什么不让异常冒出去：采集方法挂着 @tsMonitor，
+        它把一切异常都当「未知异常」重试 10 次、每次等 15 秒；这里把「取数」自己的重试做完、有上限
+        （限流 / 其它异常各最多 retries 次），调用方拿到 (None, 原因) 再按自己的节奏决定重试还是停。
+
+        Returns:
+            (DataFrame, '')：取到了（可能是空表 = 那一天确实没数据）
+            (None, 原因)：没取到。当天额度用完 / 没有接口权限这类重试也无意义的，不重试直接返回
+        """
+        f = getattr(pro, api, None)
+        if f is None:
+            return None, f'数据源没有接口 {api}'
+        for attempt in range(retries + 1):
+            try:
+                return f(trade_date=day), ''
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if tsSHelper.is_permanent_error(e) or '每天最多访问' in msg or '每小时最多访问' in msg:
+                    Log.logger.warning(f"{api}: 重试也无意义，放弃取 {day} 的数据: {msg.split('。')[0][:80]}")
+                    return None, msg
+                if attempt >= retries:
+                    Log.logger.error(f"{api}: 取 {day} 的数据重试 {retries} 次仍失败: {msg[:120]}")
+                    return None, msg
+                Log.logger.warning(f"{api}: 取 {day} 的数据出错，等 {wait_seconds} 秒重试 ({attempt + 1}/{retries}): {msg[:120]}")
+                time.sleep(wait_seconds)
+        return None, 'unreachable'
+
+    @staticmethod
+    def replaceTradeDateData(pro, api, table, db, target_date):
+        """单日期修复：取 target_date 这一天的全部数据，删掉库里这一天的旧数据（必须真的删掉），写入，再回读核对行数。
+
+        只动这一天。不查全表最大日期、不删别的日子——对照 getDataWithLastDate / getLastDateAndDelete：那是
+        「从最新日往后」的增量采集，拿来补中间缺的某一天，只会把最新交易日删掉重抓，要补的那天补不到
+        （【M3-11 2026-12-19】astock_index_daily 缺 7 个交易日，collector fix 重试 7×3 次 = 最新日被删重抓 21 遍）。
+
+        Args:
+            pro: tushare 接口对象
+            api: 接口名（pro 上的方法名），按 trade_date=一天 返回当天全部代码
+            table: 库表名
+            db: 连接名
+            target_date: YYYYMMDD
+
+        Returns:
+            True：这一天已写入，且库里这一天的行数 == 数据源给的行数
+            False：没写。原因见日志——日期格式不对 / 数据源这一天没数据或取数失败 / 数据源返回了别的日期 /
+                  旧数据没删掉 / 写入后行数不等
+        """
+        try:
+            datetime.datetime.strptime(str(target_date), '%Y%m%d')
+        except (TypeError, ValueError):
+            # 日期会被拼进 DELETE / SELECT：不是合法的 YYYYMMDD 就什么都不做
+            Log.logger.error(f"{api}: 单日期修复的日期不对（要 YYYYMMDD）: {target_date!r}，{table} 没有改动")
+            return False
+        day = str(target_date)
+        df, _why = tsSHelper.fetchTradeDateData(pro, api, day)
+        if df is None:
+            return False
+        if df.empty:
+            Log.logger.warning(f"{api}: 数据源在 {day} 没有数据，{table} 这一天不写")
+            return False
+        if 'trade_date' in df.columns:
+            got = set(df['trade_date'].astype(str).str.replace('-', '', regex=False).str[:8])
+            if got != {day}:
+                # 数据源无视 trade_date 返回了别的日子：写进去就是「按 day 取数、落库却是别的日子」
+                Log.logger.error(f"{api}: 按 {day} 取数却返回了别的日期 {sorted(got)[:3]}，拒绝写入 {table}")
+                return False
+        if {'ts_code', 'trade_date'} <= set(df.columns):
+            df = df.drop_duplicates(subset=['ts_code', 'trade_date'], keep='first')
+        # 先删再写，幂等——删除没执行就不写（否则同一天两份；见 tsSHelper.deleteStrictly）
+        if not tsSHelper.deleteStrictly(f"DELETE FROM {table} WHERE trade_date='{day}'", db,
+                                        what=f"{api} 单日期修复 {day}"):
+            Log.logger.error(f"{api}: {table} {day} 的旧数据没删掉，这一天的数据不写入")
+            return False
+        DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+        got = DB.select_to_list(f"SELECT COUNT(*) AS c FROM {table} WHERE trade_date='{day}'", db)
+        n = int(got[0]['c']) if got else -1
+        if n != len(df):
+            Log.logger.error(f"{api}: {table} {day} 写入后行数不对（数据源 {len(df)} 行 / 库里 {n} 行），按失败处理")
+            return False
+        Log.logger.info(f"{api}: 单日期修复完成，{table} {day} 写入 {n} 行")
+        return True
+
 
     @staticmethod
     def reconcileByCode(pro, api, table, db, codes, since=None, apply=False, sleep=0.5, batch=500):

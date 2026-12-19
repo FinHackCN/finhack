@@ -25,7 +25,10 @@ class tsCB:
         tsSHelper.getDataAndReplace(pro,'cb_call','cb_call',db)
         
     @tsMonitor
-    def cb_daily(pro,db):
+    def cb_daily(pro, db, target_date=None):
+        """可转债日线。target_date（YYYYMMDD）= 只补这一天（collector fix 用），不动其它日期；见 tsSHelper.replaceTradeDateData。"""
+        if target_date is not None:
+            return tsSHelper.replaceTradeDateData(pro, 'cb_daily', 'cb_daily', db, target_date)
         tsSHelper.getDataWithLastDate(pro,'cb_daily','cb_daily',db)
    
    
