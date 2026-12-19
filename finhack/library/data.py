@@ -985,7 +985,14 @@ class DataInterface:
                     f"{year:04d}", f"{month:02d}", f"{dt.day:02d}",
                     f"{market}_kline_merged.csv"
                 )
-                file_path = file_path_freq if os.path.exists(file_path_freq) else file_path_merged
+                # 【M3-9 2026-12-19】merged 优先（与 data_center._resolve_tb_day_file / library.kline /
+                # convert_1m_to_1d 的约定一致）：merged 是各源去重合并后的权威文件。原实现「{freq} 命名
+                # 文件存在即优先」会被残缺的同名文件抢占——生产实证 cn_index 1d 2026-03-02 同目录里
+                # 既有 1 行列错位的 cn_index_kline_1d.csv（解析成 high=335454.3 / low=0.0），又有 233 行
+                # 正确的 merged，读到的是前者。merged 为空文件时仍回退到 {freq} 命名文件（保持旧行为）。
+                file_path = file_path_freq
+                if os.path.exists(file_path_merged) and os.path.getsize(file_path_merged) > 0:
+                    file_path = file_path_merged
 
                 if os.path.exists(file_path):
                     files_found += 1

@@ -1,0 +1,6 @@
+本批新增文件（回滚时删除即可）：
+tests/test_kline_cache_dropna.py
+tests/test_timebased_merged_precedence.py
+
+非本仓文件的改后留档（demo_project 不在任何 git 仓库下，这是它唯一的「改后」副本）：
+demo_project_scripts_build_codebased_parquet.py.at   -> /mnt/ssd2/finhack-dev/demo_project/scripts/build_codebased_parquet.py

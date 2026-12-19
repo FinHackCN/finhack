@@ -16,6 +16,9 @@ import finhack.library.log as Log
 from finhack.library.data import MarketConfig
 
 class DefaultKline:
+    # 【M3-9 2026-12-19】与 collector save 导 CSV 的 dropna(subset=...) 同一组列：这四列任一为空的行不进 parquet
+    OHLC_REQUIRED = ('open', 'high', 'low', 'close')
+
     def __init__(self, args):
         self.args = args
         self.project_path = BASE_DIR
@@ -259,7 +262,11 @@ class DefaultKline:
             
             else:
                 # 完整重建模式（包括从中断恢复）
-                self._create_parquet(source_dir, target_file, csv_files_to_process)
+                # 【M3-9 2026-12-19】_create_parquet 没产出文件（全部是不完整行 / 写入失败）时如实报「未处理」：
+                # 原实现不看返回值，照样走验证并 return True——「文件没生成但 rc=0」。
+                if not self._create_parquet(source_dir, target_file, csv_files_to_process):
+                    self.logger.warning(f"{year} 年没有生成 parquet（原因见上方日志），原有文件保持不变")
+                    return False # 表示未处理
                 
             # 处理成功后，删除恢复文件
             if os.path.exists(recovery_file):
@@ -341,6 +348,8 @@ class DefaultKline:
         # 【S1 修复 2026-12-11】重命名前校验的基准：本次成功读取的累计行数与 code 集合
         total_rows_written = 0
         expected_codes = set()
+        # 【M3-9】本次丢弃的 OHLC 不完整行数（与 collector save 的「丢弃 N 行无OHLC数据」日志对应）
+        total_dropped = 0
         
         try:
             for i in range(0, len(csv_files), batch_size):
@@ -374,6 +383,19 @@ class DefaultKline:
                     
                 # 合并批次数据
                 batch_df = pd.concat(dfs, ignore_index=True)
+
+                # 【M3-9 2026-12-19】与 collector save 导 CSV 的口径对齐：open/high/low/close 任一为空的行
+                # 不写进 parquet（tushare 对一批指数、无成交的期货合约只给 close；CSV 层导出时已丢，
+                # 这里不丢会让 parquet 层大面积是 NaN——cn_index 1d 2026 生产实证 77%）。
+                # 整批都是不完整行时直接跳过：writer 仍由第一个非空批次定 schema。
+                _rows_in = len(batch_df)
+                batch_df = batch_df.dropna(subset=list(self.OHLC_REQUIRED))
+                if len(batch_df) < _rows_in:
+                    total_dropped += _rows_in - len(batch_df)
+                if batch_df.empty:
+                    self.logger.info(f"本批 {len(batch_files)} 个文件没有一行 OHLC 完整，跳过（不完整行 {_rows_in}）")
+                    processed_files.extend(batch_processed_files)
+                    continue
                 
                 # 转换时间戳（utc=True：批内若跨冬夏令时切换日，字符串带不同偏移，
                 # 不加 utc 会解析成 object 列且抛 mixed time zones 警告）
@@ -419,9 +441,10 @@ class DefaultKline:
                 writer.write_table(table)
                 
                 # 【S1】累计本次成功处理的行数与 code 集合（重命名前校验基准）
+                # 【M3-9】code 集合按 dropna 之后实际写入的数据取（不再按 CSV 文件名）：整份都是
+                # 不完整行的 code 不进 parquet，校验基准与文件内容始终一致。
                 total_rows_written += len(batch_df)
-                for _csv in batch_processed_files:
-                    expected_codes.add(_csv[:-4] if _csv.endswith('.csv') else _csv)
+                expected_codes.update(batch_df['code'].unique().tolist())
                 
                 # 记录已处理的文件
                 processed_files.extend(batch_processed_files)
@@ -432,6 +455,14 @@ class DefaultKline:
             # 关闭writer
             if writer is not None:
                 writer.close()
+                # 【M3-9】丢弃汇总放在关闭 writer 之后：只有真正产出文件时才报
+                if total_dropped:
+                    self.logger.info(
+                        f"丢弃 {total_dropped} 行 OHLC 不完整的数据(只有 close / 无成交等)，写入 {total_rows_written} 行")
+            else:
+                self.logger.warning(
+                    f"没有一行数据可写入，不生成 {target_file}：读取成功 {len(processed_files)}/{len(csv_files)} 个 CSV，"
+                    f"其中 OHLC 不完整 {total_dropped} 行")
             
             # 验证临时文件
             if not os.path.exists(temp_target_file):
@@ -563,6 +594,11 @@ class DefaultKline:
         
         # 处理新文件
         self._create_parquet(source_dir, target_file + ".tmp", new_files)
+
+        # 【M3-9】新文件里没有一行 OHLC 完整时 _create_parquet 不产出临时文件——没有可追加的行
+        if not os.path.exists(target_file + ".tmp"):
+            self.logger.info(f"新增的 {len(new_files)} 个文件没有一行 OHLC 完整，无需追加")
+            return
         
         # 合并现有文件和临时文件
         # 【S1 修复 2026-12-11】原实现 pq.write_table 直接覆写 target_file——中途失败
@@ -577,6 +613,11 @@ class DefaultKline:
             
             # 合并表
             merged_table = pa.concat_tables([existing_table, temp_table])
+            # 【M3-9 2026-12-19】旧版本缓存里遗留的 OHLC 不完整行，合并时按同一口径一并清掉
+            _n0 = merged_table.num_rows
+            merged_table = merged_table.drop_null(subset=list(self.OHLC_REQUIRED))
+            if _n0 - merged_table.num_rows:
+                self.logger.info(f"合并时清掉 OHLC 不完整的数据 {_n0 - merged_table.num_rows} 行")
             
             # 写入合并后的临时文件，原子替换目标
             pq.write_table(

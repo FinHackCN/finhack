@@ -11,6 +11,68 @@
 
 ---
 
+## m3-9-fix — 2026-12-19（快照于 `versions/m3-9-fix-20261219/`；另含 demo_project 脚本 1 个与生产数据回补，均非本仓）
+
+M3 数据质量第 9 批：把「同一个市场 CSV 层干净、parquet 层大面积 NaN」的两条写入路径与 `collector save` 的口径对齐，
+并修掉 timebased 日文件的优先名 bug。
+
+**改了什么:**
+1. **`finhack/kline/default/default_kline.py`（`finhack kline cache`）**：`_create_parquet` 写入前
+   `dropna(subset=open/high/low/close)`（与 `collector/tushare/save.py::_process_dataframe_batch` 同一组列）；
+   重命名前校验的 code 集合改按 dropna 之后实际写入的数据取（原按 CSV 文件名——整份都是空壳的 code 会让校验基准失真）；
+   整批都是不完整行时跳过该批，全年没有一行可写则不产出文件；`_process_year` 现在看 `_create_parquet` 的返回值，
+   没产出文件就如实报「未处理」（原来照样走验证并 return True）。append 模式合并时对同一组列 `drop_null`
+   （顺带清掉旧缓存遗留的不完整行）；新文件全是不完整行时不追加、原文件不动。
+2. **`finhack/library/data.py::_load_month_timebased`**：`{market}_kline_merged.csv` 存在且非空时优先，否则才用
+   `{market}_kline_{freq}.csv`（原顺序相反；与 `data_center._resolve_tb_day_file`、`library/kline.py`、
+   `convert_1m_to_1d` 的既有约定一致）。
+3. **`demo_project/scripts/build_codebased_parquet.py`**（夜链 `build_parquet` 步；用户授权改 demo_project 脚本）：
+   `from_db` / `from_timebased` 末尾加同一口径的 `drop_incomplete_ohlc`，并打印丢弃行数。
+4. **新测试**：`tests/test_kline_cache_dropna.py` 5 例、`tests/test_timebased_merged_precedence.py` 5 例。
+
+**行为变化（须知）:**
+- parquet 不再是 DB / CSV 的逐行镜像：OHLC 不完整的行（tushare 只给 close 的指数、无成交的期货合约）不再进 parquet。
+  依赖「parquet 里有这些 code 的行」的调用方会拿不到——它们原本只有 close。
+- `kline cache` 遇到整年都是不完整行时不再生成 parquet（原来生成一个全是 NaN 的文件）。
+- timebased 读取：同一天目录里空壳与 merged 并存时，现在读到的是 merged。
+
+**为什么（实测数字）:**
+- cn_index/1d/2026.parquet 与 DB `astock_index_daily` 2026 逐代码对账全等（行数、NULL 数 11,368/11,368；OHL 全空键
+  1,283,360 两侧差集 0）→ NULL 来自采集而非导出；tushare `index_daily(trade_date=20261218)` 原始返回 9,458 行、
+  7,229 行 OHL 为空，与 DB 当日逐值一致。分界日 2026-03-12（collector 改为按交易日整批抓，此前每天只有 234 个代码、零 NULL）。
+- CSV 层干净是因为 `collector save` dropna：205 个有 merged.csv 的交易日，行数与代码集合 205/205 全等于「DB 完整行」。
+- 影响面（改前实测）：2026 年只有 cn_index（1,283,477 行）与 cn_future（17,219 行）会变；cn_stock / cn_cb / cn_fund /
+  global_fx 与 crypto / us_stock 的 timebased 源都是 0。存量 1m parquet 里只有 cn_fund/1m/2015（12,240 行）与
+  cn_cb/1m/2025（1 行）含空值，重建时才会受影响。
+
+**判定规则:**
+- `pytest tests/test_kline_cache_dropna.py tests/test_timebased_merged_precedence.py`——两组各自先红后绿（改前 4 红 / 2 红）。
+- 全量 `pytest tests`：**1557 passed / 5 skipped**。
+- 重建后回读（不信「跑完」）：cn_index 2026 1,666,851→**383,374** 行、OHLC 空值 3,852,247→**0**；cn_future 2026
+  249,247→**232,028**；cn_cb 2008–2010 各 −27 / −12 / −77；全部 == DB 完整行；行数未变的 18 个文件与改前备份逐值相等。
+- timebased 回补：2025-12-31 ~ 2026-12-18 的 244 个 DB 完整交易日，merged 行数 + 代码集合 **244/244**；2026 树空壳 0；
+  每日体检告警 5→3（两条 `parquet_nan` 消失）。
+
+**遗留 / 待裁决（均未动）:**
+- DB `astock_index_daily` 自身有洞：2026-03-04、03-05、03-11 整天 0 行，03-06 / 03-09 / 03-10 各仅 8 行，2026-09-18（周五）
+  整天 0 行。这 5 天的 timebased merged 是从原件恢复的，codebased CSV 与 parquet 里没有；需 `collector fix` 重采。
+- timebased cn_index 2024–2025 存量：2025-10-02 ~ 12-30 共 61 个交易日只有空壳、无 merged；2025-09-17 ~ 10-10 有 12 天的
+  merged 只有 3~34 行（DB 完整行 233~236）。2024-01 ~ 2025-09-16 的 merged 来自另一来源（每日约 1,180 行，多于 DB 的 236），
+  不能拿 DB 重导覆盖。
+- `collector save` 的 codebased 年目录不清理已从 DB 消失的代码：cn_future/2026 有 16 个 07-17 的陈旧文件（40 行，列错位）；
+  cn_cb/2010 的 CSV 每行重复两遍、且比 DB 少 256 个键。
+- `build_codebased_parquet.write_parquet` 仍是原地覆写（非原子）。
+
+**回滚:**
+- 代码：`cp versions/m3-9-fix-20261219/finhack_kline_default_default_kline.py.before finhack/kline/default/default_kline.py`；
+  `cp versions/m3-9-fix-20261219/finhack_library_data.py.before finhack/library/data.py`；删除上述两个新测试文件；
+  `cp versions/m3-9-fix-20261219/demo_project_scripts_build_codebased_parquet.py.before ../demo_project/scripts/build_codebased_parquet.py`。
+- 数据（任务工作区 `20261022_0204-9ad2/tasks/06-11月04日-18-41/work/repair/backup_m3-9_20261219/`）：改前 parquet 87 个文件在
+  `parquet/`（`MANIFEST.sha256`）；原 timebased cn_index/1d/2026 目录 251 个文件在 `timebased_cn_index_1d_2026/`
+  （`MANIFEST_timebased_2026.sha256`，另一份同内容副本为 mv 过来的原件）。
+
+---
+
 ## daily-check — 2026-12-19（快照于 `versions/daily-check-20261219/`；体检脚本与夜链挂载在 demo_project，非本仓）
 
 每日数据体检（M3 第 4 项）：把 2026-10/11 的一次性审计升级为每日规则，挂在 `update_all.sh` 辅助链。
