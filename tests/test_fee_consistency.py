@@ -141,3 +141,88 @@ def test_cli_min_commission_overrides_market_default():
     tc, settings = _tc_after_market_defaults('us_stock', cli={'min_commission': 5.0})
     assert settings['min_commission'] == 5.0
     assert tc._calculate_commission(200.0, Side.BUY, 'AAPL') == 5.0
+
+
+# ---------------------------------------------------------------------------
+# F10c（2026-12-19）：印花税与监管费同样以 adapter 规则表为单一真源
+#   规则表本身没写的费种先登记、不自造；这里只锁「规则表有 → MARKET_CONFIG 同值 → 引擎扣得对」
+# ---------------------------------------------------------------------------
+
+_REGULATORY_KEYS = {
+    'hk_stock': ['trading_fee_rate', 'trading_levy_rate', 'clearing_fee_rate', 'clearing_fee_max'],
+    'us_stock': ['sec_fee', 'trading_activity_fee'],
+}
+_ADAPTER_CALCULATORS = {
+    'hk_stock': ('finhack.trader.backtest.markets.hk_stock.hk_calculator', 'HKStockCommissionCalculator', '00001.HK'),
+    'us_stock': ('finhack.trader.backtest.markets.us_stock.us_calculator', 'USCommissionCalculator', 'AAPL'),
+}
+
+
+def _adapter_primary_rule(market):
+    """adapter 规则表主产品（首项）的完整费率规则。"""
+    from finhack.trader.backtest.markets import MARKET_ADAPTERS
+    commission = MARKET_ADAPTERS[market]()._get_default_config()['trading_rules']['commission']
+    return next(iter(commission.values()))
+
+
+def _engine_total_fee(market, amount, side):
+    """走真实注入链的引擎单边总费用（佣金 + 税费）。"""
+    tc, settings = _tc_after_market_defaults(market)
+    symbol = _ADAPTER_CALCULATORS[market][2]
+    return tc._calculate_commission(amount, side, symbol) + tc._calculate_tax(amount, side)
+
+
+@pytest.mark.parametrize('market', ['hk_stock', 'us_stock'])
+def test_stamp_tax_and_regulatory_fees_follow_adapter_rules(market):
+    """对赌：印花税（open/close_tax ↔ stamp_tax_buy/sell）与已登记的监管费逐键等于 adapter 规则表。"""
+    from finhack.library.market_context import get_fees
+    fees = get_fees(market)
+    rule = _adapter_primary_rule(market)
+    # 规则表默认段的印花税键名是 open_tax / close_tax（版本表里叫 stamp_tax_buy / stamp_tax_sell）
+    buy_tax = rule.get('open_tax', rule.get('stamp_tax_buy'))
+    sell_tax = rule.get('close_tax', rule.get('stamp_tax_sell'))
+    assert fees['open_tax'] == buy_tax, f'{market} 买入印花税双源漂移'
+    assert fees['close_tax'] == sell_tax, f'{market} 卖出印花税双源漂移: {fees["close_tax"]} vs {sell_tax}'
+    for key in _REGULATORY_KEYS[market]:
+        assert key in fees, f'{market} 缺费种 {key}（adapter 规则表有）'
+        assert fees[key] == rule[key], f'{market} {key} 双源漂移: {fees[key]} vs {rule[key]}'
+
+
+@pytest.mark.parametrize('market', ['hk_stock', 'us_stock'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('amount', [100.0, 200.0, 763.0, 5000.0, 60000.0, 1000000.0])
+def test_engine_total_fee_equals_adapter_calculator(market, side, amount):
+    """对赌（数值侧）：引擎「佣金 + 税费」== adapter 自带计算器的 total_fee。
+    金额覆盖 us 监管费的下限夹逼（<763 触 0.01）、常规区间、上限夹逼（≥50,000 触 5.95）。"""
+    import importlib
+    from finhack.trader.backtest.models.enums import Side
+    mod_name, cls_name, symbol = _ADAPTER_CALCULATORS[market]
+    calc = getattr(importlib.import_module(mod_name), cls_name)
+    expected = calc.calculate_commission(symbol, 1.0, amount, side, None)['total_fee']
+    engine_side = Side.BUY if side == 'buy' else Side.SELL
+    got = _engine_total_fee(market, amount, engine_side)
+    assert got == pytest.approx(expected, rel=1e-12, abs=1e-9), f'{market} {side} {amount}: 引擎 {got} vs adapter {expected}'
+
+
+def test_hk_clearing_fee_capped_like_adapter():
+    """hk 交收费封顶 200 HKD：1 亿港元成交额时引擎与 adapter 计算器同为封顶值。"""
+    import importlib
+    from finhack.trader.backtest.models.enums import Side
+    calc = getattr(importlib.import_module(_ADAPTER_CALCULATORS['hk_stock'][0]), 'HKStockCommissionCalculator')
+    amount = 100_000_000.0
+    assert _engine_total_fee('hk_stock', amount, Side.BUY) == pytest.approx(
+        calc.calculate_commission('00001.HK', 1.0, amount, 'buy', None)['total_fee'])
+    tc, _ = _tc_after_market_defaults('hk_stock')
+    assert tc._calculate_regulatory_fees(amount, Side.BUY) == pytest.approx(
+        amount * (0.00005 + 0.000027) + 200.0)
+
+
+@pytest.mark.parametrize('market', ['cn_stock', 'cn_future', 'cn_fund', 'global_cryptospot'])
+def test_markets_without_regulatory_fees_are_unchanged(market):
+    """对照：规则表没写这些费种的市场，监管费恒 0，税费与修前逐位相同。"""
+    from finhack.trader.backtest.models.enums import Side
+    tc, settings = _tc_after_market_defaults(market)
+    assert not any(k in settings for k in ('trading_fee_rate', 'trading_levy_rate', 'clearing_fee_rate',
+                                           'sec_fee', 'trading_activity_fee'))
+    assert tc._calculate_regulatory_fees(12345.6, Side.SELL) == 0.0
+    assert tc._calculate_tax(12345.6, Side.SELL) == 12345.6 * settings['close_tax']

@@ -19,10 +19,23 @@ from typing import Dict, List, Optional
 
 
 def _fees(open_tax=0.0, close_tax=0.0, open_commission=0.0003, close_commission=0.0003,
-          min_commission=5.0, slip_value=0.001):
-    return {'open_tax': open_tax, 'close_tax': close_tax,
+          min_commission=5.0, slip_value=0.001, **regulatory):
+    """基础费率字典；regulatory 为 adapter 规则表里印花税/佣金之外的费种，只在传入时写入——
+    未配置的市场费率字典与历史逐键相同（hk：trading_fee_rate / trading_levy_rate /
+    clearing_fee_rate / clearing_fee_max；us：sec_fee / trading_activity_fee）。"""
+    unknown = set(regulatory) - _REGULATORY_FEE_KEYS
+    if unknown:
+        raise ValueError(f'未登记的费种键: {sorted(unknown)}（规则表没有的费种不自造）')
+    fees = {'open_tax': open_tax, 'close_tax': close_tax,
             'open_commission': open_commission, 'close_commission': close_commission,
             'min_commission': min_commission, 'slip_value': slip_value}
+    fees.update(regulatory)
+    return fees
+
+
+# adapter 规则表里印花税/佣金之外、已登记带入的费种（口径见 TradeCenter._calculate_regulatory_fees）
+_REGULATORY_FEE_KEYS = {'trading_fee_rate', 'trading_levy_rate', 'clearing_fee_rate', 'clearing_fee_max',
+                        'sec_fee', 'trading_activity_fee'}
 
 
 MARKET_CONFIG: Dict[str, dict] = {
@@ -95,9 +108,14 @@ MARKET_CONFIG: Dict[str, dict] = {
         # （HKStockMarketAdapter 默认 stock 0.001 / hk_trading_rules_versions「0.1%（千分之一）」）。
         # 原万 3 是 A 股口径的占位值，港股回测每边少收 2/3 佣金。CLI 显式费率仍最高优先；
         # 对赌测试 tests/test_fee_consistency.py::test_commission_rates_consistent_with_adapter_rules
-        # 遍历全市场锁两源一致。印花税 close_tax 仍按本表（0.0013；versioned 模式按历史税率）。
-        'fees': _fees(close_tax=0.0013, open_commission=0.001, close_commission=0.001,
-                      min_commission=0.0, slip_value=0.001),
+        # 遍历全市场锁两源一致。
+        # 【F10c 2026-12-19】印花税与交易费/征费/交收费同样以 adapter 规则表为单一真源：
+        # stamp_tax_sell 0.001（原 0.0013 是 2021-08-01 之前的旧税率）、stock 双边
+        # 0.00005 / 0.000027 / 0.00002（交收费封顶 200 HKD）。口径同 HKStockCommissionCalculator。
+        'fees': _fees(close_tax=0.001, open_commission=0.001, close_commission=0.001,
+                      min_commission=0.0, slip_value=0.001,
+                      trading_fee_rate=0.00005, trading_levy_rate=0.000027,
+                      clearing_fee_rate=0.00002, clearing_fee_max=200.0),
         't_plus': 0, 'lot_size': 100,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',
@@ -117,10 +135,12 @@ MARKET_CONFIG: Dict[str, dict] = {
         # 券商实有最低佣金时 CLI min_commission= 显式覆盖。
         # 【F10b 2026-12-19】open/close_commission 万 3 → 0：与 adapter 规则表对齐
         # （USStockMarketAdapter 默认 stock/etf 0.0 / us_trading_rules_versions「零佣金」）。
-        # 原万 3 使零佣金时代的 us 回测凭空多付佣金。规则表里的 sec_fee /
-        # trading_activity_fee 属监管费，本表无对应字段、未带入（待另行立项）。
+        # 原万 3 使零佣金时代的 us 回测凭空多付佣金。
+        # 【F10c 2026-12-19】监管费同样对齐 adapter 规则表（仅卖出）：sec_fee / trading_activity_fee，
+        # 上下限同 USCommissionCalculator.calculate_commission（规则表未单列，登记在该方法）。
         'fees': _fees(close_tax=0.0, open_commission=0.0, close_commission=0.0,
-                      min_commission=0.0, slip_value=0.001),
+                      min_commission=0.0, slip_value=0.001,
+                      sec_fee=0.0000131, trading_activity_fee=0.000119),
         't_plus': 0, 'lot_size': 1,
         'is_derivatives': False, 'margin_ratio': 1.0, 'has_funding_rate': False, 'funding': None,
         'has_delivery': False, 'tick_size_source': 'none',

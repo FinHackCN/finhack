@@ -452,7 +452,11 @@ class BacktestTrader:
         args_dict = self.args.__dict__
         fees = cfg.get('fees', {})
         for fee_key in ['open_tax', 'close_tax', 'open_commission', 'close_commission',
-                        'min_commission', 'slip_value']:
+                        'min_commission', 'slip_value',
+                        # 【F10c 2026-12-19】adapter 规则表里的其余费种（hk 交易费/征费/交收费、us 监管费）；
+                        # 不在 cfg['fees'] 里的键自动跳过，其余市场 settings 逐键不变
+                        'trading_fee_rate', 'trading_levy_rate', 'clearing_fee_rate', 'clearing_fee_max',
+                        'sec_fee', 'trading_activity_fee']:
             # 滑点特例：CLI 键名是 slip（settings 键是 slip_value）
             cli_key = 'slip' if fee_key == 'slip_value' else fee_key
             if cli_key in cmdline_args and cmdline_args.get(cli_key) is not None:
