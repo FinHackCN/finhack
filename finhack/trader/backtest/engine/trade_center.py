@@ -1488,11 +1488,16 @@ class TradeCenter:
                         if self._uses_margin() and available_volume > POSITION_DUST_THRESHOLD:
                             original_volume = fill_volume
                             fill_volume = available_volume
-                            # 重新计算缩减后的成交金额和手续费
+                            # 重新计算缩减后的成交金额、手续费和税（三者都按实际成交量算——
+                            # 审计 v2 §五 P3：此前 fill_amount / tax 仍是缩减前的值，
+                            # trade.amount、order.filled_amount、avg_fill_price 虚高，
+                            # 且 trade.tax 与实扣 total_cost 口径不一致）
+                            fill_amount = fill_volume * fill_price
                             contract_value = self._get_futures_contract_value(order.symbol, fill_volume, fill_price)
                             commission = self._calculate_commission(contract_value, order.side, order.symbol,
                                                                     volume=fill_volume)
-                            total_cost = commission + self._calculate_tax(fill_volume * fill_price, order.side)
+                            tax = self._calculate_tax(fill_amount, order.side)
+                            total_cost = commission + tax
                             Log.logger.info(f"[{time_str}] 持仓不足，缩减卖出量: {order.symbol} "
                                            f"申请{original_volume}手 → 实际{fill_volume}手")
                         else:
