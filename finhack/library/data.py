@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 #   skip   保持原来的行为：一条 WARNING，静默跳过
 # 策略来源：环境变量 FINHACK_KLINE_CORRUPT_POLICY > 项目 data/config/core.conf 的 [kline] corrupt_policy > error
 from finhack.library.user_error import UserFacingError
+from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 
 _KLINE_CORRUPT_POLICIES = ('error', 'warn', 'skip')
 _corrupt_klines = {}                       # 本进程读到过的坏文件：路径 -> {reason, where, action}
@@ -269,7 +270,11 @@ class MarketConfig:
 
 class DataInterface:
     """统一数据接口 - 增强版"""
-    
+
+    # 【复权分派 2026-12-20】get_klines 里标的数达到该值的帧走整表版 _apply_adjustment_fast，
+    # 否则走逐标的版 _apply_adjustment（与 factor/default/baseFields.py 的分派阈值一致，B66）。
+    _FAST_ADJ_MIN_CODES = 30
+
     def __init__(self, project_path: str, cache_config: Dict[str, Any] = None):
         """
         初始化数据接口
@@ -578,8 +583,10 @@ class DataInterface:
                     logger.warning(f"[S4] 时间过滤失败(返回未裁剪数据): {_e}")
 
             # 应用复权
+            # 【复权分派 2026-12-20】多标的的帧走整表版（算法与结果相同，见 _apply_adjustment_auto）：
+            # 此前一律走逐标的循环版，500 只 × 90 天的前复权查询实测 55 秒（未复权 0.2 秒）。
             if adj_type != 'none' and market in ['cn_stock', 'cn_fund']:
-                data = self._apply_adjustment(data, market, adj_type)
+                data = self._apply_adjustment_auto(data, market, adj_type)
 
             # 【S9 修复 2026-12-11】先完成索引修复与 dtype 优化再入缓存，且返回副本：
             # 原实现 put 原对象后由 _optimize_dtypes 就地改缓存对象，且命中时直接
@@ -1201,12 +1208,37 @@ class DataInterface:
                     filter_end = min(end_dt, year_end)
 
                     # 使用多线程读取
+                    # 【过滤下推 2026-12-20】整年分片在 row group 级裁不掉（每组的 time 跨全年、code 的 min/max
+                    # 覆盖几乎整个代码空间），原来整年 3.1 亿行全部物化后才在 pandas 侧过滤：全空查询（无行情
+                    # 代码 / 窗口里没有行）实测 18~72 秒、峰值 38~43 GB，最后返回 0 行。把时间窗口 + 代码
+                    # 集合交给读取器后只物化窗口内的行；下方 pandas 侧的过滤原样保留兜底。
+                    # 期货的代码按 base code 匹配（下方），精确串会误裁，只下推时间窗口。
                     try:
-                        table = pq.read_table(
-                            parquet_file,
-                            columns=required_columns,
-                            use_threads=True
-                        )
+                        filters = None
+                        try:
+                            filters = build_kline_filter(parquet_file, filter_start, filter_end,
+                                                         None if market == 'cn_future' else codes,
+                                                         inclusive_end=True)
+                        except KlinePushdownError as fe:
+                            logger.warning(f"[Parquet] [{year}] 过滤条件构造失败，整年读: {fe}")
+                        try:
+                            table = pq.read_table(
+                                parquet_file,
+                                columns=required_columns,
+                                use_threads=True,
+                                filters=filters,
+                            )
+                        except Exception as read_err:
+                            if filters is None:
+                                raise
+                            # 带过滤的读取失败（旧文件 / 类型问题）→ 退回整年读。这一下不算「文件读不出来」：
+                            # 真读不出来由下面整年读的失败去报。
+                            logger.warning(f"[Parquet] [{year}] 过滤下推失败，退回整年读: {read_err}")
+                            table = pq.read_table(
+                                parquet_file,
+                                columns=required_columns,
+                                use_threads=True
+                            )
                         df = table.to_pandas()
 
                         # 移除时区信息
@@ -2764,6 +2796,27 @@ class DataInterface:
         }
         return adj_type_mapping.get(adj_type, adj_type)
     
+    def _apply_adjustment_auto(self, df: pd.DataFrame, market: str, adj_type: str) -> pd.DataFrame:
+        """get_klines 的复权入口：按帧里的标的数选实现，算法与结果相同。
+
+        - 标的数 ≥ _FAST_ADJ_MIN_CODES：整表版 _apply_adjustment_fast（不逐标的循环、不逐标的去筛
+          复权因子表；它自己出错会退回逐标的版）。
+        - 否则：逐标的版 _apply_adjustment（因子子表小，循环开销可以忽略）。
+
+        此前 get_klines 一律走逐标的版：每只标的都在「本次查询的因子子表」上做一次全表比较、再用
+        DataFrame.update 对齐回写，耗时与标的数的平方成正比（500 只 × 90 天实测 55 秒，未复权 0.2 秒）；
+        默认策略按前复权取信号，等于每个交易日白等一分钟。
+        """
+        adj_type = self._normalize_adj_type(adj_type)
+        try:
+            many = (isinstance(df.index, pd.MultiIndex) and 'code' in (df.index.names or [])
+                    and df.index.get_level_values('code').nunique() >= self._FAST_ADJ_MIN_CODES)
+        except Exception:
+            many = False
+        if many and adj_type != 'none' and MarketConfig.supports_adjustment(market):
+            return self._apply_adjustment_fast(df, market, adj_type)
+        return self._apply_adjustment(df, market, adj_type)
+
     def _apply_adjustment_fast(self, df: pd.DataFrame, market: str, adj_type: str) -> pd.DataFrame:
         """与 _apply_adjustment 同一套算法的整表版：前复权 = 价格 × 当日因子 ÷ 该标的最新因子；后复权 = ÷ 该标的首个因子；
         因子按交易日向后对齐；该标的完全没有因子则不动。区别只是不再逐标的循环、逐标的去筛复权因子表
@@ -2795,8 +2848,13 @@ class DataInterface:
             first, last = grouped.first(), grouped.last()
             left = df.reset_index().sort_values('time', kind='stable')
             m = pd.merge_asof(left, a, on='time', by='code', direction='backward')
-            anchor = (m['code'].map(last) if adj_type == 'front' else m['code'].map(first)).astype(float).to_numpy()
             m = m.set_index(['time', 'code']).reindex(df.index)          # 回到原来的行序
+            # 【2026-12-20 修复】基准因子必须在还原行序「之后」取：原来在上面按「按时间排好序的行序」取 anchor、
+            # 下面按「原行序」取 factor——输入没按时间排序时（1m 路径的帧是按代码成组的）两者错位，价格完全算错
+            # （真实 1m 子集实测原价 2.89 → 761.5）。日线帧本就按时间排序，所以此前只有走 get_klines 分派的
+            # 多标的 1m 复权查询会踩到。
+            codes_here = m.index.get_level_values('code')
+            anchor = (codes_here.map(last) if adj_type == 'front' else codes_here.map(first)).astype(float).to_numpy()
             factor = m['adj_factor'].to_numpy(dtype=float)
             ok = ~np.isnan(factor) & ~np.isnan(anchor)                      # 该标的有因子、且这一行对得上因子
             out = df.copy()

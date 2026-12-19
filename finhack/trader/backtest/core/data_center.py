@@ -19,9 +19,104 @@ import psutil
 import talib
 
 from finhack.library.data import get_data_interface
+from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 from finhack.library.user_error import UserFacingError
 
 logger = logging.getLogger(__name__)
+
+
+# ----------------------------------------------------------------------------------------------
+# 1m 预加载的配置开关
+# 【2026-12-20】preload_data / preload_extra_months（根目录 PRELOAD_CONFIG_GUIDE.md、core/context.py 的 DataConfig）
+# 在命令行回测里一直是死配置：引擎与本类都写成 `hasattr(context, 'data_config')` 再取属性，而命令行路径的
+# context 是普通 dict——属性恒不存在，配了 false 照样预加载；引擎日志写「额外预加载前 3 个月」，
+# 实际 ensure_monthly_data_loaded 内部按 1 个月加载（引擎的 3 从未传下去）。
+# 默认值（开启、1 个月）= 此前的实际行为，没有配置时行为不变。
+_PRELOAD_FALSE = {'false', '0', 'no', 'off', ''}
+_PRELOAD_TRUE = {'true', '1', 'yes', 'on'}
+
+
+def _preload_flag(value, default: bool) -> bool:
+    """布尔配置：认 False/True、0/1、'false'/'true'/'no'/'yes'/'off'/'on'（不分大小写）；认不出的值用默认，不猜。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in _PRELOAD_FALSE:
+        return False
+    if text in _PRELOAD_TRUE:
+        return True
+    logger.warning(f"[预加载] 配置值认不出，按默认 {default} 处理: {value!r}")
+    return default
+
+
+def _preload_months(value, default: int) -> int:
+    """月数配置：非负整数（字符串也行）；负数 / 认不出的值用默认。"""
+    if value is None:
+        return default
+    try:
+        months = int(str(value).strip())
+    except (TypeError, ValueError):
+        months = -1
+    if months < 0:
+        logger.warning(f"[预加载] preload_extra_months 认不出或为负，按默认 {default} 处理: {value!r}")
+        return default
+    return months
+
+
+def _preload_setting(context, key):
+    """从 context 里取一个预加载配置项：dict 语境先看 settings 再看 data_config（对象或 dict），
+    对象语境看 context.data_config；都没有返回 None。"""
+    if context is None:
+        return None
+    try:
+        if isinstance(context, dict):
+            settings = context.get('settings')
+            if isinstance(settings, dict) and key in settings:
+                return settings[key]
+            data_config = context.get('data_config')
+            if isinstance(data_config, dict):
+                return data_config.get(key)
+            if data_config is not None and hasattr(data_config, key):
+                return getattr(data_config, key)
+            return None
+        data_config = getattr(context, 'data_config', None)
+        if isinstance(data_config, dict):
+            return data_config.get(key)
+        if data_config is not None:
+            return getattr(data_config, key, None)
+    except Exception as e:                      # 配置读不出来不该挡住回测：按没配处理
+        logger.warning(f"[预加载] 读取配置 {key} 失败，按默认处理: {e!r}")
+    return None
+
+
+def resolve_preload_options(context) -> tuple:
+    """1m 预加载的开关与「当前月之外再加载前几个月」：(enable_preload, extra_months)，默认 (True, 1)。
+
+    读取来源见 _preload_setting：命令行 / 配置文件里的两个键由 trader 写进 context['settings']
+    （collect_preload_settings），库调用方仍可用对象式的 context.data_config。
+    """
+    enable = _preload_flag(_preload_setting(context, 'preload_data'), True)
+    extra = _preload_months(_preload_setting(context, 'preload_extra_months'), 1)
+    return enable, extra
+
+
+def collect_preload_settings(cmdline_args, merged_config) -> dict:
+    """把命令行 / 配置文件里确实给了的 preload_data、preload_extra_months 收进一个 dict（命令行 > 配置文件）。
+
+    值原样透传（命令行与 args.conf 里都是字符串），由 resolve_preload_options 解释。
+    trader 把结果 update 进 context['settings']。
+    """
+    out = {}
+    for key in ('preload_data', 'preload_extra_months'):
+        if isinstance(cmdline_args, dict) and key in cmdline_args:
+            out[key] = cmdline_args[key]
+        elif isinstance(merged_config, dict) and key in merged_config:
+            out[key] = merged_config[key]
+    return out
 
 # 期货代码标准化映射表（小写交易所代码到大写）
 _FUTURE_EXCHANGE_SUFFIX_MAP = {
@@ -442,14 +537,11 @@ class DataCenter:
                 required_columns = ['time', 'code'] + ['open', 'high', 'low', 'close', 'volume', 'amount']
 
                 try:
-                    import pyarrow.parquet as pq
-
-                    # 读取parquet文件
-                    table = pq.read_table(
-                        parquet_file,
-                        columns=required_columns,
-                        use_threads=True
-                    )
+                    # 【2026-12-20】与 _load_year_months 同款：时间范围 + 代码集合下推（见 _read_year_parquet）；
+                    # 下方 pandas 侧的代码 / 时间过滤原样保留兜底。
+                    table, _pushed = self._read_year_parquet(
+                        parquet_file, required_columns, start_date, end_date,
+                        None if market == 'cn_future' else universe, inclusive_end=True)
                     df = table.to_pandas()
 
                     logger.debug(f"[预加载] Parquet文件大小: {len(df):,}行")
@@ -740,25 +832,29 @@ class DataCenter:
             return {symbol: 0 for symbol in batch}
     
     def ensure_monthly_data_loaded(self, market: str, current_date: datetime,
-                                 universe: List[str] = None, frequency: str = '1m'):
+                                 universe: List[str] = None, frequency: str = '1m',
+                                 extra_months: Optional[int] = None):
         """确保当前月份的数据已预加载 - 优化版（支持配置额外预加载历史月数）
 
-        优化策略：按年份组织加载，避免重复加载同一Parquet文件
+        优化策略：按年份组织加载，避免重复读取同一Parquet文件
 
         Args:
             market: 市场名称
             current_date: 当前日期
             universe: 股票池
             frequency: 数据频率
+            extra_months: 当前月之外再加载前几个月；None = 按配置（resolve_preload_options），默认 1。
+                显式传入优先于配置。内存不足时会自动再减（见下方内存保护）。
         """
         # 当前月份
         current_year = current_date.year
         current_month = current_date.month
 
-        # 获取额外预加载月数的配置（默认1个月，减少内存占用）
-        extra_months = 1
-        if self.context and hasattr(self.context, 'data_config'):
-            extra_months = getattr(self.context.data_config, 'preload_extra_months', 1)
+        # 额外预加载月数：显式入参 > 配置（见 resolve_preload_options）> 默认 1 个月（减少内存占用）。
+        # 【2026-12-20】引擎现在把解析好的月数传进来；没传时自己按同一个规则读配置
+        # （原来 `hasattr(self.context, 'data_config')` 对 dict 型 context 恒为 False，配置读不到）。
+        if extra_months is None:
+            extra_months = resolve_preload_options(self.context)[1]
 
         # 【内存保护】检查当前内存使用情况，如果内存不足则减少预加载月数
         import psutil
@@ -1210,18 +1306,43 @@ class DataCenter:
         print(f"[预加载] ✓ {year}年日线CSV完成！{total_cached}条记录", flush=True)
 
     @staticmethod
-    def _preload_code_filter(universe, market: str = None):
-        """预加载时下推给 Parquet 读取器的代码过滤条件；None = 不过滤（整读）。
+    def _read_year_parquet(parquet_file: str, columns: List[str], start_date=None, end_date=None,
+                           codes: List[str] = None, inclusive_end: bool = False):
+        """预加载读整年 parquet：把「时间范围 + 代码集合」下推给读取器，只物化窗口内的行。
 
-        codebased parquet 的 row group 横跨全年且 code 的 min/max 统计覆盖几乎整个代码空间
-        （cn_stock 1m 2024：4.5 GB / 332 组 / 3.1 亿行，按统计裁剪 331/332 组）——按 row group
-        裁不掉，但 Arrow 的过滤下推在扫描时只保留命中行：单标的实测 0.2s / 峰值 RSS 0.36 GB
-        （整读 30 GB+ 仍在涨）。期货不过滤（下方按 base code 匹配，精确串会误裁）。
+        codebased parquet 的 row group 横跨全年，code 的 min/max 统计覆盖几乎整个代码空间（cn_stock 1m 2024：
+        4.5 GB / 332 组 / 3.1 亿行），按统计裁不掉行组——Arrow 的过滤下推在扫描时只保留命中行。
+
+        - 【F11 2026-12-19】先做了代码下推：单标的 3 日窗口由整读（RSS 30 GB+ 仍在涨）降到 0.2s / 0.36 GB。
+        - 【2026-12-20】加上时间范围：只带代码条件时，几百只票的股票池仍要物化「这些票的整年数据」
+          （500 只 ≈ 2,800 万行，4 日 1m 探针里单个年文件实测 17~117 秒）再在 pandas 里按月过滤。
+
+        过滤条件造不出来（时区认不出、边界落在夏令时缺口等）、或带过滤的读取被文件拒掉 → 退回整读，
+        宁慢勿漏；pandas 侧的时间 / 代码过滤由调用方照常做兜底。期货的代码条件不下推（按 base code 匹配，
+        精确串会误裁），由调用方传 codes=None。
+
+        Args:
+            start_date / end_date: 时间窗口（市场本地墙上时间的 naive 值）
+            codes: 需要的代码；None / 空 = 不按代码过滤
+            inclusive_end: 上界是否包含
+
+        Returns:
+            (table, pushed)：pushed=True 表示本次读取带了过滤条件（False = 整读）
         """
-        if not universe or market == 'cn_future':
-            return None
-        # DNF：一个合取项（code in (...)）；去重排序便于比对与复用
-        return [[('code', 'in', sorted({str(c) for c in universe}))]]
+        import pyarrow.parquet as pq
+        filters = None
+        try:
+            filters = build_kline_filter(parquet_file, start_date, end_date, codes, inclusive_end=inclusive_end)
+        except KlinePushdownError as fe:
+            logger.warning(f"[预加载] 过滤条件构造失败，整文件读取: {parquet_file}, {fe}")
+        try:
+            return pq.read_table(parquet_file, columns=columns, use_threads=True, filters=filters), filters is not None
+        except Exception as read_err:
+            if filters is None:
+                raise
+            # 过滤下推不被该文件支持（旧文件 / 类型问题）→ 退回整读，宁慢勿漏
+            logger.warning(f"[预加载] 过滤下推失败，退回整文件读取: {parquet_file}, {read_err}")
+            return pq.read_table(parquet_file, columns=columns, use_threads=True), False
 
     def _load_year_months(self, market: str, year: int, months_to_load: List[tuple],
                           universe: List[str], frequency: str):
@@ -1322,32 +1443,17 @@ class DataCenter:
             end_date = datetime(year + 1, 1, 1)
 
         try:
-            # 【优化3】使用多线程读取（暂不使用过滤条件下推，因为时间类型匹配复杂）
-            # 注意：PyArrow的filters对带时区的时间戳支持有限，暂时回退到加载后过滤
-            logger.debug(f"[预加载] 使用多线程读取Parquet")
-            # 【F11 2026-12-19】代码过滤下推（见 _preload_code_filter）：此前整文件 read_table→
-            # to_pandas 后才在 pandas 侧过滤，v13a（cn_stock 1m 单标的 3 日窗口）实测 RSS 30 GB+
-            # 仍在涨。无 universe / 期货时与原路径逐字相同；pandas 侧过滤原样保留兜底。
-            code_filter = self._preload_code_filter(universe, market)
-            try:
-                table = pq.read_table(
-                    parquet_file,
-                    columns=required_columns,
-                    use_threads=True,  # 【优化】启用多线程
-                    filters=code_filter,
-                )
-            except Exception as read_err:
-                if code_filter is None:
-                    raise
-                # 过滤下推不被该文件支持（旧文件 / 类型问题）→ 退回整读，宁慢勿漏
-                logger.warning(f"[预加载] 过滤下推失败，退回整文件读取: {parquet_file}, {read_err}")
-                table = pq.read_table(
-                    parquet_file,
-                    columns=required_columns,
-                    use_threads=True,
-                )
-            if code_filter:
-                print(f"[预加载] 代码过滤下推: universe {len(universe)} 只 → {table.num_rows:,}行", flush=True)
+            logger.debug(f"[预加载] 使用多线程读取Parquet（时间范围 + 代码集合下推，见 _read_year_parquet）")
+            # 月份范围 [start_date, end_date)；期货的代码不下推（下方按 base code 匹配）。
+            table, pushed = self._read_year_parquet(
+                parquet_file, required_columns,
+                start_date, end_date,
+                None if market == 'cn_future' else universe,
+                inclusive_end=False,
+            )
+            if pushed:
+                print(f"[预加载] 过滤下推: {start_date:%Y-%m-%d}~{end_date:%Y-%m-%d} "
+                      f"universe {len(universe) if universe else '全市场'} → {table.num_rows:,}行", flush=True)
             df = table.to_pandas()
             logger.debug(f"[预加载] {year}年Parquet原始数据: {len(df):,}行")
 

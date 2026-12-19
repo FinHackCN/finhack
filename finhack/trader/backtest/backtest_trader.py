@@ -49,7 +49,7 @@ import finhack.library.log as Log
 from .engine.backtest_engine import BacktestEngine
 from finhack.library.user_error import UserFacingError
 from .engine.context_manager import ContextManager
-from .core.data_center import DataCenter
+from .core.data_center import DataCenter, collect_preload_settings
 from .core.event_center import EventCenter
 from .events.event_bus import EventBus
 from .models.enums import *
@@ -250,6 +250,7 @@ class BacktestTrader:
 
         # 如果args中没有这些参数，尝试从配置文件中读取
         vendor = getattr(self.args, 'vendor', 'backtest')
+        merged_config = {}                       # 配置文件读不到时下面（部分成交比例 / 预加载开关）也要有这个变量
         try:
             from finhack.library.config import Config
 
@@ -299,6 +300,13 @@ class BacktestTrader:
             benchmark = cmdline_args['benchmark']
         if 'strategy' in cmdline_args:
             strategy_name = cmdline_args['strategy']
+
+        # 【预加载开关 2026-12-20】preload_data / preload_extra_months：命令行 > 配置文件，用户给了才写进 settings
+        # （引擎经 data_center.resolve_preload_options 读取；原来引擎按 context.data_config 属性读，而 context 是 dict，
+        #   这两个配置在命令行回测里一直不生效）。
+        preload_settings = collect_preload_settings(cmdline_args, merged_config)
+        if preload_settings:
+            Log.logger.info(f"[参数] 1m 预加载配置: {preload_settings}")
 
         Log.logger.info(f"[参数] market={market}, freq={freq}, cash={initial_cash}, strategy={strategy_name}")
         Log.logger.info(f"[参数] start={start_date}, end={end_date}, benchmark={benchmark}")
@@ -371,6 +379,8 @@ class BacktestTrader:
                 'simulation_mode': merged_config.get('simulation_mode', 'false').lower() == 'true',
                 'context_persistence': merged_config.get('context_persistence', 'false').lower() == 'true',
                 'base_dir': BASE_DIR,
+                # 命令行 / 配置文件给了才有的两个键（见上方的 collect_preload_settings）
+                **preload_settings,
             },
             
             'account': {
