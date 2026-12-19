@@ -193,12 +193,18 @@ class TestVendorPython:
 _API_IMPORT_SMOKE = r'''
 import json, os, sys, types
 sys.path.insert(0, {root!r})
+# 基线快照：取在「测试自己插入 root 之后、import 被测模块之前」——差集只反映被测模块 import
+# 对 sys.path 的影响。解释器标准库/site-packages（作者机器装在 /root/anaconda3 下）与 egg-link
+# 开发安装注入的包自身路径都在基线里，不算被测模块的账。
+_before = list(sys.path)
 rt = types.ModuleType('runtime.constant'); rt.BASE_DIR = {proj!r}; rt.DATA_DIR = {proj!r} + '/data/'
 pkg = types.ModuleType('runtime'); pkg.__path__ = []
 sys.modules['runtime'] = pkg; sys.modules['runtime.constant'] = rt
 import finhack.server.default.api as api
 import finhack.api.functional as F
-print(json.dumps({{'path': sys.path, 'vendors': {{v: m['py'] for v, m in F.VENDOR_ENV.items()}},
+_added = [p for p in sys.path if p not in _before]
+print(json.dumps({{'path': sys.path, 'added': _added,
+                  'vendors': {{v: m['py'] for v, m in F.VENDOR_ENV.items()}},
                   'has_old_names': [hasattr(api, '_PKG'), hasattr(api, '_PROJ'), hasattr(api, '_PKL_LOCK_PATH'),
                                     hasattr(F, '_FINHACK_PKG'), hasattr(F, '_PROJECT')]}}))
 '''
@@ -214,9 +220,17 @@ def _api_smoke(proj, cwd):
 
 class TestDashboardApi:
     def test_import_no_longer_puts_author_paths_on_sys_path(self, tmp_path):
-        """在「不是项目」的目录里 import dashboard API：不能再把作者机器上的三个目录插到 sys.path 最前。"""
+        """在「不是项目」的目录里 import dashboard API：不能再把作者机器上的三个目录插到 sys.path 最前。
+
+        【2026-12-19 差集断言】原断言检查 sys.path **全量**不含作者前缀——在作者本机恒假：
+        裸解释器启动即带 5 个命中项（/root/anaconda3 下的标准库与 site-packages 4 个 +
+        egg-link 开发安装注入的包自身路径 1 个），import 前后零新增。守护的本意是「被测模块
+        的 import 不要再往 sys.path 插作者目录」，所以改为只看 import **新增项**（差集）——
+        解释器前缀与包自身路径天然落在基线里，不误报，也不放松对被测模块的要求。
+        """
         out = _api_smoke(proj='/no/such/project', cwd=str(tmp_path))
-        assert [p for p in out['path'] if p.startswith(AUTHOR_PATH_PREFIXES)] == []
+        assert out['added'] == [], 'import dashboard API 不应再改动 sys.path，实际新增: %r' % (out['added'],)
+        assert [p for p in out['added'] if p.startswith(AUTHOR_PATH_PREFIXES)] == []
         assert out['has_old_names'] == [False] * 5
 
     def test_import_puts_the_current_project_on_sys_path(self, tmp_path):
@@ -399,7 +413,11 @@ class TestFunctionalApi:
         runner = captured['argv'][2]
         assert ("sys.path.insert(0, %r)" % rp.package_dir()) in runner
         assert ("sys.path.insert(0, %r)" % proj) in runner
-        assert not any(p in runner for p in AUTHOR_PATH_PREFIXES)
+        # 【2026-12-19】package_dir() 是运行时动态解析的包位置（上一行刚断言它必须在场），在作者
+        # 机器上恰好落在作者前缀下——扫「硬编码」时把它当已知动态值剔除，否则本断言与上一条在
+        # 作者机器上自相矛盾（渲染后的文本必然含它）。模板里的字面量作者路径仍会被抓到。
+        scrubbed = runner.replace(rp.package_dir(), '<package_dir>')
+        assert not any(p in scrubbed for p in AUTHOR_PATH_PREFIXES)
         assert captured['kw']['cwd'] == proj
 
 
