@@ -1,0 +1,2 @@
+tests/test_daily_check.py
+/mnt/ssd2/finhack-dev/demo_project/scripts/daily_check.py（非 git 仓，.at 存档）

@@ -11,6 +11,46 @@
 
 ---
 
+## daily-check — 2026-12-19（快照于 `versions/daily-check-20261219/`；体检脚本与夜链挂载在 demo_project，非本仓）
+
+每日数据体检（M3 第 4 项）：把 2026-10/11 的一次性审计升级为每日规则，挂在 `update_all.sh` 辅助链。
+
+**改了什么:**
+1. **`demo_project/scripts/daily_check.py`（新，约 860 行）**：七类检查，每类对应一次真实事故——
+   年度断层 `year_gap`（cn_future 21 年仅 2–5 文件/年）／csv 层丢失 `csv_layer_lost`（目录空但 parquet 有数据）／
+   日文件空壳 `timebased_shell`（242 日文件/年但每日 1 行；同命名族聚合为一条，并指出完整数据在哪个兄弟文件）／
+   `parquet_empty`·`parquet_missing_cols`·`parquet_nan`（OHLC NaN > 5%；大文件按 row group 抽首/中/尾，不全读）／
+   `zero_byte`／到货落后 `freshness_lag`（相对本机最新到货日比较，免交易日历）／`stale_list_missing`（M3-6 名单未生成）。
+   已知边界走白名单只记不报；从未有数据的空年份目录只记 info。
+2. **告警语义**：只对「相对前一交易日新增」的异常告警（首日基线静默，持续异常不重复）；报告
+   `data/checks/{date}/report.json` + `latest.json`，滚动 30 天；默认**不发**，夜链挂载行显式 `--webhook`。
+3. **挂载** `update_all.sh`（M4-3 耗时监控之后、汇总之前，辅助链）：`TIMEOUT=900`，退出码 0/2/其他三路分派，
+   任何结果都不计入数据链失败。
+4. **`tests/test_oob_hardcoded_paths.py` 两条环境性假红**（作者本机开发安装下）：dashboard API 的 sys.path 断言由
+   「全量不含作者前缀」改为「import **新增项**不含」（裸解释器启动即带 5 个命中：/root/anaconda3 下标准库与
+   site-packages 4 个 + egg-link 注入的包路径 1 个，import 前后零新增）；vendor 子进程 runner 扫描剔除
+   `package_dir()`（上一行刚断言它必须在场，原断言在本机自相矛盾）。
+5. **`tests/test_daily_check.py`（新，7 例）**：全套对赌演练 + 白名单/滚动防误删/告警渲染/行计数/大文件抽样分支/退出码契约。
+
+**首跑基线（2026-12-19，生产树，1.8s）发现——均非误报，待处置:**
+- `cn_fund`/`cn_cb`/`cn_index` 的 1d 日目录里 `{market}_kline_1d.csv` 是 1 行空壳（cn_fund 2011 年 244/244），
+  完整数据在 `_merged.csv`；而 `data.py:988` 的优先名恰是前者（存在即用）→ **timebased 加载路径会读到空壳**。
+- `cn_index/1d/2026.parquet` OHLC NaN **77%**（128 万行有 close 与成交量但无 open/high/low，波及 9,118 个指数，CSI 系为主）。
+- `cn_future/1d/2026.parquet` OHLC NaN 6.9%（NaN 行 99% 为 volume=0 的仅结算价远月合约；历史年 2005–2025 已按 csv
+  口径重写为 0，当年由夜链产出未 dropna——口径不一致的遗留面）。
+
+**判定规则:**
+- `pytest tests/test_daily_check.py tests/test_oob_hardcoded_paths.py`；`python scripts/daily_check.py --drill`（12 项对赌）。
+- 基线告警数：分类修正前 114（含 21 空目录 + 64 逐日空壳误刷）→ 修正后 **5**，逐条核实为真问题。
+- 告警触达演练（本地接收器，同一 webhook 代码路径）：首日送达 / 次日不重复 / 修复后静默 / 通道不可达不崩溃。
+- 挂载片段分派对赌：rc=0/2/7 三路 + `TIMEOUT` 超时保护。
+
+**回滚:** 删除 `demo_project/scripts/daily_check.py`；`update_all.sh` 去掉「M3-4 每日数据体检」段
+（或 `cp versions/daily-check-20261219/*.at` 覆盖）；本仓 `cp versions/daily-check-20261219/tests_test_oob_hardcoded_paths.py.before tests/test_oob_hardcoded_paths.py`，
+删除 `tests/test_daily_check.py`。
+
+---
+
 ## docs-site — 2026-12-18（无快照：只新增文档站配置，不改运行逻辑）
 
 两件事：① GitHub wiki 从 2023-12 的老版同步到重写版；② 加 GitHub Pages 文档站。都不改任何一篇 `docs/` 文档的内容。

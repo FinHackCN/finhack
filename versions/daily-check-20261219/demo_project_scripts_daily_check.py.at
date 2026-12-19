@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""每日数据体检（M3-4，快速模式）—— 把 2026-10/11 的一次性审计升级为每日规则。
+
+每一类检查都对应一次真实发生过的数据事故（括号内为出处），不是凭空设计的指标：
+  year_gap          codebased 某年文件数/体量远低于同侪（cn_future 2005–2024 仅 2–5 文件/年，21 年断层）
+  timebased_shell   timebased 日文件只有 1–2 行（同上事故：242 日文件/年但每日仅 1 行的空壳层）
+  parquet_empty     年度 parquet 行数为 0 或缺关键列（cn_option 2024=12 行 / 2025=7 行残缺）
+  parquet_nan       parquet OHLC 列 NaN 比例超阈（历史 parquet 为 db 直灌口径，含 66 万 NaN-OHLC 行）
+  zero_byte         0 字节文件（审计清单类「空文件/仅表头」）
+  freshness_lag     某市场 1d 最新到货日落后于本机最新到货日（codebased 1d 曾全线停在 2025-10-10，264 天无人知）
+
+设计约束：
+  - 快：目标 <10 分钟（manifest 清点 + parquet 元数据 + 关键列抽样），实测见 report.duration_s；
+  - 稳：体检自身任何异常都不得影响数据主链——挂载在 update_all.sh 的「辅助链」段（同 M4-3 耗时监控），
+        退出码 2 仅表示「有新增异常」；
+  - 不刷屏：只对「相对前一交易日新增」的异常告警（首日全部视为新增），已知边界走白名单只记不报；
+  - 防误发：默认**不发送**告警；夜链挂载行显式传 --webhook。白天手跑不会打扰任何人。
+
+用法：
+  python scripts/daily_check.py                 # 体检 + 落盘 data/checks/{date}/report.json + 与前日 diff
+  python scripts/daily_check.py --webhook       # 同上，且把「新增异常」推到调度台告警通道
+  python scripts/daily_check.py --drill         # 告警演练：临时树上逐项投放故障，验证检出/白名单/diff/滚动（不发送）
+  python scripts/daily_check.py --root R --out D  # 自定义数据根与报告目录（测试用）
+
+退出码：0=无新增异常；2=有新增异常（已写报告）；1=体检脚本自身错误。
+告警通道：env DAILY_CHECK_WEBHOOK=<url> 优先（演练用本地接收器走同一代码路径），否则 finhack-dc
+调度台 alert_webhook.py（飞书），与 scripts/factor_timing_report.py 同机制。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import random
+import re
+import shutil
+import statistics
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_PROJECT = os.path.dirname(SCRIPT_DIR)
+
+KLINE_COLS = ('time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount')
+OHLC = ('open', 'high', 'low', 'close')
+
+# 已知边界：命中即只记不报（每条写明解除条件，解除后应从白名单移除）
+WHITELIST = [
+    dict(kind='year_gap', market='cn_option', freq='1d', years=(2024, 2025),
+         reason='期权 1d 无 db 源（tushare opt_daily 需 2000 积分）；解除=用 scripts/convert_1m_to_1d.py 由 1m 重采样回补'),
+    dict(kind='timebased_shell', market='cn_option', freq='1d', years=(2024, 2025, 2026),
+         reason='同上（期权 1d 全历史均为空壳层，2026 年 1–2 月亦然）'),
+    dict(kind='parquet_empty', market='cn_option', freq='1d', years=(2024, 2025),
+         reason='同上'),
+    dict(kind='freshness_lag', market='global_fx', freq='1d', years=None,
+         reason='fx 源半数品种停更（2026-07 审计），换源重建待立项；解除=换源后'),
+    dict(kind='freshness_lag', market='cn_option', freq='1d', years=None,
+         reason='同上（期权 1d 边界）'),
+]
+
+# 阈值（集中放置，调整须同时更新 --drill 的对应断言）
+T = dict(
+    gap_min_peer_files=50,      # 同侪中位文件数达到此值才启用断层判定（小市场不比）
+    gap_files_abs=10,           # 文件数 < 此值 且 …
+    gap_ratio=20,               # … < 同侪中位数/20 → 断层（事故形态：2–5 vs 数百）
+    gap_bytes_ratio=50,         # 体量 < 同侪中位数/50（双保险，同侪中位体量 ≥1MB 才比）
+    shell_max_lines=2,          # timebased 日文件 ≤ 此行数 → 空壳
+    shell_family_min=3,         # 同命名族空壳 ≥ 此数 → 聚合成一条族级告警（零散的保持逐条）
+    nan_ratio=0.05,             # parquet OHLC NaN 比例 > 5% → 告警
+    lag_days=7,                 # 1d 最新到货日落后本机最新 > 7 自然日 → 告警
+    keep_days=30,               # 报告滚动保留天数
+)
+
+DC_ALERT_HOOK = '/data/ssd2/finhack-dc/config/alert_webhook.py'
+
+
+def _is_whitelisted(f: dict) -> str | None:
+    for w in WHITELIST:
+        if w['kind'] != f.get('kind') or w['market'] != f.get('market') or w['freq'] != f.get('freq'):
+            continue
+        yrs = w.get('years')
+        if yrs is None:
+            return w['reason']
+        # 聚合 finding 的年份是一个区间：区间内每一年都得在白名单里才放行（任一年不在 = 不放行）
+        if f.get('aggregated'):
+            lo, hi = f.get('years', [None, None])
+            if lo is not None and all(y in yrs for y in range(int(lo), int(hi) + 1)):
+                return w['reason']
+            continue
+        if f.get('year') in yrs:
+            return w['reason']
+    return None
+
+
+# ---------------------------------------------------------------- 1. 年度断层
+def _scan_year_dir(d: str) -> tuple[int, int]:
+    n = b = 0
+    with os.scandir(d) as it:
+        for e in it:
+            if e.name.endswith('.csv'):
+                try:
+                    b += e.stat().st_size
+                    n += 1
+                except OSError:
+                    pass
+    return n, b
+
+
+def check_year_gap(root: str, year_now: int) -> list[dict]:
+    out = []
+    base = os.path.join(root, 'market', 'kline', 'codebased')
+    if not os.path.isdir(base):
+        return out
+    for market in sorted(os.listdir(base)):
+        mdir = os.path.join(base, market)
+        if not os.path.isdir(mdir):
+            continue
+        for freq in sorted(os.listdir(mdir)):
+            fdir = os.path.join(mdir, freq)
+            if not os.path.isdir(fdir):
+                continue
+            years = sorted(int(y) for y in os.listdir(fdir) if y.isdigit() and os.path.isdir(os.path.join(fdir, y)))
+            if len(years) < 4:
+                continue                                  # 无同侪可比
+            stat = {}
+            for y in years:
+                stat[y] = _scan_year_dir(os.path.join(fdir, str(y)))
+            # 同侪 = 去掉首年（历史起点自然少）、当年（进行中）与**空目录年**（从未有数据的年份，
+            # 如 hk_stock/1d 的 1999–2008：目录在、文件 0——不是断层，是数据起点前的占位）
+            peers = [stat[y] for y in years[1:] if y != year_now and stat[y][0] > 0]
+            if len(peers) < 3:
+                continue
+            med_n = statistics.median(p[0] for p in peers)
+            med_b = statistics.median(p[1] for p in peers)
+            if med_n < T['gap_min_peer_files']:
+                continue                                  # 小市场/小频率不比
+            for y in years:
+                if y == years[0] or y == year_now:
+                    continue
+                n, b = stat[y]
+                if n == 0:
+                    # 空年份目录：只有「parquet 里明明有数据、csv 层却空了」才是事故（csv 丢失）；
+                    # parquet 也没有/也为空 → 从未有数据，记 info 不告警。
+                    pq_rows = _parquet_rows(fdir, y)
+                    if pq_rows and pq_rows > 0:
+                        out.append(dict(kind='csv_layer_lost', market=market, freq=freq, year=y,
+                                        files=0, parquet_rows=pq_rows))
+                    else:
+                        out.append(dict(kind='empty_year_dir', market=market, freq=freq, year=y, files=0,
+                                        info_only=True))
+                    continue
+                if n < T['gap_files_abs'] and n < med_n / T['gap_ratio'] and \
+                        (med_b < 1024 * 1024 or b < med_b / T['gap_bytes_ratio']):
+                    out.append(dict(kind='year_gap', market=market, freq=freq, year=y,
+                                    files=n, bytes=b, peer_median_files=int(med_n),
+                                    peer_median_bytes=int(med_b)))
+    return out
+
+
+_PQ_ROWS_CACHE: dict = {}       # 单次体检级缓存（run_checks 开头清空——文件可能在两次体检之间被重建/删除）
+
+
+def _parquet_rows(fdir: str, year: int) -> int:
+    """{year}.parquet 的行数（不存在/不可读 → 0）。"""
+    p = os.path.join(fdir, f'{year}.parquet')
+    if p not in _PQ_ROWS_CACHE:
+        try:
+            import pyarrow.parquet as pq
+            _PQ_ROWS_CACHE[p] = pq.ParquetFile(p).metadata.num_rows if os.path.exists(p) else 0
+        except Exception:                                  # noqa: BLE001
+            _PQ_ROWS_CACHE[p] = 0
+    return _PQ_ROWS_CACHE[p]
+
+
+# ---------------------------------------------------------------- 2. timebased 空壳
+def _count_lines_fast(p: str) -> int:
+    with open(p, 'rb') as f:
+        raw = f.read(65536)
+    nl = raw.count(b'\n')
+    if len(raw) < 65536:
+        # 精确：无表头格式，最后一个换行可有无
+        return nl + (1 if raw and not raw.endswith(b'\n') else 0)
+    return nl                                           # ≥3 即健康，无需精确
+
+
+def _sample_day_files(fdir: str, year_now: int, rng: random.Random, per_year=4) -> list[str]:
+    """抽样日文件：非当年每年随机 per_year 个（固定种子可复现）；当年**最新月全检**
+    （最新的日文件最该全检——夜链刚写的就是它们）+ 前两月各随机 2 个。"""
+    months = sorted(d for d in os.listdir(fdir) if d.isdigit() and len(d) == 2)
+    if not months:
+        return []
+    picks = []
+
+    def _one(m: str) -> None:
+        mdir = os.path.join(fdir, m)
+        days = sorted(d for d in os.listdir(mdir) if d.isdigit() and len(d) == 2)
+        if not days:
+            return
+        ddir = os.path.join(mdir, rng.choice(days))
+        for fn in sorted(os.listdir(ddir)):
+            if fn.endswith('.csv'):
+                picks.append(os.path.join(ddir, fn))
+                break
+
+    if int(os.path.basename(fdir)) == year_now:
+        latest = os.path.join(fdir, months[-1])
+        for d in sorted(x for x in os.listdir(latest) if x.isdigit() and len(x) == 2):
+            ddir = os.path.join(latest, d)
+            for fn in sorted(os.listdir(ddir)):
+                if fn.endswith('.csv'):
+                    picks.append(os.path.join(ddir, fn))
+                    break
+        for m in months[-3:-1]:
+            _one(m); _one(m)
+    else:
+        for _ in range(per_year):
+            _one(rng.choice(months))
+    return picks
+
+
+def check_timebased_shell(root: str, year_now: int, seed=42) -> list[dict]:
+    out = []
+    base = os.path.join(root, 'market', 'kline', 'timebased')
+    if not os.path.isdir(base):
+        return out
+    rng = random.Random(seed)
+    for market in sorted(os.listdir(base)):
+        mdir = os.path.join(base, market)
+        if not os.path.isdir(mdir):
+            continue
+        for freq in sorted(os.listdir(mdir)):
+            fdir = os.path.join(mdir, freq)
+            if not os.path.isdir(fdir):
+                continue
+            for y in sorted(d for d in os.listdir(fdir) if d.isdigit() and len(d) == 4):
+                ydir = os.path.join(fdir, y)
+                if not os.path.isdir(ydir):
+                    continue
+                for p in _sample_day_files(ydir, year_now, rng):
+                    try:
+                        n = _count_lines_fast(p)
+                    except OSError:
+                        continue
+                    if n <= T['shell_max_lines']:
+                        rel = os.path.relpath(p, root)
+                        out.append(dict(kind='timebased_shell', market=market, freq=freq,
+                                        year=int(y), lines=n, file=rel,
+                                        name=os.path.basename(p),
+                                        sibling=_fattest_sibling(p)))
+    return _aggregate_shells(out)
+
+
+def _fattest_sibling(p: str) -> str:
+    """同一日目录里行数最多的**其他** csv 文件名（空壳的「完整数据在哪」线索；没有则空串）。
+
+    实证：cn_fund/1d 2010–2025 每个交易日目录里 cn_fund_kline_1d.csv 恒为 1 行，完整数据在
+    cn_fund_kline_merged.csv——而读取层的优先名恰是前者（data.py:868-879）。
+    """
+    d = os.path.dirname(p)
+    best, best_n = '', 0
+    try:
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith('.csv') and fn != os.path.basename(p):
+                try:
+                    m = _count_lines_fast(os.path.join(d, fn))
+                except OSError:
+                    continue
+                if m > best_n:
+                    best, best_n = fn, m
+    except OSError:
+        pass
+    return best if best_n > T['shell_max_lines'] else ''
+
+
+def _aggregate_shells(findings: list[dict]) -> list[dict]:
+    """同一 (market, freq, 文件名族) 的空壳聚合成一条——否则 cn_fund 一族一天一条、年年刷屏。
+
+    首跑基线实测：cn_fund/1d 的 _kline_1d.csv 族 64 条逐日告警，信息量等于 1 条族级告警。
+    零散（< shell_family_min 个抽样）的保持逐条——它们更可能是新发故障。
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for f in findings:
+        groups.setdefault((f['market'], f['freq'], f.get('name', '')), []).append(f)
+    out = []
+    for (market, freq, name), fs in sorted(groups.items()):
+        if len(fs) < T['shell_family_min']:
+            out.extend(fs)
+            continue
+        fs = sorted(fs, key=lambda x: x['year'])
+        sib = next((f.get('sibling') for f in fs if f.get('sibling')), '')
+        out.append(dict(kind='timebased_shell', market=market, freq=freq, aggregated=True,
+                        name=name, count=len(fs), years=[fs[0]['year'], fs[-1]['year']],
+                        lines_max=max(f['lines'] for f in fs), sample=fs[0]['file'],
+                        sibling=sib))
+    return out
+
+
+# ---------------------------------------------------------------- 3. parquet
+def check_parquet(root: str, year_now: int, nan_years=2) -> list[dict]:
+    out = []
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        return [dict(kind='checker_error', where='pyarrow', detail='pyarrow 不可用')]
+    base = os.path.join(root, 'market', 'kline', 'codebased')
+    if not os.path.isdir(base):
+        return out
+    for market in sorted(os.listdir(base)):
+        mdir = os.path.join(base, market)
+        if not os.path.isdir(mdir):
+            continue
+        for freq in sorted(os.listdir(mdir)):
+            fdir = os.path.join(mdir, freq)
+            if not os.path.isdir(fdir):
+                continue
+            pq_files = sorted(f for f in os.listdir(fdir) if f.endswith('.parquet'))
+            for fn in pq_files:
+                y = int(fn[:4]) if fn[:4].isdigit() else None
+                p = os.path.join(fdir, fn)
+                try:
+                    pf = pq.ParquetFile(p)
+                    md = pf.metadata
+                    names = set(pf.schema_arrow.names)
+                except Exception as e:                     # noqa: BLE001
+                    out.append(dict(kind='parquet_unreadable', market=market, freq=freq, year=y,
+                                    file=os.path.relpath(p, root), detail=str(e)[:120]))
+                    continue
+                if md.num_rows == 0:
+                    out.append(dict(kind='parquet_empty', market=market, freq=freq, year=y,
+                                    file=os.path.relpath(p, root), rows=0))
+                    continue
+                missing = [c for c in KLINE_COLS if c not in names]
+                if missing:
+                    out.append(dict(kind='parquet_missing_cols', market=market, freq=freq, year=y,
+                                    file=os.path.relpath(p, root), missing=missing))
+                # OHLC NaN 比例：只抽样最近 nan_years 年。**读取必须有界**——1m 的年度 parquet 单个
+                # ~680MB（数亿行），整表 read_table 会把体检进程吃到几十 GB（实测 RSS 28GB）。
+                # 小文件全读；大文件按 row group 抽首/中/尾 3 组。统计用 arrow 向量化（to_pylist 循环慢百倍）。
+                if y is not None and y > year_now - nan_years and y <= year_now and not missing:
+                    try:
+                        bad, n = _nan_ratio(pf, md)
+                        if n:
+                            ratio = bad / n
+                            if ratio > T['nan_ratio']:
+                                out.append(dict(kind='parquet_nan', market=market, freq=freq, year=y,
+                                                file=os.path.relpath(p, root), rows_sampled=n,
+                                                nan_ratio=round(ratio, 4)))
+                    except Exception as e:                 # noqa: BLE001
+                        out.append(dict(kind='parquet_unreadable', market=market, freq=freq, year=y,
+                                        file=os.path.relpath(p, root), detail='NaN 抽样失败: ' + str(e)[:100]))
+    return out
+
+
+def _nan_ratio(pf, md, max_full_rows: int = 5_000_000) -> tuple[int, int]:
+    """返回 (OHLC 任一列为 null/NaN 的最大行数, 抽样行数)。
+
+    小文件全读；大文件抽首/中/尾 3 个 row group（必含末组——夜链刚追加的数据在尾部）。
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    def _worst(tb) -> tuple[int, int]:
+        worst = 0
+        for c in OHLC:
+            col = tb.column(c)
+            if not pa.types.is_floating(col.type):
+                continue                          # 非浮点列无 NaN 语义（缺失在 arrow 里是 null，由 null_count 计）
+            nans = pc.sum(pc.is_nan(col)).as_py() or 0
+            worst = max(worst, col.null_count + int(nans))
+        return worst, tb.num_rows
+
+    if md.num_rows <= max_full_rows:
+        return _worst(pf.read(columns=list(OHLC)))
+    n_rg = md.num_row_groups
+    idx = sorted({0, n_rg // 2, n_rg - 1}) if n_rg >= 3 else list(range(n_rg))
+    bad = n = 0
+    for i in idx:
+        b, m = _worst(pf.read_row_group(i, columns=list(OHLC)))
+        bad += b
+        n += m
+    return bad, n
+
+
+# ---------------------------------------------------------------- 4. 0 字节文件
+def _iter_zero_byte(dirs: list[str]) -> list[str]:
+    out = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if e.is_file() and e.stat().st_size == 0:
+                        out.append(e.path)
+                except OSError:
+                    pass
+    return out
+
+
+def check_zero_byte(root: str, year_now: int) -> list[dict]:
+    dirs = []
+    for layer in ('codebased', 'timebased'):
+        base = os.path.join(root, 'market', 'kline', layer)
+        if not os.path.isdir(base):
+            continue
+        for market in os.listdir(base):
+            for freq in ('1d', '1m'):
+                fdir = os.path.join(base, market, freq)
+                if layer == 'codebased' and os.path.isdir(fdir):
+                    dirs += [fdir, os.path.join(fdir, str(year_now))]     # parquet 所在层 + 当年 csv
+    for sub in ('market/list', 'market/reference'):
+        dirs.append(os.path.join(root, sub))
+    return [dict(kind='zero_byte', file=os.path.relpath(p, root)) for p in _iter_zero_byte(dirs)]
+
+
+# ---------------------------------------------------------------- 5. 到货新鲜度（相对比较，免交易日历）
+def _latest_day_dir(fdir: str) -> str | None:
+    if not os.path.isdir(fdir):
+        return None
+    years = sorted(d for d in os.listdir(fdir) if d.isdigit() and len(d) == 4)
+    for y in reversed(years[-2:]):
+        ydir = os.path.join(fdir, y)
+        months = sorted(d for d in os.listdir(ydir) if d.isdigit() and len(d) == 2)
+        for m in reversed(months):
+            mdir = os.path.join(ydir, m)
+            days = sorted(d for d in os.listdir(mdir) if d.isdigit() and len(d) == 2)
+            if days:
+                return f'{y}{m}{days[-1]}'
+    return None
+
+
+def check_freshness(root: str, year_now: int) -> tuple[list[dict], dict]:
+    out, info = [], {'latest_day': {}}
+    base = os.path.join(root, 'market', 'kline', 'timebased')
+    if not os.path.isdir(base):
+        return out, info
+    latest = {}
+    for market in sorted(os.listdir(base)):
+        d = _latest_day_dir(os.path.join(base, market, '1d'))
+        if d:
+            latest[market] = d
+    info['latest_day'] = latest
+    if not latest:
+        return out, info
+    top = max(latest.values())
+    top_dt = _dt.datetime.strptime(top, '%Y%m%d')
+    for market, d in latest.items():
+        lag = (top_dt - _dt.datetime.strptime(d, '%Y%m%d')).days
+        if lag > T['lag_days']:
+            out.append(dict(kind='freshness_lag', market=market, freq='1d', latest=d,
+                            system_latest=top, lag_days=lag))
+    return out, info
+
+
+# ---------------------------------------------------------------- 6. 停更指数占比（M3-6 遗留步骤 3）
+def check_stale_index(root: str) -> tuple[list[dict], dict]:
+    stale = os.path.join(root, 'market', 'reference', 'index_stale_list.csv')
+    lst = os.path.join(root, 'market', 'reference', 'cn_index', 'cn_index_list.csv')   # 指数清单（含已终止）
+    if not os.path.exists(stale):
+        # 只有在 cn_index 确实是本项目的一个市场时才要求名单（空项目/新项目没有该市场不算缺失）
+        if not os.path.isdir(os.path.join(root, 'market', 'kline', 'codebased', 'cn_index')):
+            return [], {'stale_index': 'skipped(无 cn_index 市场)'}
+        return [dict(kind='stale_list_missing', file=os.path.relpath(stale, root) if os.path.exists(root) else stale,
+                     detail='停更名单未生成：python scripts/build_index_stale_list.py')], {}
+    n_stale = max(0, sum(1 for _ in open(stale, encoding='utf-8')) - 1)      # 仅表头/空文件 → 0，不出现 -1
+    n_all = max(0, sum(1 for _ in open(lst, encoding='utf-8')) - 1) if os.path.exists(lst) else None
+    ratio = round(n_stale / n_all, 4) if n_all else None
+    return [], {'stale_index': {'stale': n_stale, 'total': n_all, 'ratio': ratio}}
+
+
+# ---------------------------------------------------------------- 报告 / diff / 滚动 / 告警
+def _key(f: dict) -> tuple:
+    """diff 用的稳定键——不含会随抽样/时间漂移的字段（count、bytes、lines、lag_days）。"""
+    if f.get('aggregated'):
+        return (f.get('kind'), f.get('market'), f.get('freq'), f.get('name'))
+    return (f.get('kind'), f.get('market'), f.get('freq'), f.get('year'), f.get('file'))
+
+
+def run_checks(root: str, now: _dt.datetime | None = None) -> tuple[list[dict], dict]:
+    now = now or _dt.datetime.now()
+    t0 = time.time()
+    _PQ_ROWS_CACHE.clear()                                # 缓存只在单次体检内有效
+    findings, info = [], {'duration_by_check': {}}
+    for name, fn in (('year_gap', lambda: check_year_gap(root, now.year)),
+                     ('timebased_shell', lambda: check_timebased_shell(root, now.year)),
+                     ('parquet', lambda: check_parquet(root, now.year)),
+                     ('zero_byte', lambda: check_zero_byte(root, now.year)),
+                     ('freshness', lambda: check_freshness(root, now.year)),
+                     ('stale_index', lambda: check_stale_index(root))):
+        tc = time.time()
+        try:
+            r = fn()
+        except Exception as e:                             # noqa: BLE001 单项失败不影响其余检查
+            r = ([dict(kind='checker_error', where=name, detail=f'{type(e).__name__}: {str(e)[:160]}')], {})
+        if isinstance(r, tuple):
+            r, extra = r
+            info.update(extra or {})
+        findings.extend(r)
+        info['duration_by_check'][name] = round(time.time() - tc, 2)
+    for f in findings:
+        reason = _is_whitelisted(f)
+        if reason:
+            f['whitelisted'] = reason
+    info['duration_s'] = round(time.time() - t0, 1)
+    # info_only（如从未有数据的空年份目录）只记数不告警——不是事故，是数据起点的占位
+    info['info_only_counts'] = {}
+    info['info_only_samples'] = {}
+    keep = []
+    for f in findings:
+        if f.pop('info_only', False):
+            k = f.get('kind', '?')
+            info['info_only_counts'][k] = info['info_only_counts'].get(k, 0) + 1
+            samples = info['info_only_samples'].setdefault(k, [])
+            if len(samples) < 5:
+                samples.append(f)
+            continue
+        keep.append(f)
+    return keep, info
+
+
+def _prev_report(out_dir: str, today: str) -> dict | None:
+    if not os.path.isdir(out_dir):
+        return None
+    days = sorted(d for d in os.listdir(out_dir) if re.fullmatch(r'\d{8}', d) and d < today
+                  and os.path.exists(os.path.join(out_dir, d, 'report.json')))
+    if not days:
+        return None
+    try:
+        return json.load(open(os.path.join(out_dir, days[-1], 'report.json'), encoding='utf-8'))
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def rotate_reports(out_dir: str, today: str, keep_days: int) -> list[str]:
+    """只删 out_dir 下「8 位数字日期且含 report.json」且早于保留期的目录——自产目录，范围严格。"""
+    removed = []
+    cutoff = (_dt.datetime.strptime(today, '%Y%m%d') - _dt.timedelta(days=keep_days)).strftime('%Y%m%d')
+    if not os.path.isdir(out_dir):
+        return removed
+    for d in sorted(os.listdir(out_dir)):
+        full = os.path.join(out_dir, d)
+        if re.fullmatch(r'\d{8}', d) and d < cutoff and os.path.exists(os.path.join(full, 'report.json')):
+            shutil.rmtree(full)
+            removed.append(d)
+    return removed
+
+
+def format_finding(f: dict) -> str:
+    """单条异常 → 一行人话。按 kind 分派（无 market/freq 的检查项不再渲染出孤立的「 / 」）。"""
+    k = f.get('kind')
+    loc = ''
+    if f.get('market'):
+        loc = f"{f['market']}/{f.get('freq', '')}"
+        if f.get('year') is not None:
+            loc += f" {f['year']}"
+    if k == 'year_gap':
+        return f"年度断层 {loc}：仅 {f.get('files')} 个文件（同侪中位 {f.get('peer_median_files')}）"
+    if k == 'csv_layer_lost':
+        return f"csv 层丢失 {loc}：目录为空，但 {f.get('year')}.parquet 有 {f.get('parquet_rows')} 行"
+    if k == 'timebased_shell':
+        if f.get('aggregated'):
+            lo, hi = f.get('years', [None, None])
+            sib = f"；同目录完整数据在 {f['sibling']}" if f.get('sibling') else ''
+            return (f"日文件空壳族 {loc} {lo}–{hi}：{f.get('name')} 抽样 {f.get('count')} 个全为空壳"
+                    f"（≤{f.get('lines_max')} 行{sib}），如 {f.get('sample', '')}")
+        return f"日文件空壳 {loc}：仅 {f.get('lines')} 行 {f.get('file', '')}"
+    if k == 'parquet_empty':
+        return f"parquet 空 {loc} {f.get('file', '')}"
+    if k == 'parquet_missing_cols':
+        return f"parquet 缺列 {loc}：{f.get('missing')} {f.get('file', '')}"
+    if k == 'parquet_nan':
+        return f"parquet OHLC NaN 超阈 {loc}：{f.get('nan_ratio')} {f.get('file', '')}"
+    if k == 'parquet_unreadable':
+        return f"parquet 不可读 {loc} {f.get('file', '')} {f.get('detail', '')}"
+    if k == 'freshness_lag':
+        return f"到货落后 {loc}：最新 {f.get('latest')}，落后本机最新 {f.get('lag_days')} 天"
+    if k == 'zero_byte':
+        return f"空文件 {f.get('file', '')}"
+    if k == 'stale_list_missing':
+        return f"停更名单缺失 {f.get('detail', '')}"
+    return f"{k} {loc} {f.get('file', '')} {f.get('detail', '')}".strip()
+
+
+def format_alerts(report: dict) -> str:
+    new = report.get('new_alerts', [])
+    lines = [f"[数据体检] {report['date']} 新增异常 {len(new)} 项（全量异常 {len(report.get('alerts', []))}，"
+             f"白名单 {len(report.get('whitelisted', []))}，耗时 {report['info'].get('duration_s')}s）"]
+    for f in new[:20]:
+        lines.append(f"  · {f.get('kind')}｜{format_finding(f)}")
+    if len(new) > 20:
+        lines.append(f"  … 另 {len(new) - 20} 项见 {report.get('report_path', 'report.json')}")
+    return '\n'.join(lines)
+
+
+def send_webhook(text: str) -> bool:
+    url = os.environ.get('DAILY_CHECK_WEBHOOK', '').strip()
+    if url:
+        import urllib.request
+        data = json.dumps({'msg_type': 'text', 'content': {'text': text}}).encode()
+        req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+        except Exception as e:                             # noqa: BLE001
+            print(f'[daily_check] webhook POST 失败: {e}', flush=True)
+            return False
+    if os.path.exists(DC_ALERT_HOOK):
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('dc_alert_webhook', DC_ALERT_HOOK)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return bool(mod.send(text))
+        except Exception as e:                             # noqa: BLE001
+            print(f'[daily_check] 调度台告警通道失败: {e}', flush=True)
+            return False
+    print('[daily_check] 告警通道未配置(DAILY_CHECK_WEBHOOK / 调度台 alert_webhook.py)，告警仅记报告', flush=True)
+    return False
+
+
+def run(root: str, out_dir: str, now: _dt.datetime | None = None, webhook: bool = False,
+        keep_days: int | None = None) -> tuple[dict, int]:
+    now = now or _dt.datetime.now()
+    today = now.strftime('%Y%m%d')
+    findings, info = run_checks(root, now)
+    alerts = [f for f in findings if not f.get('whitelisted')]
+    whitelisted = [f for f in findings if f.get('whitelisted')]
+    prev = _prev_report(out_dir, today)
+    prev_keys = {_key(f) for f in (prev or {}).get('alerts', [])}
+    new_alerts = [f for f in alerts if _key(f) not in prev_keys] if prev else alerts
+    day_dir = os.path.join(out_dir, today)
+    os.makedirs(day_dir, exist_ok=True)
+    # 报告目录非敏感，且夜链（root）与手工巡检（woldy）都要写同一天的目录/覆盖 latest.json——
+    # 放开 group/other 读写，避免「白天手跑建了目录、夜里 root 写不进」或反之的权限互撞。
+    for _d in (out_dir, day_dir):
+        try:
+            os.chmod(_d, 0o777)
+        except OSError:
+            pass
+    report = dict(date=today, generated_at=now.isoformat(timespec='seconds'), root=root,
+                  prev_date=(prev or {}).get('date'), info=info,
+                  alerts=alerts, whitelisted=whitelisted, new_alerts=new_alerts,
+                  report_path=os.path.join(day_dir, 'report.json'))
+    tmp = report['report_path'] + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o666)
+    os.replace(tmp, report['report_path'])
+    latest_tmp = os.path.join(out_dir, 'latest.json.tmp')
+    shutil.copyfile(report['report_path'], latest_tmp)
+    os.chmod(latest_tmp, 0o666)
+    os.replace(latest_tmp, os.path.join(out_dir, 'latest.json'))
+    report['removed_old_reports'] = rotate_reports(out_dir, today, keep_days if keep_days is not None else T['keep_days'])
+    rc = 2 if new_alerts else 0
+    report['webhook_sent'] = bool(new_alerts and webhook and send_webhook(format_alerts(report)))
+    with open(report['report_path'], 'w', encoding='utf-8') as f:   # 回写发送结果（不更新 latest 的 diff 语义）
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    return report, rc
+
+
+# ---------------------------------------------------------------- 告警演练（对赌：干净树零误报 + 逐项投放必检出）
+def _mk_tree(root: str) -> None:
+    """迷你数据树：2 市场 × 2 频率 × 2019–当年，每年 100 个 200 行 csv + 健康 parquet + 近期 timebased
+    + 停更名单/指数清单。文件数取 100 而非更小：断层阈值 gap_ratio=20 要求同侪中位 ≥100 才能让
+    「仅剩 2 个」稳定落入判定区（与真实数据数百–数千文件/年的量级同侧）。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    now = _dt.datetime.now()
+    for market in ('ma', 'mb'):
+        for freq in ('1d', '1m'):
+            fdir = os.path.join(root, 'market', 'kline', 'codebased', market, freq)
+            os.makedirs(fdir, exist_ok=True)
+            for y in range(2019, now.year + 1):
+                ydir = os.path.join(fdir, str(y))
+                os.makedirs(ydir, exist_ok=True)
+                for i in range(100):
+                    with open(os.path.join(ydir, f'{i:03d}.csv'), 'w') as f:
+                        f.write(f'20{y % 100:02d}-06-0{(i % 9) + 1} 09:30:00+08:00,{i:03d},1,2,0.5,1.5,10,15\n' * 200)
+                rows = [{'time': f'{y}-06-01', 'code': f'{i:03d}', 'open': 1.0, 'high': 2.0, 'low': 0.5,
+                         'close': 1.5, 'volume': 10, 'amount': 15} for i in range(100)]
+                pq.write_table(pa.Table.from_pylist(rows), os.path.join(fdir, f'{y}.parquet'))
+    for market in ('ma', 'mb'):
+        tdir = os.path.join(root, 'market', 'kline', 'timebased', market, '1d')
+        for back in range(1, 6):
+            d = now - _dt.timedelta(days=back)
+            dd = os.path.join(tdir, d.strftime('%Y'), d.strftime('%m'), d.strftime('%d'))
+            os.makedirs(dd, exist_ok=True)
+            with open(os.path.join(dd, f'{market}_kline_merged.csv'), 'w') as f:
+                f.write('2026-01-01 09:30:00+08:00,x,1,2,0.5,1.5,10,15\n' * 50)
+    # 停更名单 + 指数清单（M3-6 产物；缺名单会被体检提醒，迷你树补齐以验证「干净树零告警」）
+    os.makedirs(os.path.join(root, 'market', 'reference', 'cn_index'), exist_ok=True)
+    with open(os.path.join(root, 'market', 'reference', 'index_stale_list.csv'), 'w') as f:
+        f.write('code,name,exchange,last_trade_date,days_stale,last_data_year,stale_flag\n'
+                + ''.join(f'80100{i}.SI,终止指数{i},SZSE,2010-04-09,6052,2010,other_stale\n' for i in range(10)))
+    with open(os.path.join(root, 'market', 'reference', 'cn_index', 'cn_index_list.csv'), 'w') as f:
+        f.write('code,name,exchange\n' + ''.join(f'{i:06d}.SH,指数{i},SSE\n' for i in range(100)))
+
+
+def run_drill(verbose: bool = True) -> bool:
+    import tempfile
+    ok = True
+
+    def expect(cond: bool, label: str):
+        nonlocal ok
+        ok = ok and bool(cond)
+        if verbose:
+            print(('  ✅ ' if cond else '  ❌ ') + label, flush=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, out = os.path.join(tmp, 'data'), os.path.join(tmp, 'checks')
+        now = _dt.datetime.now()
+        _mk_tree(root)
+
+        def kinds():
+            return sorted({(f['kind'], f.get('market')) for f in run_checks(root, now)[0]})
+
+        # 对赌①：干净树零告警（体检不误报）
+        clean, _ = run_checks(root, now)
+        expect(not [f for f in clean if not f.get('whitelisted')], '干净树零告警')
+
+        # 对赌②：year_gap——把 ma/1d/2021 的 100 个文件删到只剩 2 个（事故形态：仅 2–5 文件 vs 同侪数百）
+        yd = os.path.join(root, 'market', 'kline', 'codebased', 'ma', '1d', '2021')
+        keep = sorted(os.listdir(yd))[:2]
+        for fn in os.listdir(yd):
+            if fn not in keep:
+                os.remove(os.path.join(yd, fn))
+        hit = [f for f in run_checks(root, now)[0] if f['kind'] == 'year_gap']
+        expect(len(hit) == 1 and hit[0]['market'] == 'ma' and hit[0]['year'] == 2021 and hit[0]['files'] == 2,
+               'year_gap：100→2 个文件被检出（且只有它被检出）')
+        for i in range(100):                               # 复原
+            with open(os.path.join(yd, f'{i:03d}.csv'), 'w') as f:
+                f.write('x\n' * 200)
+
+        # 对赌③：timebased_shell——把**最新**的日文件改成 1 行（当年最新月全检，必然抽中）
+        tdir = os.path.join(root, 'market', 'kline', 'timebased', 'ma', '1d')
+        shell = max((os.path.join(dp, fn) for dp, dn, fns in os.walk(tdir) for fn in fns), key=lambda p: p)
+        open(shell, 'w').write('only,one,row\n')
+        hit = [f for f in run_checks(root, now)[0] if f['kind'] == 'timebased_shell']
+        expect(len(hit) == 1 and hit[0]['file'] == os.path.relpath(shell, root) and hit[0]['lines'] == 1,
+               'timebased_shell：最新日文件被改成 1 行即被检出（且只有它）')
+        with open(shell, 'w') as f:
+            f.write('x\n' * 50)
+
+        # 对赌④：zero_byte——投放空文件
+        zf = os.path.join(root, 'market', 'list', 'ma.csv')
+        os.makedirs(os.path.dirname(zf), exist_ok=True)
+        open(zf, 'w').close()
+        hit = [f for f in run_checks(root, now)[0] if f['kind'] == 'zero_byte']
+        expect(len(hit) == 1 and hit[0]['file'] == os.path.relpath(zf, root), 'zero_byte：空文件被检出')
+        os.remove(zf)
+
+        # 对赌⑤：freshness_lag——mb 落后 20 天（相对比较，免日历）
+        mb = os.path.join(root, 'market', 'kline', 'timebased', 'mb', '1d')
+        shutil.rmtree(mb)
+        old = now - _dt.timedelta(days=20)
+        dd = os.path.join(mb, old.strftime('%Y'), old.strftime('%m'), old.strftime('%d'))
+        os.makedirs(dd)
+        with open(os.path.join(dd, 'mb_kline_merged.csv'), 'w') as f:
+            f.write('x\n' * 50)
+        hit = [f for f in run_checks(root, now)[0] if f['kind'] == 'freshness_lag']
+        expect(len(hit) == 1 and hit[0]['market'] == 'mb' and hit[0]['lag_days'] >= T['lag_days'],
+               f'freshness_lag：落后 ~19–20 天被检出（阈值 {T["lag_days"]}），领先者不报')
+
+        # 对赌⑥：parquet_empty + 白名单不报警 + diff + 滚动（走完整 run）
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        pq.write_table(pa.table({c: [] for c in KLINE_COLS}),
+                       os.path.join(root, 'market', 'kline', 'codebased', 'ma', '1d', '2019.parquet'))
+        rep1, rc1 = run(root, out, now=now, webhook=False, keep_days=30)
+        k1 = {(f['kind'], f.get('market')) for f in rep1['new_alerts']}
+        expect(rc1 == 2 and ('parquet_empty', 'ma') in k1 and ('year_gap', 'ma') not in k1
+               and ('timebased_shell', 'ma') not in k1 and ('zero_byte', 'ma') not in k1,
+               '首日报告：空 parquet + freshness_lag 为新增异常（rc=2），已复原项不报')
+
+        # 白名单：模拟 cn_option/1d/2024 断层 → 进 whitelisted 不进 alerts
+        od = os.path.join(root, 'market', 'kline', 'codebased', 'cn_option', '1d')
+        for y in range(2019, 2026):
+            os.makedirs(os.path.join(od, str(y)), exist_ok=True)
+            for i in range(80):
+                open(os.path.join(od, str(y), f'{i}.csv'), 'w').write('x\n' * 200)
+        for fn in os.listdir(os.path.join(od, '2024')):
+            os.remove(os.path.join(od, '2024', fn))
+        for i in range(3):
+            open(os.path.join(od, '2024', f'{i}.csv'), 'w').write('x\n')
+        rep2, rc2 = run(root, out, now=now + _dt.timedelta(days=1), webhook=False, keep_days=30)
+        wl = [f for f in rep2['whitelisted'] if f['kind'] == 'year_gap' and f.get('market') == 'cn_option' and f.get('year') == 2024]
+        expect(len(wl) == 1 and not [f for f in rep2['alerts'] if f.get('market') == 'cn_option' and f.get('year') == 2024],
+               '白名单：cn_option/1d/2024 断层只记不报')
+        k2 = {(f['kind'], f.get('market')) for f in rep2['new_alerts']}
+        expect(rc2 == 0 and not k2, '次日 diff：持续存在的异常不算新增（rc=0）')
+
+        # 滚动：造一个 40 天前的旧报告目录 + 一个不该删的非报告目录
+        old_day = (now - _dt.timedelta(days=40)).strftime('%Y%m%d')
+        os.makedirs(os.path.join(out, old_day)); open(os.path.join(out, old_day, 'report.json'), 'w').write('{}')
+        os.makedirs(os.path.join(out, 'notes'), exist_ok=True)
+        removed = rotate_reports(out, (now + _dt.timedelta(days=1)).strftime('%Y%m%d'), 30)
+        expect(removed == [old_day] and os.path.isdir(os.path.join(out, 'notes')),
+               '滚动保留：只删 40 天前的报告目录，非报告目录不动')
+
+        # 告警文本可生成且包含关键信息
+        txt = format_alerts(rep1)
+        expect('新增异常' in txt and 'parquet_empty' in txt, '告警文本含新增异常明细')
+
+        # 对赌⑦：空年份目录的两种结局（首跑基线教训：hk_stock/1d 1999–2008 等 21 个空目录曾全是误报）
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        gap_d = os.path.join(root, 'market', 'kline', 'codebased', 'ma', '1d', '2020')
+        for fn in os.listdir(gap_d):
+            os.remove(os.path.join(gap_d, fn))
+        pqf = os.path.join(os.path.dirname(gap_d), '2020.parquet')
+        fs, inf = run_checks(root, now)
+        hit = [f for f in fs if f.get('year') == 2020 and f['market'] == 'ma']
+        expect(len(hit) == 1 and hit[0]['kind'] == 'csv_layer_lost' and hit[0]['parquet_rows'] == 100,
+               'csv_layer_lost：目录空但 parquet 有 100 行 → 告警')
+        os.remove(pqf)                                     # parquet 也没了 → 从未有数据
+        fs, inf = run_checks(root, now)
+        hit = [f for f in fs if f.get('year') == 2020 and f['market'] == 'ma']
+        expect(not hit and inf['info_only_counts'].get('empty_year_dir') == 1,
+               'empty_year_dir：目录与 parquet 都空 → 只记 info 不告警')
+        for i in range(100):                               # 复原
+            with open(os.path.join(gap_d, f'{i:03d}.csv'), 'w') as f:
+                f.write('x\n' * 200)
+        pq.write_table(pa.Table.from_pylist([{'time': '2020-06-01', 'code': f'{i:03d}', 'open': 1.0, 'high': 2.0,
+                                              'low': 0.5, 'close': 1.5, 'volume': 10, 'amount': 15}
+                                             for i in range(100)]), pqf)
+
+        # 对赌⑧：同命名族空壳 ≥3 → 聚合成 1 条（首跑基线：cn_fund 一族 64 条逐日刷屏）
+        # 用 ma（5 个日文件俱在；mb 在对赌⑤已被重建成单日目录，不足 3 个）
+        tdir = os.path.join(root, 'market', 'kline', 'timebased', 'ma', '1d')
+        shells = sorted(os.path.join(dp, fn) for dp, dn, fns in os.walk(tdir) for fn in fns)[:3]
+        for sp in shells:
+            open(sp, 'w').write('only,one\n')
+        hit = [f for f in run_checks(root, now)[0] if f['kind'] == 'timebased_shell' and f['market'] == 'ma']
+        expect(len(hit) == 1 and hit[0].get('aggregated') and hit[0]['count'] == 3 and hit[0]['name'] == 'ma_kline_merged.csv',
+               '空壳族聚合：同族 3 个空壳 → 1 条族级告警（不再逐日刷屏）')
+        for sp in shells:
+            open(sp, 'w').write('x\n' * 50)
+    if verbose:
+        print('[daily_check] 演练结果：', 'ALL PASS' if ok else 'FAIL', flush=True)
+    return ok
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description='每日数据体检（快速模式）')
+    ap.add_argument('--root', default=os.path.join(DEFAULT_PROJECT, 'data'), help='项目 data 根')
+    ap.add_argument('--out', default=None, help='报告目录（默认 {root}/checks）')
+    ap.add_argument('--webhook', action='store_true', help='有新增异常时推送调度台告警通道（默认不发）')
+    ap.add_argument('--keep-days', type=int, default=T['keep_days'])
+    ap.add_argument('--drill', action='store_true', help='告警演练（临时树投放故障，不发送）')
+    a = ap.parse_args(argv)
+    if a.drill:
+        return 0 if run_drill() else 1
+    try:
+        report, rc = run(a.root, a.out or os.path.join(a.root, 'checks'), webhook=a.webhook, keep_days=a.keep_days)
+    except Exception as e:                                 # noqa: BLE001
+        print(f'[daily_check] 体检脚本自身错误: {type(e).__name__}: {e}', flush=True)
+        return 1
+    n_alert, n_wl, n_new = len(report['alerts']), len(report['whitelisted']), len(report['new_alerts'])
+    n_info = sum(report['info'].get('info_only_counts', {}).values())
+    print(f"[daily_check] {report['date']}：全量异常 {n_alert}｜白名单 {n_wl}｜新增 {n_new}｜"
+          f"仅记录 {n_info}｜耗时 {report['info'].get('duration_s')}s｜报告 {report['report_path']}"
+          + (f"｜webhook {'已送达' if report['webhook_sent'] else '未送达/未开启'}" if n_new else ''), flush=True)
+    for f in report['new_alerts'][:20]:
+        print('  · ' + format_finding(f), flush=True)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,223 @@
+#!/bin/bash
+# update_all.sh —— demo_project 1d 数据全链路(自给自足, 不依赖 finhack-dc)
+# ============================================================
+# 只保证 demo_project 自己的 1d 数据正确。所有步都在 demo_project 下跑
+# (sqlite DB / 数据路径都相对 CWD 解析)。所有有 1d 的市场全处理。
+#
+#   1. collector  finhack collector run  --vendor=tushare   (tushare 采入 demo DB)
+#   2. save       finhack collector save --vendor=tushare   (DB 导出 -> timebased/1d CSV; tushare 市场)
+#   3. conv_1d    convert_1m_to_1d.py --mode timebased      (crypto 等无 tushare 1d 的市场, 从 1m 重采样成 timebased 1d)
+#   4. fix        finhack collector fix --auto=true         (仅 --fix 时跑: 用交易日历对比DB, 自动补缺失天+质量异常天)
+#   5. build_parquet  build_codebased_parquet.py            (DB(tushare)/timebased(crypto) -> codebased 1d flat {year}.parquet;
+#                                      增量: 只动当前年+残缺年, 历史年不覆盖 -> 不会再被搞坏。reader 批量查询用)
+#
+# 用法:
+#   ./scripts/update_all.sh                       # 日常: collector→save→conv_1d→build_parquet
+#   ./scripts/update_all.sh --fix                 # 周巡检: 多跑一步 collector fix --auto(补DB缺口/质量异常, 默认扫近6月)
+#   ./scripts/update_all.sh --only build_parquet  # 只跑某一步
+#   ./scripts/update_all.sh --skip collector      # 跳过某步(逗号分隔可多个)
+#   TIMEOUT=3600 ./scripts/update_all.sh          # 每条命令 1h 超时(cron 用)
+#   RESAMPLE_MARKETS="global_cryptospot global_cryptoswap" ./scripts/update_all.sh  # 自定义需从1m重采样的市场
+#   FIX_RANGE_DAYS=365 ./scripts/update_all.sh --fix  # 巡检回看天数(默认180)
+#
+# 设计: flock 单实例; 逐步执行单步失败不中断; 全程带时间戳双写日志。
+# ============================================================
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ---- 配置(均可被环境变量覆盖) ----
+PROJECT_PATH="${PROJECT_PATH:-$(dirname "$SCRIPT_DIR")}"          # 默认 = demo_project
+PYTHON="${PYTHON:-/root/anaconda3/envs/finhack-dev/bin/python}"
+FINHACK="${FINHACK:-/root/anaconda3/envs/finhack-dev/bin/finhack}"
+LOG_DIR="${LOG_DIR:-$PROJECT_PATH/data/logs}"
+TIMEOUT="${TIMEOUT:-0}"            # 单条命令超时秒数; 0 = 不限时
+LOCK_FILE="${LOCK_FILE:-$PROJECT_PATH/data/cache/runtime/update_all.lock}"
+# 无 tushare 1d、需从 1m 重采样成 1d 的市场(crypto 等; us_stock 2026-09 起有 1m 双源数据)
+RESAMPLE_MARKETS="${RESAMPLE_MARKETS:-global_cryptospot global_cryptoswap us_stock}"
+# 因子层(第6/7步): kline -> 基础字段入库的市场(hk_stock 1d 于 2026-10 修复: yfinance 全量回填+每日10:15增量, 加回; 历史年因子需手动补算)
+FACTOR_MARKETS="${FACTOR_MARKETS:-cn_stock cn_fund cn_future global_cryptospot hk_stock}"
+# 基础字段 -> alpha 因子增量重算的市场(当年区间; 其他市场从未算过 alpha, 按需加)
+ALPHA_MARKETS="${ALPHA_MARKETS:-cn_stock}"
+ALPHA_LISTS="${ALPHA_LISTS:-alpha191,alpha101}"
+ALPHA_PROCESS_NUM="${ALPHA_PROCESS_NUM:-16}"   # 显式限制进程数(auto=cpu-1 打满核, 同机有 dashboard server)
+# --fix 巡检: collector fix --auto 扫描补缺口的回看天数(默认近6个月, 越大越全但越慢)
+FIX_RANGE_DAYS="${FIX_RANGE_DAYS:-180}"
+
+export PYTHON
+
+# ---- 参数解析 ----
+declare -A SKIP=()
+ONLY=""
+FIX_ENABLED=0   # --fix: 启用 collector fix 巡检(默认关, 仅周巡检时开)
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip) IFS=',' read -ra _v <<< "$2"; for _x in "${_v[@]}"; do SKIP["$_x"]=1; done; shift 2 ;;
+    --only) ONLY="$2"; shift 2 ;;
+    --fix) FIX_ENABLED=1; shift ;;                      # 启用 fix 巡检步(补 DB 缺口/质量异常)
+    -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,"");print} !/^#/{exit}' "$0"; exit 0 ;;
+    *) echo "未知参数: $1 (见 --help)" >&2; exit 2 ;;
+  esac
+done
+
+STEPS=(collector save conv_1d fix build_parquet factors alpha)
+
+# 校验 --only / --skip 步骤名, 防拼写错误静默失效
+valid_step() { local x="$1"; for s in "${STEPS[@]}"; do [[ "$s" == "$x" ]] && return 0; done; return 1; }
+if [[ -n "$ONLY" ]] && ! valid_step "$ONLY"; then
+  echo "❗ --only 的值非法: '$ONLY'; 可选: ${STEPS[*]}" >&2; exit 2
+fi
+for k in "${!SKIP[@]}"; do
+  valid_step "$k" || { echo "❗ --skip 的值非法: '$k'; 可选: ${STEPS[*]}" >&2; exit 2; }
+done
+
+should_run() {
+  local n="$1"
+  if [[ -n "$ONLY" ]]; then [[ "$n" == "$ONLY" ]];
+  elif [[ "$n" == "fix" ]]; then [[ "$FIX_ENABLED" == "1" ]];   # fix 默认跳过, 仅 --fix 或 --only fix 时跑
+  else [[ -z "${SKIP[$n]:-}" ]]; fi
+}
+
+mkdir -p "$LOG_DIR"
+STAMP=$(date +%Y%m%d_%H%M%S)
+LOG_FILE="$LOG_DIR/update_all_${STAMP}.log"
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG_FILE"; }
+
+# ---- 单实例锁(只读打开 + flock, 跨用户安全) ----
+mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null
+[ -e "$LOCK_FILE" ] || : > "$LOCK_FILE"
+if ! exec 9<"$LOCK_FILE"; then log "❗ 无法打开锁文件 $LOCK_FILE, 退出"; exit 2; fi
+if ! flock -n 9; then log "❗ 已有 update_all 在运行, 退出"; exit 3; fi
+
+# ---- 环境自检 ----
+for f in "$PYTHON" "$FINHACK"; do
+  [[ -x "$f" ]] || { log "❗ 找不到可执行: $f"; exit 2; }
+done
+[[ -d "$PROJECT_PATH" ]] || { log "❗ PROJECT_PATH 不存在: $PROJECT_PATH"; exit 2; }
+
+# 探测有 timebased 1d 的市场(有 year 目录才算)
+markets_with_1d() {
+  local base="$PROJECT_PATH/data/market/kline/timebased" out="" d m
+  [ -d "$base" ] || { echo ""; return; }
+  for d in "$base"/*/1d; do
+    [ -d "$d" ] || continue
+    if compgen -G "$d/[0-9]*" >/dev/null 2>&1; then
+      m="$(basename "$(dirname "$d")")"; out="$out $m"
+    fi
+  done
+  echo "${out# }"
+}
+
+# 在 PROJECT_PATH 下跑一条命令(带 TIMEOUT)
+_run() {
+  if [[ "${TIMEOUT:-0}" -gt 0 ]]; then ( cd "$PROJECT_PATH" && timeout "$TIMEOUT" "$@" )
+  else ( cd "$PROJECT_PATH" && "$@" ); fi
+}
+
+# ---- 单步执行器(单命令: collector / save) ----
+declare -A STATUS=()
+run_step() {
+  local name="$1"; shift
+  if ! should_run "$name"; then log "⏭  [$name] 跳过"; STATUS["$name"]="SKIP"; return 0; fi
+  log "▶️  [$name] 开始"
+  local t0 rc; t0=$(date +%s)
+  _run "$@"; rc=$?
+  local dt=$(( $(date +%s) - t0 ))
+  if [[ $rc -eq 0 ]]; then log "✅ [$name] 成功 (${dt}s)"; STATUS["$name"]="OK";
+  else log "❌ [$name] 失败 rc=$rc (${dt}s)"; STATUS["$name"]="FAIL($rc)"; fi
+}
+
+# ---- 多市场步执行器(conv_1d / tb2cb / cache / factors / alpha) ----
+step_markets() {
+  local name="$1" mkts f=0 t0 rc dt m
+  if ! should_run "$name"; then log "⏭  [$name] 跳过"; STATUS["$name"]="SKIP"; return 0; fi
+  case "$name" in
+    conv_1d) mkts="$RESAMPLE_MARKETS" ;;
+    factors) mkts="$FACTOR_MARKETS" ;;
+    alpha)   mkts="$ALPHA_MARKETS" ;;
+    *)       mkts="$ALL_MKT" ;;
+  esac
+  log "▶️  [$name] 开始 (市场:$mkts)"
+  t0=$(date +%s)
+  for m in $mkts; do
+    [[ -z "$m" ]] && continue
+    case "$name" in
+      conv_1d) _run "$PYTHON" scripts/convert_1m_to_1d.py --market="$m" --mode timebased ;;
+      tb2cb)   _run "$PYTHON" scripts/convert_timebased_to_codebased.py --market="$m" --freq=1d ;;
+      cache)   _run "$FINHACK" kline cache --market="$m" --freq=1d --project_path="$PROJECT_PATH" ;;
+      factors) _run "$PYTHON" /mnt/ssd2/finhack-dev/test/setup_factors_parallel.py "$m" "$_Y01" "$(date +%F)" 0 0 1d ;;
+      alpha)   _run "$PYTHON" scripts/compute_alpha_step.py "$m" "${_Y}0101" now "$ALPHA_LISTS" "$ALPHA_PROCESS_NUM" ;;
+    esac; rc=$?
+    if [[ $rc -ne 0 ]]; then log "  ❌ [$name] $m 失败 rc=$rc"; f=$((f+1)); else log "  ✅ [$name] $m"; fi
+  done
+  dt=$(( $(date +%s) - t0 ))
+  if [[ $f -eq 0 ]]; then log "✅ [$name] 全部成功 (${dt}s)"; STATUS["$name"]="OK";
+  else log "❌ [$name] $f 个市场失败 (${dt}s)"; STATUS["$name"]="FAIL($f)"; fi
+}
+
+log "================ update_all 开始 pid=$$ ================"
+log "PROJECT_PATH=$PROJECT_PATH  PYTHON=$PYTHON  FINHACK=$FINHACK"
+log "RESAMPLE_MARKETS=$RESAMPLE_MARKETS  TIMEOUT=${TIMEOUT}s"
+log "日志: $LOG_FILE"
+
+run_step collector "$FINHACK" collector run  --vendor=tushare --project_path="$PROJECT_PATH"
+run_step save      "$FINHACK" collector save --vendor=tushare --project_path="$PROJECT_PATH"
+step_markets conv_1d                      # crypto 从 1m 重采样出 timebased 1d
+# fix 巡检(仅 --fix 时跑): 用交易日历对比 DB, 自动补缺失天 + 质量异常天。放 build_parquet 前, 补完再生成 parquet
+if should_run fix; then
+  _fix_start=$(date -d "$FIX_RANGE_DAYS days ago" +%Y%m%d 2>/dev/null || date -v-${FIX_RANGE_DAYS}d +%Y%m%d)
+  _fix_end=$(date +%Y%m%d)
+  run_step fix "$FINHACK" collector fix --vendor=tushare --auto=true --start_date="$_fix_start" --end_date="$_fix_end" --project_path="$PROJECT_PATH"
+else
+  log "⏭  [fix] 跳过(用 --fix 启用周巡检)"; STATUS[fix]="SKIP"
+fi
+run_step build_parquet "$PYTHON" scripts/build_codebased_parquet.py   # DB/1m -> codebased 1d flat parquet; 增量(只动当前年+残缺年), 历史年不覆盖 -> 不会再坏
+
+# ---- 因子层(第6/7步): 依赖 codebased parquet, 必须在 build_parquet 后 ----
+# 增量粒度=当年整年: save_factors 按(year,code,factor)整文件覆盖写, 只算年末段会把该年
+# 前面月份抹掉; alpha 单区间=当年 -> is_last_range 强制重算, 不触碰历史年。
+_Y=$(date +%Y); _Y01="$_Y-01-01"
+step_markets factors   # kline -> factors/matrix 基础字段(8字段)当年全量
+step_markets alpha     # 基础字段 -> alpha 因子(当年, compute_alpha_step.py 自带落盘后验)
+# 跨年缺口: 每日 02:00 用当年0101 起算, 旧年 12/31 收盘数据在旧年最后一次运行时还没出 ->
+# 1月前7天用旧年区间再各跑一轮 factors/alpha 收尾(整年覆盖写, 安全幂等)
+if [[ "$(date +%m%d)" -le "0107" && -z "$ONLY" ]]; then
+  _PY=$((_Y - 1))
+  log "▶️  [rollover] 年初收尾: 补 ${_PY} 年 12/31 尾巴"
+  for m in $FACTOR_MARKETS; do
+    _run "$PYTHON" /mnt/ssd2/finhack-dev/test/setup_factors_parallel.py "$m" "${_PY}-01-01" "${_PY}-12-31" 0 0 1d \
+      && log "  ✅ [rollover:factors] $m" || log "  ❌ [rollover:factors] $m"
+  done
+  for m in $ALPHA_MARKETS; do
+    _run "$PYTHON" scripts/compute_alpha_step.py "$m" "${_PY}0101" "${_PY}1231" "$ALPHA_LISTS" "$ALPHA_PROCESS_NUM" \
+      && log "  ✅ [rollover:alpha] $m" || log "  ❌ [rollover:alpha] $m"
+  done
+fi
+
+# ---- M4-3 因子层耗时监控: 日汇总(top10/总耗时) + 7天冷启动 + 2σ 告警(调度台 webhook) ----
+# 读 factors/alpha 步经 taskRunner.factorTiming 落的 records.jsonl; 失败不影响数据链。
+# 曲线查询: python scripts/factor_timing_report.py --curve 7 ; 告警演练: --drill
+if _run "$PYTHON" scripts/factor_timing_report.py; then
+  log "✅ [timing] 因子层耗时汇总完成"
+else
+  log "❌ [timing] 因子层耗时汇总失败(监控辅助链, 不计入数据链失败)"
+fi
+
+# ---- M3-4 每日数据体检(辅助链: 结果不计入数据链失败; 15 分钟上限防拖住夜链) ----
+# 年度断层/csv 层丢失/日文件空壳族/parquet 空或缺列或 OHLC NaN 超阈/空文件/1d 到货落后/停更名单缺失;
+# 只对「相对前一交易日新增」的异常告警(首日基线静默), 已知边界走白名单只记不报。
+# 报告 data/checks/{date}/report.json(滚动 30 天; latest.json 可查); 演练: python scripts/daily_check.py --drill
+# 退出码: 0=无新增异常  2=有新增异常(已推调度台 webhook)  其他=体检脚本自身错误
+( TIMEOUT=900; _run "$PYTHON" scripts/daily_check.py --webhook ); rc=$?
+if [[ $rc -eq 0 ]]; then log "✅ [check] 数据体检完成, 无新增异常"
+elif [[ $rc -eq 2 ]]; then log "⚠️ [check] 数据体检发现新增异常(已告警), 详见 data/checks/latest.json"
+else log "❌ [check] 数据体检脚本自身失败 rc=$rc (监控辅助链, 不计入数据链失败)"; fi
+
+# ---- 汇总 ----
+log "================ 汇总 ================"
+fails=0
+for n in "${STEPS[@]}"; do
+  st="${STATUS[$n]:-NA}"; log "  $n : $st"
+  [[ "$st" == "OK" || "$st" == "SKIP" ]] || fails=$((fails+1))
+done
+log "================ update_all 结束, 失败 $fails ================"
+[[ $fails -eq 0 ]]
