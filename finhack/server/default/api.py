@@ -2306,7 +2306,7 @@ _SUPPLY_ROWS = [
     dict(group='tl', src='yfinance', label='yfinance（hk 1m）', task='yf_1m',
          markets=['hk_stock'], freq='1m', calendar='hk', deadline='11:30'),
     dict(group='tl', src='1d', label='yfinance 回填（hk 1d）', task='hk_1d_daily',
-         markets=['hk_stock'], freq='1d', calendar='hk', deadline='12:00'),
+         markets=['hk_stock'], freq='1d', calendar='hk', deadline='11:25'),   # 与 arrival_check 同值：必须早于 11:30 的检查
     dict(group='tl', src='yfinance', label='yfinance（us 1m）', task='yf_1m',
          markets=['us_stock'], freq='1m', calendar='us_weekday', deadline='11:30'),
     dict(group='tl', src='bn', label='bn（crypto 1m）', task=None,
@@ -2432,6 +2432,9 @@ def data_sources():
                  'markets': [], 'status': 'ok'}
         if exp is None:
             entry['status'] = 'holiday'
+            # 休市/周末也显示「最近一次到货」：断流几天时别让卡片只剩一个「休市」把问题盖住
+            for mk in row['markets']:
+                entry['markets'].append(dict(market=mk, **_supply_scan(mk, row['freq'], row['src'])))
             rows.append(entry)
             continue
         if us_closed and row['calendar'] == 'us_weekday':
