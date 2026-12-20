@@ -16,6 +16,7 @@ CLI / WebUI 对比入口：compare_runs(ids)。
 """
 import json
 import os
+import re
 import subprocess
 import uuid
 from datetime import datetime
@@ -34,6 +35,29 @@ def _json_sql_safe(obj) -> str:
     无损还原；SQL 字面量内不再含裸单引号）。根治而非规避；参数化收口另批。
     """
     return json.dumps(obj, ensure_ascii=True, default=str).replace("'", '\\u0027')
+
+
+_MODEL_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+
+
+def assert_model_id(model_id):
+    """model_id 白名单校验（必须为 32 位小写 hex），不合法抛 ValueError。
+
+    【2026-12 审查修复】DB 门面（MySQL/SQLite/DuckDB 适配器）均 `cursor.execute(sql)` 无参数化，
+    trainer 各入口用 f-string / % 把 model_id 拼进 `hash='...'`——model_id 来自 WebUI/API 参数，
+    是注入面。在所有对外入口（getPredData / score / evaluate_model / pred_daily / monitor_models）
+    先过白名单，等价于参数化的防护效果且改动最小。
+    """
+    if not isinstance(model_id, str) or not _MODEL_ID_RE.match(model_id):
+        raise ValueError(f"非法 model_id {model_id!r}：必须是 32 位小写十六进制（auto_train.hash）")
+    return model_id
+
+
+def assert_model_ids(model_ids):
+    """批量版：列表逐个校验，返回原列表。"""
+    for m in (model_ids or []):
+        assert_model_id(m)
+    return model_ids
 
 
 

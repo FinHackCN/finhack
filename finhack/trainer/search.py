@@ -98,6 +98,11 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
             filter_name=filter_name, processors=processors, code_list=code_list)
         if x_train is None or x_train.empty:
             raise ValueError('训练数据为空')
+        # 【2026-12 审查修复】先留住验证段时间再做逐日 rank IC——原 objective 对全验证集做
+        # 「池化 spearman」：把不同交易日的票混在一起排，结果被牛熊日的截面水平差主导
+        # （高收益日的票整体靠前），优化的不是「同一天内的排序能力」，与指标名
+        # best_valid_rankic 和训练目标（截面选股）不一致，可能选出错误的超参。
+        valid_times = x_valid['time'].values if 'time' in x_valid.columns else None
         for c in ('code', 'time'):
             x_train = x_train.drop(c, axis=1, errors='ignore')
             x_valid = x_valid.drop(c, axis=1, errors='ignore')
@@ -108,8 +113,6 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
         _ds_params = {'feature_pre_filter': False}
         dtr = lgb.Dataset(x_train, y_train, params=_ds_params)
         dva = lgb.Dataset(x_valid, y_valid, params=_ds_params)
-        # times 对齐：getTrainData 的 valid 段时间（从 _df_pred 拿不到——用 y_valid index 顺序
-        # 不可靠；改为直接在 eval 集上做整体 spearman（非逐日），简化且方向一致）
         trials_log = []
 
         def objective(trial):
@@ -117,7 +120,8 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
             full_p = dict(base_param)
             full_p.update(tune_p)
             n_round = int(full_p.pop('n_estimators', 100))
-            es = int(full_p.pop('early_stopping', 30))
+            # 早停键名兼容：WebUI 传 early_stopping，LightGBM 原生叫 early_stopping_rounds
+            es = int(full_p.pop('early_stopping', full_p.pop('early_stopping_rounds', 30)))
             params = {'boosting_type': 'gbdt', 'verbose': -1, 'verbosity': -1, 'device': 'cpu'}
             params.update(full_p)
             t0 = time.time()
@@ -134,9 +138,11 @@ def search_hyper(market='cn_stock', freq='1d', start_date='20180101', valid_date
                 gbm = lgb.train(params, dtr, num_boost_round=n_round, valid_sets=[dva],
                                 callbacks=[lgb.early_stopping(es, verbose=0)])
             pred = gbm.predict(x_valid, num_iteration=gbm.best_iteration or None)
-            from scipy.stats import spearmanr
-            m = np.isfinite(pred) & np.isfinite(y_valid.values)
-            v = float(spearmanr(pred[m], y_valid.values[m])[0]) if m.sum() > 50 else float('-inf')
+            # 目标 = 验证窗逐日 rank IC 均值（与 score()/evaluate_model 同口径）；无有效截面日给 -inf
+            v = _daily_rank_ic(pred, y_valid.values, valid_times) if valid_times is not None \
+                else float('nan')
+            if not np.isfinite(v):
+                v = float('-inf')
             trials_log.append({'trial': trial.number, 'value': v, 'params': tune_p,
                                'best_iteration': gbm.best_iteration or None,
                                'secs': round(time.time() - t0, 1)})

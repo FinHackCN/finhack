@@ -127,6 +127,9 @@ class SklearnTrainer(Trainer):
         """algorithm 由 functional.train 按 model_type 传入。返回 {'model_id','cached','run_id'}。
         processors（M5-D）：特征预处理链，与 lgb 版同语义。"""
         print(f"start train [{algorithm}]: loss={loss}")
+        # 【2026-12 审查修复】入参日期规范化（剥 '-'）——与 LightgbmTrainer.start_train 同口径
+        from finhack.trainer.trainer import _norm_date
+        start_date, valid_date, end_date = _norm_date(start_date), _norm_date(valid_date), _norm_date(end_date)
         param_str = json.dumps(param, sort_keys=True) if isinstance(param, dict) else str(param)
         # hash 含算法名：同参数不同算法 = 不同模型
         hashstr = f"{market}-{freq}" + start_date + "-" + valid_date + "-" + end_date + "-" + \
@@ -178,11 +181,14 @@ class SklearnTrainer(Trainer):
             raise
 
         features = ','.join(matrix_list + vector_list)
+        from finhack.trainer.recorder import _json_sql_safe
         insert_sql = ("INSERT INTO auto_train (start_date, valid_date, end_date, features, label, "
                       "shift, param, hash, loss, algorithm, filter, market, freq) "
                       "VALUES ('%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s')"
                       % (start_date, valid_date, end_date, features, label, str(shift),
-                         str(param).replace("'", '"'), md5, loss, algorithm, filter_name, market, freq))
+                         _json_sql_safe(param), md5, loss, algorithm, filter_name, market, freq))
+        # 【2026-12 审查修复】入库失败不再只 print 后仍标 ok——run 状态记 degraded（与 lgb 版同口径）
+        db_ok = True
         try:
             if has is None or has.empty:
                 DB.exec(insert_sql, 'finhack')
@@ -190,11 +196,15 @@ class SklearnTrainer(Trainer):
                 DB.exec("DELETE FROM auto_train WHERE hash='%s'" % md5, 'finhack')
                 DB.exec(insert_sql, 'finhack')
         except Exception as ex:
-            print("auto_train 入库降级: " + str(ex))
+            db_ok = False
+            print("auto_train 入库降级（run 标 degraded）: " + str(ex))
         recorder.sync_model_row(md5, run_id=run_id, config=run_cfg, code_ver=recorder.code_version())
         self.score(md5, market, freq, algorithm)
-        recorder.finish_run(run_id, status='ok')
-        return {'model_id': md5, 'cached': False, 'run_id': run_id}
+        recorder.finish_run(run_id, status='ok' if db_ok else 'degraded')
+        out = {'model_id': md5, 'cached': False, 'run_id': run_id}
+        if not db_ok:
+            out['warning'] = 'auto_train 入库失败：模型文件已保存，但模型注册表无此记录（daily/回测按 hash 找不到）'
+        return out
 
     def train(self, x_train, y_train, x_valid, y_valid, data_path=DATA_DIR, md5='test',
               algorithm='ridge', param={}, loss='mse'):
@@ -251,6 +261,13 @@ class SklearnTrainer(Trainer):
     def score(self, md5='test', market='cn_stock', freq='1d', algorithm='ridge'):
         """score = pred 与未来 shift 日收益的日均横截面 spearman IC（与 lgb 版同语义）。"""
         pred_file = DATA_DIR + f'/preds/ml_{algorithm}_' + md5 + '_pred.pkl'
+        # 【2026-12 审查修复】md5 拼 SQL 前过白名单；非法 id 打印后返回 False，不抛
+        from finhack.trainer.recorder import assert_model_id
+        try:
+            assert_model_id(md5)
+        except ValueError as _e:
+            print(f'score 跳过：{_e}')
+            return False
         if not os.path.exists(pred_file):
             print(pred_file + " not found!")
             return False

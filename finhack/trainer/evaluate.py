@@ -51,6 +51,8 @@ def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 2
     start_date/end_date 可显式指定评估区间（rolling run 的 OOS pred 在 auto_train.end_date
     之前——walk-forward 的 test 段在全期尾部，默认起点会加载为空，需显式传入 OOS 段）。
     默认行为不变：start=auto_train.end_date（单窗语义），end=明天。"""
+    from finhack.trainer.recorder import assert_model_id
+    assert_model_id(model_id)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
     pname = f'pred_{model_id}'
     row = DB.select_to_df(f"SELECT * FROM auto_train WHERE hash='{model_id}'", 'finhack')
     if row is None or row.empty:

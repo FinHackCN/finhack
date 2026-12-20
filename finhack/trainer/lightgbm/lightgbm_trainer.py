@@ -86,6 +86,9 @@ class LightgbmTrainer(Trainer):
         """返回 {'model_id': md5, 'cached': bool, 'run_id': str}；异常直接上抛（task 层标 error，前端可见）。
         processors（M5-D）：特征预处理链（如 ['cs_mad','cs_zscore']），见 finhack/trainer/processors.py。"""
         print("start train:loss=%s" % loss)
+        # 【2026-12 审查修复】入参日期规范化（剥 '-'）：带横线的日期会让 pred_date 拼接与 time_str 字典序比较出错
+        from finhack.trainer.trainer import _norm_date
+        start_date, valid_date, end_date = _norm_date(start_date), _norm_date(valid_date), _norm_date(end_date)
         # hash 用 json.dumps(sort_keys) 保证同参数（不同 dict 键序）同 hash
         param_str = json.dumps(param, sort_keys=True) if isinstance(param, dict) else str(param)
         hashstr = f"{market}-{freq}" + start_date + "-" + valid_date + "-" + end_date + "-" + \
@@ -143,11 +146,15 @@ class LightgbmTrainer(Trainer):
             raise
 
         features = ','.join(matrix_list + vector_list)
+        from finhack.trainer.recorder import _json_sql_safe
         insert_sql = ("INSERT INTO auto_train (start_date, valid_date, end_date, features, label, "
                       "shift, param, hash, loss, algorithm, filter, market, freq) "
                       "VALUES ('%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s')"
                       % (start_date, valid_date, end_date, features, label, str(shift),
-                         str(param).replace("'", '"'), md5, loss, 'lgb', filter_name, market, freq))
+                         _json_sql_safe(param), md5, loss, 'lgb', filter_name, market, freq))
+        # 【2026-12 审查修复】入库失败不再只 print 后仍标 ok：模型文件在而 auto_train 无记录，
+        # 下游 getPredData/pred_daily 找不到模型——run 状态记 degraded 让状态机说真话
+        db_ok = True
         try:
             if has is None or has.empty:
                 DB.exec(insert_sql, 'finhack')
@@ -155,12 +162,16 @@ class LightgbmTrainer(Trainer):
                 DB.exec("DELETE FROM auto_train WHERE hash='%s'" % md5, 'finhack')
                 DB.exec(insert_sql, 'finhack')
         except Exception as ex:
-            print("auto_train 入库降级: " + str(ex))
+            db_ok = False
+            print("auto_train 入库降级（run 标 degraded）: " + str(ex))
         cv = recorder.code_version()
         recorder.sync_model_row(md5, run_id=run_id, config=run_cfg, code_ver=cv)
         self.score(md5, market, freq)
-        recorder.finish_run(run_id, status='ok')
-        return {'model_id': md5, 'cached': False, 'run_id': run_id}
+        recorder.finish_run(run_id, status='ok' if db_ok else 'degraded')
+        out = {'model_id': md5, 'cached': False, 'run_id': run_id}
+        if not db_ok:
+            out['warning'] = 'auto_train 入库失败：模型文件已保存，但模型注册表无此记录（daily/回测按 hash 找不到）'
+        return out
 
     def getLGBTrainData(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                         end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10, filter_name='',
@@ -208,7 +219,9 @@ class LightgbmTrainer(Trainer):
         params.update(param if isinstance(param, dict) else {})
         # 从 param 提取非 lgb-params 的训练控制参数
         num_boost_round = int(params.pop('n_estimators', 100))
-        early_stopping_rounds = int(params.pop('early_stopping', 30))
+        # 早停键名兼容：WebUI 传 early_stopping，LightGBM 原生叫 early_stopping_rounds
+        # （原来只认前者，后者会残留在 params 里传给 lgb.train 报 Unknown parameter）
+        early_stopping_rounds = int(params.pop('early_stopping', params.pop('early_stopping_rounds', 30)))
         loss_alpha = params.pop('loss_alpha', 0.9)   # quantile 分位数 / huber delta
         # LINEX(DS) 损失形状参数：a=不对称强度, b=刻度。仅 loss=ds 时生效
         self.ds_a = float(params.pop('ds_a', self.DEFAULT_DS_A))
@@ -270,6 +283,13 @@ class LightgbmTrainer(Trainer):
         """模型 score = pred 与未来 shift 日收益的秩相关（IC）。
         日期窗口对齐 pred 因子实际区间 [end_date, end_date+3y]（原不传日期走默认 2020 导致几乎恒空）。"""
         pred_file = DATA_DIR + '/preds/lgb_model_' + md5 + '_pred.pkl'
+        # 【2026-12 审查修复】md5 拼 SQL 前过白名单；非法 id（如自测用的 'test'）打印后返回 False，不抛
+        from finhack.trainer.recorder import assert_model_id
+        try:
+            assert_model_id(md5)
+        except ValueError as _e:
+            print(f'score 跳过：{_e}')
+            return False
         if not os.path.exists(pred_file):
             print(pred_file + " not found!")
             return False

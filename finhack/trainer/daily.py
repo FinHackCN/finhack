@@ -82,21 +82,17 @@ def _latest_feature_date(features, market, freq, lookback_end):
 def _extract_processors(config_json):
     """从 auto_train.config_json 提取训练时 processors 链（无/损坏/空 → None）。
 
-    注意：recorder 落库时有 .replace 单引号转义（有损），解析失败时降级 None——
-    此时不回放 processors，与旧行为一致（不比错误回放更坏）；日志可见。
+    【2026-12 审查修复】实现上收到 finhack.trainer.processors.extract_processors（与
+    Trainer.getPredData 共用，两条推理路径口径一致；保留本名作别名防外部引用断裂）。
+    解析失败时降级 None——此时不回放 processors，与旧行为一致（不比错误回放更坏）；日志可见。
     """
-    import json as _json
-    if not config_json or str(config_json) in ('nan', 'None'):
-        return None
-    try:
-        cfg = _json.loads(str(config_json))
-        procs = cfg.get('processors') if isinstance(cfg, dict) else None
-        if not procs:
-            return None
-        return [str(p) for p in procs]
-    except Exception as ex:
-        print(f'[daily] config_json 解析失败（不回放 processors）: {ex}', flush=True)
-        return None
+    from finhack.trainer.processors import extract_processors
+    return extract_processors(config_json)
+
+
+def _processors_label(procs):
+    """processors 链 → 可读串（字符串 spec 原样、dict spec 取 name）。"""
+    return ','.join(p if isinstance(p, str) else str((p or {}).get('name', '')) for p in (procs or []))
 
 
 def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
@@ -111,6 +107,8 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
     """
     from runtime.constant import DATA_DIR
     today = today or datetime.now().strftime('%Y%m%d')
+    from finhack.trainer.recorder import assert_model_ids
+    assert_model_ids(only_models)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
     where_extra = ''
     if only_models:
         ids = ','.join(f"'{m}'" for m in only_models)
@@ -176,13 +174,25 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
             #    （与 SklearnTrainer.pred 同语义）。
             # 2) 回放训练时的 processors 链（M5-D）——processors 训练的模型若推理不回放，
             #    特征口径漂移，预测质量静默劣化。processors 从 auto_train.config_json 取。
+            # 【2026-12 审查修复】a) 回放走 run_processors_panel（MultiIndex 面板入口）——直接把
+            # MultiIndex 帧传给 run_processors，cs_mad/cs_ranknorm/ts_zscore 取 df['time'] 列会
+            # KeyError（实测报 "['code','time'] not in index"）；b) ts_zscore 是有状态前向型，
+            # 日更只加载 lookback_days 天，expanding 统计口径与训练（从 start_date 累计）完全
+            # 不同（min_periods=60 不足时全 NaN）——不做短窗回放，skip 并写明原因。
             df = df.groupby(level='code').ffill()
             procs = _extract_processors(m.get('config_json'))
             if procs:
-                from finhack.trainer.processors import run_processors
+                from finhack.trainer.processors import run_processors_panel, has_stateful_processor
+                if has_stateful_processor(procs):
+                    st.update(status='skip', reason='ts_zscore_unsupported_daily',
+                              processors=_processors_label(procs),
+                              note='ts_zscore 为 expanding 有状态处理器，日更短窗回放口径失真；'
+                                   '需要日更请改用无状态截面处理器（cs_mad/cs_zscore/cs_ranknorm）重训')
+                    results.append(st); n_skip += 1
+                    continue
                 feat_cols = [c for c in feats if c in df.columns]
-                df = run_processors(df, feat_cols, procs)
-                st['processors'] = ','.join(procs)
+                df = run_processors_panel(df, feat_cols, procs)
+                st['processors'] = _processors_label(procs)
             last_day = df.index.get_level_values('time').max()
             snap = df[df.index.get_level_values('time') == last_day]
             if len(snap) < min_codes:

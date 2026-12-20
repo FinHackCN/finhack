@@ -4,12 +4,23 @@ from math import e
 import traceback
 import os
 import importlib
+import re
 import sys
 from runtime.constant import *
 from finhack.library.db import DB
 import finhack.library.log as Log
 import numpy as np
 from datetime import datetime
+
+_HEX32 = re.compile(r'^[0-9a-f]{32}$')
+
+
+def _norm_date(s, default=''):
+    """入参日期规范化为 YYYYMMDD（剥 '-'、取前 8 位）——WebUI/CLI 两种写法等价。
+    【2026-12 审查修复】原代码不剥 '-'：end_date='2026-01-01' 时 pred_date 拼接与 time_str
+    字典序比较都依赖调用方写法。"""
+    s = str(s or '').replace('-', '').strip()
+    return s[:8] if s else default
 
 
 def warn_empty_pred(market, freq, why):
@@ -47,8 +58,41 @@ class Trainer:
         self.args = args
 
     @staticmethod
-    def getPredData(market, freq, model_id, start_date, end_date, norm=False):
-        """按 model_id 从 auto_train 表取特征列表，loadFactors 加载预测数据。"""
+    def getPredData(market=None, freq=None, model_id=None, start_date='', end_date='', norm=False):
+        """按 model_id 从 auto_train 表取特征列表，loadFactors 加载预测数据（供 Trainer.pred 推理）。
+
+        返回：带 time/code **列** 的 DataFrame（与 getTrainData 的 df_pred 契约一致——
+        pred() 用 df[['code','time']] 取列，返回 MultiIndex 帧会 KeyError）。
+
+        【2026-12 审查修复】
+        P0 兼容旧式 3 位置参数调用 getPredData(model_id, start_date, end_date)：框架
+        trader/default/function.py 的 load_preds_data 与项目内 miniqmt/qmt/sim/testmodule
+        的 function.py（共 9 处）都是这种写法，对原 5 必填签名必 TypeError——整条
+        load_preds_data 链路（--vendor=default 旧风格策略 / QMT / 模拟盘）一直是断的。
+        识别：首参是 32 位 hex（model_id 恒为 32 hex，market 永远不是）→ 纠偏；
+        market/freq 缺省时取 global_var.args（兜底 cn_stock / 1d）。
+        口径：config_json 非空（M5 之后训练的模型）→ 保 NaN（训练默认保 NaN，LightGBM 原生
+        缺失方向学习）并回放训练期 processors；config_json 为空（历史 0 填充时代训练的
+        模型）→ 保留 fillna(0) 旧行为，零漂移。原 norm（全期逐日截面 min-max，与训练侧
+        valid-only norm 三口径分叉）已移除，形参保留仅为签名兼容。
+        """
+        from finhack.trainer.recorder import assert_model_id
+        # --- 旧式调用纠偏：getPredData(model_id, start_date, end_date) ---
+        if model_id is None and isinstance(market, str) and _HEX32.match(market) \
+                and isinstance(freq, str):
+            market, freq, model_id, start_date, end_date = None, None, market, freq, model_id
+        assert_model_id(model_id)
+        if not market or not freq:
+            import runtime.global_var as global_var
+            _a = getattr(global_var, 'args', None)
+            market = market or getattr(_a, 'market', None) or 'cn_stock'
+            freq = freq or getattr(_a, 'freq', None) or '1d'
+        start_date = _norm_date(start_date)
+        end_date = _norm_date(end_date)
+        if norm:
+            print('[trainer] getPredData 的 norm 已移除（与训练侧口径分叉的半成品，'
+                  '截面标准化请用 processors=["cs_zscore"]）；本次忽略 norm=True', flush=True)
+
         model_info = DB.select_to_df(f"SELECT * FROM `auto_train` WHERE `hash`='{model_id}'", 'finhack')
         if model_info is None or model_info.empty:
             print("model error:", model_id)
@@ -61,10 +105,19 @@ class Trainer:
         if df is None or df.empty:
             return pd.DataFrame()
         # ffill 按 code 分组（跨股票 ffill 会用别只股票的值填充，污染特征）
-        df = df.groupby(level='code').ffill().fillna(0)
-        if norm and features:
-            g = df.groupby('time')[features]
-            df[features] = (df[features] - g.transform('min')) / (g.transform('max') - g.transform('min'))
+        df = df.groupby(level='code').ffill()
+        # 推理口径 = 训练口径（见 docstring）：历史模型保留 0 填充；新模型回放 processors、保 NaN
+        from finhack.trainer.processors import extract_processors, run_processors
+        _cfg = str(row.get('config_json') or '').strip()
+        legacy_model = _cfg in ('', 'nan', 'None', 'null')
+        procs = None if legacy_model else extract_processors(row.get('config_json'))
+        if procs:
+            feat_cols = [c for c in features if c in df.columns]
+            df = run_processors(df.reset_index(), feat_cols, procs)
+        else:
+            df = df.reset_index()
+        if legacy_model:
+            df[features] = df[features].fillna(0)
         return df
 
     @staticmethod
@@ -88,9 +141,14 @@ class Trainer:
                      filter_name='', dropna=False, norm=False, pred_date="", fill_zero=False,
                      processors=None, code_list=None):
         data_path = DATA_DIR
+        start_date, valid_date, end_date = _norm_date(start_date), _norm_date(valid_date), _norm_date(end_date)
         if pred_date == "":
             end_year = int(end_date[:4]) + 3
             pred_date = str(end_year) + end_date[4:]
+        pred_date = _norm_date(pred_date)
+        if norm:
+            print('[trainer] getTrainData 的 norm 已移除（原只对 valid 做 min-max、train 不做，'
+                  '三段口径分叉；截面标准化请用 processors=["cs_zscore"]）；本次忽略 norm=True', flush=True)
         df = factorManager.loadFactors(market=market, freq=freq, code_list=code_list or None,
                                         matrix_list=matrix_list + ['open', 'close', 'high', 'low'],
                                         vector_list=vector_list, start_date=start_date, end_date=pred_date)
@@ -173,9 +231,8 @@ class Trainer:
         if dropna:
             df_train = df_train.replace([np.inf, -np.inf], np.nan).dropna()
             df_valid = df_valid.replace([np.inf, -np.inf], np.nan).dropna()
-        if norm and matrix_list:
-            g = df_valid.groupby('time')[matrix_list]
-            df_valid[matrix_list] = (df_valid[matrix_list] - g.transform('min')) / (g.transform('max') - g.transform('min'))
+        # 【2026-12 审查修复】原 norm 分支只对 df_valid 做逐日截面 min-max（train 不做、
+        # getPredData 又用全期统计）——三段口径分叉的半成品，已移除；需要截面标准化走 processors。
 
         def split_xy(d):
             y = d['label']

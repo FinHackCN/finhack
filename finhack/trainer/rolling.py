@@ -236,6 +236,9 @@ def train_rolling(market='cn_stock', freq='1d', start_date='20200101', end_date=
         oos_ic_mean = float(oos_ic.mean()) if len(oos_ic) else float('nan')
 
         # ---- 4. 注册进 auto_train（run 级模型，AITopN/webui/daily_pred 消费）----
+        # 【2026-12 审查修复】param 列走 _json_sql_safe（SQL 字面量安全、json.loads 无损读回；
+        # 原 json.dumps(default=str) 遇含单引号的值会破坏 SQL 字面量）
+        from finhack.trainer.recorder import _json_sql_safe
         try:
             DB.exec("DELETE FROM auto_train WHERE hash='%s'" % run_md5, 'finhack')
             DB.exec(
@@ -243,8 +246,8 @@ def train_rolling(market='cn_stock', freq='1d', start_date='20200101', end_date=
                 "param, hash, loss, algorithm, filter, market, freq) VALUES "
                 "('%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','','%s','%s')"
                 % (start_date, windows[0][4], end_date, ','.join(matrix_list + vector_list), label,
-                   str(shift), json.dumps({'rolling': {'train_len': train_len, 'valid_len': valid_len,
-                                                       'step': step, 'base_param': param}}, default=str),
+                   str(shift), _json_sql_safe({'rolling': {'train_len': train_len, 'valid_len': valid_len,
+                                                           'step': step, 'base_param': param}}),
                    run_md5, loss, f'{model_type}_rolling', market, freq), 'finhack')
         except Exception as ex:
             print('auto_train 入库降级: ' + str(ex))
