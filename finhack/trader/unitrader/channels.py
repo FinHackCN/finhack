@@ -902,14 +902,31 @@ class UnitraderHTTPChannel(ExecutionChannel):
             ot = 'LIMIT'
         if not isinstance(symbol, str) or not symbol.strip():
             raise ValueError(f'[ut-http] symbol 须为非空字符串: {symbol!r}')
+        # 【2026-12-20 全面测试修复】前端校验与 PaperChannel 对齐。此前非正 / 非有限的
+        # 数量与价格原样发往服务端：0 数量单、NaN/Infinity 字面量 JSON（被 422 后还
+        # 误记成风控拒单）、限价 0 的买单（部分柜台是合法挂单，永久悬挂冻资金）。
+        # 【合并整理班取舍，待用户裁决】m9-gw 对「数量/价格非正」抛 ValueError，m10 对齐 PaperChannel 返回 None（本地拒单）——
+        # 这里取 m10 的返回 None；非数值 / 非有限仍然抛清晰 ValueError（两家一致）。
         vol = _abs_finite_pos(volume)
         if vol is None:
-            raise ValueError(f'[ut-http] 委托数量无效（须为有限正数）: {volume!r}')
+            try:
+                volf = float(abs(volume))
+            except (TypeError, ValueError):
+                raise ValueError(f'[ut-http] 下单数量必须是有限数，实际 {volume!r}') from None
+            if not math.isfinite(volf):
+                raise ValueError(f'[ut-http] 下单数量必须是有限数，实际 {volume!r}')
+            return None                      # 与 PaperChannel 同款：数量非正不下单
         px = None
         if price is not None:
             px = _finite_pos(price)
             if px is None:
-                raise ValueError(f'[ut-http] 委托价无效（须为有限正数）: {price!r}')
+                try:
+                    pxf = float(price)
+                except (TypeError, ValueError):
+                    raise ValueError(f'[ut-http] 下单价格必须是有限数，实际 {price!r}') from None
+                if not math.isfinite(pxf):
+                    raise ValueError(f'[ut-http] 下单价格必须是有限数，实际 {price!r}')
+                return None                  # 非正限价：本地拒单，不发服务端
         coid = client_order_id or self.next_client_order_id()
         body = {'adapter_id': self.adapter_id, 'symbol': symbol,
                 'side': side_u, 'order_type': ot,
@@ -943,14 +960,17 @@ class UnitraderHTTPChannel(ExecutionChannel):
                 data = {}
         if not (200 <= r.status_code < 300) or data.get('error_code'):
             risk_code = data.get('risk_code')
-            if r.status_code == 422 or risk_code:
+            if risk_code:
                 # 事前风控拒单：结构化码透传（执行器按码分支处置）
                 raise RiskLimitRejected(
                     f"[ut-http] 风控拒单 {risk_code}: "
                     f"{data.get('error_message') or r.text[:200]}",
                     risk_code=risk_code, detail=data)
             # 交易所/服务侧错误透传（含 NOTIONAL/LOT_SIZE 过滤器拒单）
-            raise RuntimeError(f"[ut-http] 下单失败: {data.get('error_details') or r.text[:200]}")
+            # 【2026-12-20 第二轮修复】不带 risk_code 的 422 是请求校验失败，不是风控拒单——
+            # 旧逻辑一律抛 RiskLimitRejected(risk_code=None)，执行器把它记进 risk_rejected。
+            raise RuntimeError(f"[ut-http] 下单失败（HTTP {r.status_code}）: "
+                               f"{data.get('error_details') or data.get('error_message') or r.text[:200]}")
         oid = data.get('order_id')
         import time as _t
         self.orders[coid] = {'client_order_id': coid, 'order_id': oid,

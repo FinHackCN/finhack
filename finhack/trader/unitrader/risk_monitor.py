@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Callable, Dict, Optional
@@ -24,6 +25,9 @@ class DrawdownCircuitBreaker:
     """通道无关熔断器（channel + executor 注入；也可独立对任意权益序列工作）。"""
 
     DEFAULT_LEVELS = {'warn': 0.05, 'reduce': 0.08, 'halt': 0.10}
+    # 阈值比较容差：规格是「回撤 ≥ 阈值」，但 (peak - equity) / peak 在浮点下可能
+    # 比数学值小 1 ulp（实测权益恰为峰值的 90% 时 60% 被判成 reduce）。
+    _GE_EPS = 1e-12
 
     def __init__(self, channel=None, executor=None,
                  levels: Optional[Dict[str, float]] = None,
@@ -52,7 +56,9 @@ class DrawdownCircuitBreaker:
         if self.state_json and os.path.exists(self.state_json):
             try:
                 s = json.load(open(self.state_json, encoding='utf-8'))
-                self.peak = float(s.get('peak') or 0)
+                peak = float(s.get('peak') or 0)
+                # 状态文件里的 NaN / Infinity / 负数峰值会让回撤恒为 NaN → 熔断器永久失效
+                self.peak = peak if math.isfinite(peak) and peak >= 0 else 0.0
                 self.halted = bool(s.get('halted'))
                 self.last_level = s.get('last_level', 'normal')
             except Exception:
@@ -87,6 +93,12 @@ class DrawdownCircuitBreaker:
     # ------------------------------------------------------------------
     def classify(self, equity: float) -> Dict[str, Any]:
         """更新峰值并分级（不动作）。"""
+        if not math.isfinite(equity):
+            # 【2026-12-20 全面测试修复】NaN 是「读数不可用」不是行情：旧逻辑各级比较
+            # 全为 False 落到 normal，check() 据此走「回撤修复」解除熔断；inf 则被
+            # 记成峰值，此后回撤恒为 NaN，熔断器永久失效。安全语义同下方「权益非正」。
+            return {'level': 'unknown', 'drawdown': 0.0,
+                    'equity': equity, 'peak': self.peak}
         if equity <= 0:
             # 【2026-12-10 修复】权益非正（现金耗尽/数据异常）不应返回 normal——
             # 旧逻辑会让归零权益走「回撤修复」分支解除熔断。安全语义：
@@ -100,11 +112,11 @@ class DrawdownCircuitBreaker:
             self.peak = equity
         dd = (self.peak - equity) / self.peak if self.peak > 0 else 0.0
         level = 'normal'
-        if dd >= self.levels['halt']:
+        if dd >= self.levels['halt'] - self._GE_EPS:
             level = 'halt'
-        elif dd >= self.levels['reduce']:
+        elif dd >= self.levels['reduce'] - self._GE_EPS:
             level = 'reduce'
-        elif dd >= self.levels['warn']:
+        elif dd >= self.levels['warn'] - self._GE_EPS:
             level = 'warn'
         self.history.append((time.strftime('%F %T'), equity, round(dd, 4), level))
         self.history = self.history[-500:]
@@ -115,12 +127,21 @@ class DrawdownCircuitBreaker:
     def check(self, equity: Optional[float] = None) -> Dict[str, Any]:
         """主入口：拉权益（或显式传入）→ 分级 → 执行对应动作。"""
         if equity is None:
-            acct = self.channel.get_account() if self.channel else None
-            equity = float((acct or {}).get('total') or 0)
+            try:
+                acct = self.channel.get_account() if self.channel else None
+                equity = float((acct or {}).get('total') or 0)
+            except Exception as e:
+                # 【2026-12-20 第二轮修复】拉权益异常 = 权益不可得（同下方 ≤0 分支）：
+                # 状态不变、不落盘，异常不冲出 check()。
+                return {'level': 'unknown',
+                        'reason': f'权益不可得（{type(e).__name__}: {e}）'}
             if equity <= 0:
                 return {'level': 'unknown', 'reason': '权益不可得'}
 
         st = self.classify(equity)
+        if st['level'] == 'unknown':
+            # 状态不可知：不迁移 last_level、不动作（尤其不解除熔断）、不落盘
+            return st
         level = st['level']
         prev, self.last_level = self.last_level, level
 
@@ -128,7 +149,11 @@ class DrawdownCircuitBreaker:
             self._emit('warn', {**st, 'action': '告警（不动作）'})
         elif level == 'reduce' and prev not in ('reduce', 'halt'):
             self._emit('reduce', {**st, 'action': f'自动减仓 {self.reduce_ratio:.0%}'})
-            self._do_reduce()
+            if not self._do_reduce():
+                # 【2026-12-20 第二轮修复】减仓没真正执行（持仓读失败 / 执行器中止 / 异常）
+                # 不算完成：回滚锁存，下一次 check 仍在 reduce 区间就重试。旧逻辑把失败
+                # 也锁存成「已减仓」，本次回撤内不再减仓。
+                self.last_level = prev
         elif level == 'halt':
             if prev != 'halt':
                 self._emit('halt', {**st,
@@ -144,11 +169,15 @@ class DrawdownCircuitBreaker:
         return st
 
     # ------------------------------------------------------------------
-    def _do_reduce(self) -> None:
-        """自动减仓：目标 = 当前 × (1-reduce_ratio)，走执行器（过 T+1/限额）。"""
+    def _do_reduce(self) -> bool:
+        """自动减仓：目标 = 当前 × (1-reduce_ratio)，走执行器（过 T+1/限额）。
+
+        返回 True = 无需动作或已把目标交给执行器；False = 想减仓但没执行成
+        （持仓读失败 / 执行器中止 / 异常），调用方据此不锁存、下次 check 重试。
+        """
         if not (self.channel and self.executor):
             self._emit('reduce', {'error': 'channel/executor 未注入，跳过减仓'})
-            return
+            return True      # 告警模式（未注入执行通道）：没有可重试的动作
         try:
             positions = self.channel.get_positions() or []
             prices = getattr(self.channel, 'last_prices', None) or {}
@@ -158,12 +187,22 @@ class DrawdownCircuitBreaker:
                 vol = float(p.get('volume') or 0)
                 if sym and vol > 0:
                     keep = int(vol * (1 - self.reduce_ratio))
-                    target[sym] = keep   # 少于目标的部分被执行器卖出
+                    # 减仓不变量：目标 ∈ [0, 当前持仓]。reduce_ratio 配成负数时旧逻辑
+                    # 会给出大于持仓的目标（执行器在回撤时加仓）；>1 时给出负目标。
+                    target[sym] = min(int(vol), max(0, keep))   # 少于目标的部分被执行器卖出
             rep = self.executor.reconcile(target, prices)
-            self._emit('reduce_done', {'summary': rep.summary(),
-                                       'residual': rep.residual_target})
         except Exception as e:
             self._emit('reduce_error', {'error': f'{type(e).__name__}: {e}'})
+            return False
+        aborted = getattr(rep, 'aborted', None)
+        if isinstance(aborted, str) and aborted:
+            # 【2026-12-20 第二轮修复】执行器中止（如持仓读失败，本轮一单未下）≠ 减仓完成
+            self._emit('reduce_error', {'error': f'执行器中止: {aborted}',
+                                        'summary': rep.summary()})
+            return False
+        self._emit('reduce_done', {'summary': rep.summary(),
+                                   'residual': rep.residual_target})
+        return True
 
     def _do_halt(self) -> None:
         self.halted = True

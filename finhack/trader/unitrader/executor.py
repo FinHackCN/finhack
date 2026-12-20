@@ -75,6 +75,7 @@ class ReconcileReport:
         self.residual_target: Dict[str, float] = {}   # sym → 未达成差量（含方向）
         self.started_at: Optional[str] = None
         self.finished_at: Optional[str] = None
+        self.aborted: Optional[str] = None   # 本轮中止原因（None = 正常执行到底）
 
     @property
     def filled(self) -> List[OrderOutcome]:
@@ -99,6 +100,7 @@ class ReconcileReport:
     def to_dict(self) -> Dict[str, Any]:
         return {'started_at': self.started_at,
                 'finished_at': self.finished_at,
+                'aborted': self.aborted,
                 'orders': [o.to_dict() for o in self.orders],
                 'summary': self.summary()}
 
@@ -124,6 +126,19 @@ class ReconcileExecutor:
         self.retry_on_timeout_notfound = retry_on_timeout_notfound
         self.halt_open = bool(halt_open)   # M10-T5：熔断停止开仓（BUY 一律拒）
         self.log = log
+        # 【2026-12-20 全面测试修复】配置错误在构造期报清楚。旧逻辑要等首轮 reconcile
+        # 才 ZeroDivisionError；负 poll_interval 更糟——订单已在场、首次轮询未终态时
+        # time.sleep 负数 ValueError，执行器带着在场订单崩溃（悬空态）。
+        _lot = float(lot_size)
+        if not math.isfinite(_lot) or _lot <= 0:
+            raise ValueError(
+                f'ReconcileExecutor.lot_size 必须是大于 0 的有限数，实际 {lot_size!r}')
+        for _name, _val in (('settle_timeout', settle_timeout),
+                            ('poll_interval', poll_interval)):
+            _v = float(_val)
+            if not math.isfinite(_v) or _v < 0:
+                raise ValueError(
+                    f'ReconcileExecutor.{_name} 必须是非负有限数，实际 {_val!r}')
         # 限额镜像（UnitraderHTTPChannel 提供；其他通道 None → 预校验降级跳过）
         self._risk_mirror: Optional[Dict[str, Any]] = None
 
@@ -199,7 +214,11 @@ class ReconcileExecutor:
             oc.note = '回撤熔断 halt 生效中（停止开仓）'
             return oc
 
-        reason = self._precheck(symbol, side, volume, price)
+        try:
+            reason = self._precheck(symbol, side, volume, price)
+        except Exception as e:                 # 镜像脏数据：降级跳过，服务端仍会兜底校验
+            reason = None
+            self.log(f'[executor] 预校验不可用（降级，服务端兜底）: {type(e).__name__}: {e}')
         if reason:
             oc.outcome = 'RISK_REJECTED'
             oc.risk_code = reason
@@ -242,6 +261,11 @@ class ReconcileExecutor:
                 found = query(oc.client_order_id)
             except Exception as e:
                 oc.note = f'查单对账失败: {e}'
+        if found is not None and not isinstance(found, dict):
+            # 【2026-12-20 第二轮修复】回执不可解析 ≠ 查无此单：订单可能已在场，
+            # 不得据此重发（旧逻辑在此 .get 崩溃），交人工接管。
+            oc.note = f'查单回执不可解析（{type(found).__name__}），人工接管'
+            found = None
         if found is None and callable(query) and not oc.note:
             if not self.retry_on_timeout_notfound:
                 oc.outcome = 'TIMEOUT_SUSPECT'
@@ -350,16 +374,27 @@ class ReconcileExecutor:
         import datetime as _dt
         rep = ReconcileReport()
         rep.started_at = _dt.datetime.now().isoformat(timespec='seconds')
+        prices = prices or {}
         self._refresh_risk_mirror()
 
         current: Dict[str, Dict[str, float]] = {}
         try:
             for p in self.channel.get_positions() or []:
                 sym = str(p.get('symbol'))
-                current[sym] = {'volume': float(p.get('volume') or 0.0),
-                                'available': float(p.get('available') or 0.0)}
+                vol = float(p.get('volume') or 0.0)
+                avail = float(p.get('available') or 0.0)
+                if not (math.isfinite(vol) and math.isfinite(avail)):
+                    raise ValueError(
+                        f'持仓 {sym} 数量非有限值: volume={vol!r} available={avail!r}')
+                current[sym] = {'volume': vol, 'available': avail}
         except Exception as e:
-            self.log(f'[executor] 持仓查询失败，按空仓处理: {e}')
+            # 【2026-12-20 全面测试修复】持仓读不到 = 当前状态不可知：中止本轮。
+            # 旧逻辑「按空仓处理」会在已有持仓上把目标股数再买一遍、且该卖的不卖
+            # （fail-open）。目标持仓 diff 的前提就是「与通道当前持仓求差」。
+            rep.aborted = f'持仓查询失败，本轮不下单（{type(e).__name__}: {e}）'
+            rep.finished_at = _dt.datetime.now().isoformat(timespec='seconds')
+            self.log(f'[executor] {rep.aborted}')
+            return rep
 
         sells: List = []   # (symbol, delta<0)
         buys: List = []    # (symbol, delta>0)
