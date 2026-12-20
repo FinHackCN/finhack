@@ -7,6 +7,7 @@ run_daily 调度 → ExecutionChannel 调用。paper 通道下与回测引擎同
 """
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -30,6 +31,7 @@ class UnitraderHost:
         self._equity_rows: List[Dict[str, Any]] = []
         self._g: Dict[str, Any] = {}
         self._smoke_tag = 'unitrader'
+        self._bad_frames = 0           # 回放泵跳过的畸形 bar 数（可见性）
 
     # ================================================================
     # 装配
@@ -95,6 +97,34 @@ class UnitraderHost:
         self._klines = df
         self._klines_loaded = True
 
+    @staticmethod
+    def _bar_values(row):
+        """bar 行 → (open, high, low, close, volume)；不可用返回 None。
+
+        object 列里的 None / 字符串此前在 float() 处 TypeError/ValueError 直接炸掉整轮
+        回放（通道侧只挡得住已经是 float 的 NaN/inf）；NaN/inf/非正价同样跳过，
+        与 PaperChannel.on_bar 的判据一致；成交量 NaN/inf/负数按无成交（0.0），不可解析则整根丢弃。
+        """
+        try:
+            o, h, l, c = (float(row[k]) for k in ('open', 'high', 'low', 'close'))
+            v = float(row['volume'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
+            return None
+        if not (math.isfinite(v) and v >= 0):
+            v = 0.0
+        return o, h, l, c, v
+
+    @staticmethod
+    def _close_value(px):
+        """收盘价 → 有限正数 float；否则 None。"""
+        try:
+            f = float(px)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) and f > 0 else None
+
     # ================================================================
     # 回放主循环
     # ================================================================
@@ -130,15 +160,20 @@ class UnitraderHost:
                 self.channel.on_day_start(d)
                 day_sorted = day_df.sort_index()
                 for (t, code), row in day_sorted.iterrows():
-                    self.channel.on_bar(str(code), t,
-                                        float(row['open']), float(row['high']),
-                                        float(row['low']), float(row['close']),
-                                        float(row['volume']))
+                    vals = self._bar_values(row)
+                    if vals is None:
+                        self._bad_frames += 1
+                        continue   # 畸形 bar：跳过（此前 object 列的 None/字符串在这里炸整轮回放）
+                    self.channel.on_bar(str(code), t, *vals)
             else:
                 close_map = day_df.groupby(level='code')['close'].last()
                 for code, px in close_map.items():
-                    self.channel.on_bar_price(str(code), float(px))
-                    last_px_day[str(code)] = (d, float(px))
+                    px_f = self._close_value(px)
+                    if px_f is None:
+                        self._bad_frames += 1
+                        continue   # 畸形收盘：跳过
+                    self.channel.on_bar_price(str(code), px_f)
+                    last_px_day[str(code)] = (d, px_f)
             # 快照时间取当日 23:59（收盘后视角：当日 close 已知）
             self._current_dt = datetime.combine(d + timedelta(days=1),
                                                 datetime.min.time())
@@ -317,11 +352,16 @@ class UnitraderHost:
 
     def get_quotes(self, codes, freq=None, time=None, fields=None, **kw):
         rows = []
+        if codes is None:
+            return pd.DataFrame()
         cl = [codes] if isinstance(codes, str) else list(codes)
         for c in cl:
             base = str(c).split('_')[0]
             acct_px = None
-            pos = self.channel.positions.get(base)
+            # 只有 paper 通道本地维护 positions；http 等实盘通道没有该属性——
+            # 此前直接 AttributeError（实盘下策略每次取价都炸，异常被回调兜住 → 0 委托）
+            pos_map = getattr(self.channel, 'positions', None)
+            pos = pos_map.get(base) if isinstance(pos_map, dict) else None
             if pos and pos.get('last_price'):
                 acct_px = pos['last_price']
             if acct_px is None and self._klines is not None:
@@ -473,7 +513,11 @@ class UnitraderHost:
         class _F:
             def __init__(self, f):
                 self.__dict__.update(f)
-        return [_F(f) for f in self.channel.fills]
+        fills = getattr(self.channel, 'fills', None)
+        if fills is None and hasattr(self.channel, 'get_trades'):
+            # http 等实盘通道没有本地 fills：从服务端拉（与 build_result 同款；此前直接 AttributeError）
+            fills = self.channel.get_trades()
+        return [_F(f) for f in (fills or [])]
 
     def get_account(self, context=None, **kw):
         # 策略面（native Account 语义）属性化：cash_available/total_assets 别名

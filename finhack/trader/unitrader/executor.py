@@ -23,6 +23,7 @@ report.every_order_got_outcome() 为 True 表示每单都有确定终态（联�
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -30,6 +31,18 @@ from .channels import (ExecutionChannel, OrderTimeoutError, RiskLimitRejected)
 
 # 订单终态（unitrader OrderStatus 子集）
 _TERMINAL = {'FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'NOT_FOUND'}
+
+
+def _finite_number(v) -> Optional[float]:
+    """可转有限 float 的数值 → float；None → 0.0（沿用原 `x or 0.0` 语义）；
+    NaN / inf / 非数值 → None（调用方按「不可知」处置，绝不让它走到 int()/比较处崩溃）。"""
+    if v is None:
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 class OrderOutcome:
@@ -134,20 +147,23 @@ class ReconcileExecutor:
                   price: Optional[float]) -> Optional[str]:
         """返回拒单原因（None=通过）。仅镜像可判的档（金额/数量）。"""
         m = self._risk_mirror
-        if not m or not m.get('limits'):
+        if not isinstance(m, dict) or not isinstance(m.get('limits'), dict) or not m['limits']:
             return None
-        lim = dict(m.get('limits') or {})
-        ov = (m.get('limits', {}).get('adapters') or {}).get(
-            getattr(self.channel, 'adapter_id', ''))
-        lim.update(ov or {})
-        if not lim.get('enabled', True):
-            return None
-        if lim.get('max_order_volume') is not None and \
-                volume > float(lim['max_order_volume']):
-            return 'RISK_ORDER_VOLUME(预校验)'
-        if price and lim.get('max_order_notional') is not None and \
-                price * volume > float(lim['max_order_notional']):
-            return 'RISK_ORDER_NOTIONAL(预校验)'
+        try:
+            lim = dict(m['limits'])
+            ov = lim.get('adapters')
+            lim.update(ov if isinstance(ov, dict) else {})
+            if not lim.get('enabled', True):
+                return None
+            if lim.get('max_order_volume') is not None and \
+                    volume > float(lim['max_order_volume']):
+                return 'RISK_ORDER_VOLUME(预校验)'
+            if price and lim.get('max_order_notional') is not None and \
+                    price * volume > float(lim['max_order_notional']):
+                return 'RISK_ORDER_NOTIONAL(预校验)'
+        except (TypeError, ValueError) as e:
+            # 镜像畸形：预校验只是双保险，降级跳过（服务端仍会兜底校验），不得炸整轮
+            self.log(f'[executor] 风控镜像不可解析，预校验降级跳过: {e}')
         return None
 
     # ------------------------------------------------------------------
@@ -262,16 +278,27 @@ class ReconcileExecutor:
         return oc
 
     def _classify(self, oc: OrderOutcome, last: Dict[str, Any]) -> None:
+        if not isinstance(last, dict):
+            last = {}   # 通道返回非 dict（畸形回报）：按状态不可知处理
         st = str(last.get('status') or '').upper()
-        oc.filled_volume = float(last.get('filled_volume') or 0.0)
-        px = last.get('avg_fill_price') or 0.0
-        oc.avg_price = float(px) if px else None
+        fv = _finite_number(last.get('filled_volume'))
+        px = _finite_number(last.get('avg_fill_price'))
+        if fv is None or px is None:
+            # 回报字段非数值（畸形帧）：状态不可知——不撤单不归档，人工接管（同 UNKNOWN）
+            oc.outcome = 'TIMEOUT_SUSPECT'
+            oc.note = (f'回报字段非数值（filled_volume={last.get("filled_volume")!r}，'
+                       f'avg_fill_price={last.get("avg_fill_price")!r}），人工接管')
+            return
+        oc.filled_volume = max(fv, 0.0)
+        oc.avg_price = px if px > 0 else None
         if st == 'FILLED':
             oc.outcome = 'FILLED' if oc.outcome != 'TIMEOUT_FOUND' else oc.outcome
             oc.filled_volume = oc.volume
         elif st in ('REJECTED', 'EXPIRED', 'NOT_FOUND'):
             oc.outcome = 'REJECTED' if not oc.outcome == 'TIMEOUT_FOUND' else oc.outcome
-        elif st in ('CANCELLED', 'PARTIALLY_FILLED', 'NEW', 'PENDING_NEW'):
+        elif st in ('CANCELLED', 'PARTIALLY_FILLED', 'NEW', 'PENDING_NEW',
+                    'CANCELLING', 'PENDING'):
+            # CANCELLING=unitrader「撤单中」仍在场；PENDING=paper 待撮合——都是在场单，
             # 在场可撤单（已知状态）→ 撤单锁量。撤单失败必须显式结局：
             # 静默按成功归档会让残量继续成交而账实漂移（2026-12-10 修复）。
             cancel_ok = False
@@ -302,7 +329,12 @@ class ReconcileExecutor:
             oc.note = f'超时时状态不可知（status={st!r}），不撤单，人工接管'
             return
         else:
-            oc.outcome = oc.outcome if oc.outcome == 'TIMEOUT_FOUND' else st
+            if oc.outcome == 'TIMEOUT_FOUND':
+                return
+            # 词表外的状态（服务端 OTHER / 适配器自定义）：单子可能仍在场——不得当归档终态
+            # （会进残量 → 下一轮重复下单）；按「状态不可知」人工接管，且不轻举妄动撤单
+            oc.outcome = 'TIMEOUT_SUSPECT'
+            oc.note = f'未知订单状态（status={st!r}），不撤单不归档，人工接管'
 
     # ------------------------------------------------------------------
     # 主入口：目标持仓 diff
@@ -332,8 +364,16 @@ class ReconcileExecutor:
         sells: List = []   # (symbol, delta<0)
         buys: List = []    # (symbol, delta>0)
         for sym, tgt in (target or {}).items():
-            tgt = float(tgt or 0.0)
-            cur = current.get(sym, {}).get('volume', 0.0)
+            raw = tgt
+            tgt = _finite_number(tgt)
+            cur_raw = current.get(sym, {}).get('volume', 0.0)
+            cur = _finite_number(cur_raw)
+            if tgt is None or cur is None:
+                # 信号缺失的典型产物（NaN / inf / 非数值，如停牌股）：跳过并留痕——绝不让它
+                # 走到 int() 把整轮 reconcile 炸掉（已发单的对账报告会连残量一起丢失）
+                self.log(f'[executor] 目标/持仓量非有限数，跳过 {sym!r}: '
+                         f'target={raw!r} volume={cur_raw!r}')
+                continue
             delta = tgt - cur
             if abs(delta) < self.lot_size:
                 continue
@@ -365,7 +405,8 @@ class ReconcileExecutor:
             vol = int(vol // self.lot_size) * self.lot_size
             if vol <= 0:
                 continue
-            px = float(prices.get(sym) or 0.0) or None
+            px = _finite_number(prices.get(sym))
+            px = px if (px is not None and px > 0) else None   # NaN/inf/负价：退市价单，不发畸形限价
             oc = self._place_one(sym, side, vol, px)
             rep.orders.append(oc)
             n_placed += 1
