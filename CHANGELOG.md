@@ -11,6 +11,30 @@
 
 ---
 
+
+## fulltest-gw — 2026-12-20（快照于 `versions/fulltest-gw-20261220/`）
+
+全面测试班 gw（M9 实盘网关：`finhack/trader/unitrader`）坐实的 9 类确定性缺陷修复 + 48 例对赌测试
+（`tests/test_fulltest_gw_20261220.py`：未修 43 红 → 修后全绿）。**落在测试分支 test/20261220-unitrader-gateway-gw，未合并。**
+
+**改了什么:** `channels.py` / `executor.py`
+1. paper/http 通道入参守卫：委托量、委托价须为有限正数（NaN/inf/非数值此前以 FILLED 入账把账本变 NaN，或 NaN 被写进请求体）。
+2. paper 行情帧守卫：`on_bar` / `on_bar_price` 对 NaN/inf/非正/非数值帧整帧丢弃（宿主回放泵无保护，此前 TypeError/ValueError 直接炸泵或以 NaN 价撮合）。
+3. paper 量比上限 ≤0/非有限 = 本 bar 无流动性，挂单继续等（此前零量成交进 _fill_one：扣 5 元最低佣金后除以零崩溃；负量比反向成交凭空生仓）。
+4. http：2xx 但回执不可解析 / 缺 order_id → OrderTimeoutError（状态未知，走幂等键查单对账；此前通用异常 / None 被执行器当「已结」→ 残量 → 下一轮重复下单）。
+5. http：查单 / 对账 limit 200 → 服务端上限 1000（`orders_limit`，可配、钳到 1..1000）。
+6. executor：目标 / 持仓量非有限数跳过并留痕（此前 int() 处整轮崩溃，对账报告连残量丢失）；限价参考价非有限正数退市价单。
+7. executor：回报字段非数值 / 非 dict → TIMEOUT_SUSPECT（人工接管），不再崩溃。
+8. executor：CANCELLING（撤单中）、PENDING 归在场单撤单锁量；词表外状态不再当归档终态。
+9. executor：风控镜像畸形时预校验降级跳过（服务端兜底），不再炸整轮。
+
+**为什么做:** 全面测试任务书与报告（`~/.helmopc-data/workspace/20261218_0247-5a3a/artifacts/fulltest/20261220-1634-finhack-m9/report.md`）；
+依据 OrderTimeoutError 契约（状态未知必须查单对账）与 unitrader 服务端 OrderStatus 枚举（CANCELLING=撤单中仍在场）。
+**冒烟:** 对赌测试未修红 / 修后绿（logs/40_red.log、41_green.log）；既有网关测试 149 passed（logs/42_green_existing.log）；修后全量见 logs/51_full_after_fix.log。
+**KEEP 判定（观察窗 ≥5 天）:** paper 回放日志无 TypeError/ValueError 炸泵；执行器报告无 int()/float() 崩溃；TIMEOUT_SUSPECT 条目均有人工接管记录。
+**ROLLBACK:** `cp versions/fulltest-gw-20261220/*.before` 回原位（逐文件对照路径名）。
+
+
 ## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
 
 用户批准按 `artifacts/backtest-performance-optimization-plan.md`（tasks/08-11月04日-18-42）的 A→C→B 落地；

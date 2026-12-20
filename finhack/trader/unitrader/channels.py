@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
@@ -20,6 +21,33 @@ from typing import Any, Callable, Dict, List, Optional
 
 class ChannelNotAvailable(RuntimeError):
     """通道 SDK 未安装或未配置凭证（接口层兼容验证阶段的预期行为）。"""
+
+
+def _finite_pos(v) -> Optional[float]:
+    """有限正数 → float；NaN / inf / 0 / 负数 / 非数值 → None（网关入参守卫共用）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _abs_finite_pos(v) -> Optional[float]:
+    """|v| 为有限正数 → float；否则 None（沿用既有「负量按绝对值」语义）。"""
+    try:
+        f = abs(float(v))
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _finite_nonneg(v) -> float:
+    """有限非负 → float；否则 0.0（成交量：NaN / inf / 负数 / 非数值按无成交处理）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) and f >= 0 else 0.0
 
 
 def map_side(side) -> tuple:
@@ -305,10 +333,15 @@ class PaperChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'  # 带价默认限价（与 unitrader 限价单必填 price 对齐）
-        vol = abs(float(volume))
-        if vol <= 0:
-            return None
-        px = float(price) if price else self._last_price.get(symbol, 0.0)
+        vol = _abs_finite_pos(volume)
+        if vol is None:
+            return None   # 0 / NaN / inf / 非数值：不下单（NaN 此前会以 FILLED 入账把账本变 NaN）
+        if price:
+            px = _finite_pos(price)
+            if px is None:
+                return None   # 非有限 / 非正委托价：不下单（NaN 此前会以 FILLED 入账）
+        else:
+            px = self._last_price.get(symbol, 0.0)
         ts = self._now_iso()
         sub_day = str(self._current_day) if self._current_day is not None else ts[:10]
         self._order_seq += 1
@@ -326,8 +359,8 @@ class PaperChannel(ExecutionChannel):
                     'ts_submit': ts, 'ts_update': ts, 'submit_day': sub_day}
 
         # 前端校验（与实盘通道一致）：市价单需行情快照估值、限价单需价
-        if px <= 0:
-            o = _order('REJECTED', '无行情快照', limit_px=float(price) if price else None)
+        if not (px > 0):   # 含 NaN / inf（畸形行情快照）：无有效价
+            o = _order('REJECTED', '无行情快照', limit_px=px if price else None)
             self.orders[oid] = o
             self._ledger_order(o)
             return oid
@@ -388,11 +421,14 @@ class PaperChannel(ExecutionChannel):
 
     def on_bar_price(self, symbol: str, price: float) -> None:
         """宿主回放收盘价（legacy 驱动）：更新快照价 + 持仓市值。"""
-        self._last_price[symbol] = float(price)
+        px = _finite_pos(price)
+        if px is None:
+            return  # 畸形行情帧（NaN / inf / 非正 / 非数值）：不更新快照，不污染账本
+        self._last_price[symbol] = px
         base = symbol.split('_')[0]
         pos = self.positions.get(base)
         if pos:
-            pos['last_price'] = float(price)
+            pos['last_price'] = px
         self._mark()
 
     def on_day_start(self, date) -> None:
@@ -401,13 +437,16 @@ class PaperChannel(ExecutionChannel):
     def on_bar(self, symbol: str, bar_time, open_: float, high: float,
                low: float, close: float, volume: float) -> None:
         """宿主回放单根 bar：更新快照价；bar_replay 下逐单撮合。"""
-        self._last_price[symbol] = float(close)
+        o_, h_, l_, c_ = (_finite_pos(x) for x in (open_, high, low, close))
+        if c_ is None or o_ is None or h_ is None or l_ is None:
+            return  # 畸形 bar（NaN / inf / 非正 / 非数值）：整帧丢弃，不撮合、不污染账本
+        self._last_price[symbol] = c_
         if self._clock is None or (bar_time is not None and str(bar_time) > str(self._clock)):
             self._clock = bar_time  # bar 推进时钟（撮合时间戳用 bar_time）
         base = symbol.split('_')[0]
         pos = self.positions.get(base)
         if pos:
-            pos['last_price'] = float(close)
+            pos['last_price'] = c_
         if self.match_mode == 'bar_replay':
             d = self._current_day
             for oid in list(self.orders.keys()):
@@ -419,9 +458,8 @@ class PaperChannel(ExecutionChannel):
                 sub = o.get('submit_day')
                 if d is None or (sub and str(d) <= str(sub)):
                     continue  # 当日所下订单，次一交易日方可撮合（防未来函数）
-                self._match_against_bar(o, base, bar_time, float(open_),
-                                        float(high), float(low), float(close),
-                                        float(volume or 0))
+                self._match_against_bar(o, base, bar_time, o_, h_, l_, c_,
+                                        _finite_nonneg(volume))
         self._mark()
 
     def on_day_end(self, date) -> None:
@@ -473,6 +511,8 @@ class PaperChannel(ExecutionChannel):
         price = apply_slippage(px_raw, side_u, self.slip_type, self.slip_value)
         # 量比上限（与回测 max_fill_ratio=0.15 同参）
         cap = volume * self.vol_ratio
+        if not (cap > 0):
+            return  # 量比非正 / 非有限 = 本 bar 无可成交流动性：挂单继续等（零量不得进账本）
         fill_vol = min(remaining, cap)
         liquidity_capped = fill_vol < remaining - 1e-9
         # 撮合时资金/持仓硬约束：按可用量截量，0 则撤单（真实废单摩擦）
@@ -523,6 +563,8 @@ class PaperChannel(ExecutionChannel):
                   px_raw: Optional[float] = None,
                   liquidity_capped: bool = False) -> None:
         from finhack.trader.unitrader.slippage import slip_bps
+        if not (math.isfinite(vol) and vol > 0 and math.isfinite(px) and px > 0):
+            return  # 防御：零量 / 非有限成交不得入账（此前零量成交会在扣佣后除以零崩溃）
         side_u = o['side']
         commission, tax = self._fees_of(px * vol, side_u)
         pos = self.positions.setdefault(
@@ -632,7 +674,8 @@ class UnitraderHTTPChannel(ExecutionChannel):
                  adapter_id: str = '', timeout: float = 15.0,
                  idem_prefix: str = 'fh',
                  connect_retries: int = 3,
-                 server5xx_retries: int = 1):
+                 server5xx_retries: int = 1,
+                 orders_limit: int = 1000):
         import requests
         self._requests = requests
         self.base_url = base_url.rstrip('/')
@@ -641,6 +684,9 @@ class UnitraderHTTPChannel(ExecutionChannel):
         self.idem_prefix = idem_prefix
         self.connect_retries = max(1, int(connect_retries))
         self.server5xx_retries = max(0, int(server5xx_retries))
+        # 查单/对账的 limit：unitrader 服务端上限 le=1000（api/http_server.py）。此前写死 200——
+        # 当日单量 >200 时第 200 条之后的单查不到（超时对账假阴性 → 重发 = 双单）
+        self.orders_limit = max(1, min(int(orders_limit), 1000))
         self._cb: Optional[Callable] = None
         # 本地订单簿（幂等键 → 下单回执；执行器与 host 对账用）
         self.orders: Dict[str, Dict[str, Any]] = {}
@@ -726,16 +772,45 @@ class UnitraderHTTPChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'
+        vol = _abs_finite_pos(volume)
+        if vol is None:
+            raise ValueError(f'[ut-http] 委托数量无效（须为有限正数）: {volume!r}')
+        px = None
+        if price is not None:
+            px = _finite_pos(price)
+            if px is None:
+                raise ValueError(f'[ut-http] 委托价无效（须为有限正数）: {price!r}')
         coid = client_order_id or self.next_client_order_id()
         body = {'adapter_id': self.adapter_id, 'symbol': symbol,
                 'side': side_u, 'order_type': ot,
-                'volume': float(abs(volume)), 'client_order_id': coid}
-        if price is not None:
-            body['price'] = float(price)
+                'volume': vol, 'client_order_id': coid}
+        if px is not None:
+            body['price'] = px
         if pe:
             body['position_effect'] = pe
         r = self._post_order(body)
-        data = r.json() if r.headers.get('content-type', '').startswith('application/json') else {}
+        is_json = r.headers.get('content-type', '').startswith('application/json')
+        data = None
+        if r.status_code == 200:
+            try:
+                parsed = r.json() if is_json else {}
+                data = parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                data = None
+            if data is None or (not data.get('error_code') and not data.get('order_id')):
+                # 请求已被受理（2xx）但回执不可解析 / 缺 order_id：成交状态未知——
+                # 与读超时同一处置（按幂等键查单对账，禁止盲重发）。此前抛通用异常或
+                # 返回 None，执行器会当成「已结」→ 残量 → 下一轮重复下单。
+                raise OrderTimeoutError(
+                    f"[ut-http] 下单已受理但回执无效（缺 order_id 或响应不可解析，状态未知；"
+                    f"请按 client_order_id={coid} 查单对账）",
+                    client_order_id=coid, last_error=None)
+        else:
+            try:
+                parsed = r.json() if is_json else {}
+                data = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                data = {}
         if r.status_code != 200 or data.get('error_code'):
             risk_code = data.get('risk_code')
             if r.status_code == 422 or risk_code:
@@ -770,7 +845,7 @@ class UnitraderHTTPChannel(ExecutionChannel):
         走 binance 链路（间歇性 40% 成功率，易超时）。"""
         r = self._requests.get(
             f"{self.base_url}/api/v1/accounts/{self.adapter_id}/orders",
-            params={'refresh': 'true', 'limit': 200},
+            params={'refresh': 'true', 'limit': self.orders_limit},
             timeout=self.timeout)
         r.raise_for_status()
         for o in r.json().get('orders', []):
@@ -825,7 +900,7 @@ class UnitraderHTTPChannel(ExecutionChannel):
         last_exc: Optional[Exception] = None
         for i in range(max(1, attempts)):
             try:
-                params: Dict[str, Any] = {'limit': 200}
+                params: Dict[str, Any] = {'limit': self.orders_limit}
                 if refresh:
                     params['refresh'] = 'true'
                 r = self._requests.get(
