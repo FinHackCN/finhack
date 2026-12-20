@@ -23,9 +23,20 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROJ_CACHE = '/mnt/ssd2/finhack-dev/demo_project/data/cache'          # runtime 常量（只读）
-for p in (ROOT, PROJ_CACHE):
-    if p not in sys.path:
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _proj_cache_on_path():
+    """只在本次模块内把 runtime 常量目录放进 sys.path，结束即移除。
+    【全面测试补收 20261220】原来在模块 import 时 sys.path.insert——会污染同进程后续所有测试
+    （tests/test_fresh_env.py::test_no_runtime_warns_once_and_reads_nothing 断言 sys.path 里不得有
+    demo_project，于是按文件顺序跑到它就红：显式 `pytest 本文件 tests/test_fresh_env.py::…` 可稳定复现）。"""
+    added = [p for p in (ROOT, PROJ_CACHE) if p not in sys.path]
+    for p in added:
         sys.path.insert(0, p)
+    yield
+    for p in added:
+        sys.path.remove(p)
 
 
 class GuardedDB(RuntimeError):
