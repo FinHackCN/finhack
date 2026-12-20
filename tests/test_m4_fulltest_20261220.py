@@ -148,6 +148,15 @@ def test_negative_period_rejected_in_factor_domain(formula):
     assert _verdict(formula)[0] == 'FEE'
 
 
+@pytest.mark.parametrize('formula', ['shift($close,-1)', 'delay($close,-2)', 'delta($close,-1)',
+                                     'delta($vwap,-1.0)', 'rank(delta($open,-1))'])
+def test_static_layer_rejects_before_loading_data(formula):
+    """白盒：负常数期必须在**解析期**被拒（报错带「负数期」），不能只剩运行期守卫兜底。
+    2026-12-11 审计的 P0 就是静态层对含 $ 的公式 ast.parse 必 SyntaxError 后静默 return。"""
+    with pytest.raises(FormulaEvalError, match='负数期'):
+        ae._assert_factor_domain(E._prep_formula(formula))
+
+
 def test_negative_period_never_reads_future_price():
     """对赌方向：若被放行，首行必然用到「明日价」而出现非空值。"""
     df = _mk()
