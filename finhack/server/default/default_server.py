@@ -12,6 +12,15 @@ from finhack.library.db import DB
 from finhack.trader.default.default_trader import DefaultTrader
 from flask import Flask, send_from_directory,render_template,request
 import re
+
+
+def _is_instance_id(v):
+    """回测 instance_id 白名单：非空、ASCII 字母/数字/下划线/点/连字符、UTF-8 ≤100 字节（现网形如 20260803_002612_cn_stock_ma_cross）。
+    （全面测试 r3 D15 2026-12-21：/detail 的 id 此前未校验就拼进 'SELECT * FROM backtest WHERE instance_id="%s"'——dashboard 无认证）"""
+    return (isinstance(v, str) and 0 < len(v.encode('utf-8')) <= 100
+            and re.fullmatch(r'[A-Za-z0-9_.-]+', v) is not None)
+
+
 class DefaultServer:
     def __init__(self, args):
         # BaseLoader 实例化时传 args（与 DefaultTrader 一致），存为 self.args 供 run() 用
@@ -108,12 +117,17 @@ class DefaultServer:
             
             if id:
                 # 假设您有一个函数get_detail_by_id来根据id获取详细信息
+                # r3 D15：id 会原样拼进 SQL（DefaultTrader.get）——先过白名单；畸形/注入形态 400 且不触达数据库。
+                # 不回显输入（本响应是 text/html，回显即反射型 XSS）。
+                if not _is_instance_id(id):
+                    return '非法的回测 id（仅允许字母、数字、下划线、点、连字符）', 400
                 # r2 D11：不存在的回测 id 原样 500（与 /api/backtest/<id> 的 404 语义不一致）
                 try:
                     context=DefaultTrader.get(id)
                 except Exception as _e:
                     return f'未找到回测 {id[:64]!r}：{type(_e).__name__}', 404
-                if context is None:
+                # r3 D11b：get() 对不存在的 id 返回 False（不是 None）——r2 只判了 None，线上重启后实测仍 500
+                if context is None or isinstance(context, bool) or not hasattr(context, 'performance'):
                     return f'未找到回测 {id[:64]!r}', 404
                 detail=context
                 

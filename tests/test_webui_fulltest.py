@@ -611,3 +611,71 @@ def test_d13_api_source_compiles_without_syntax_warning():
     with warnings.catch_warnings():
         warnings.simplefilter('error', SyntaxWarning)
         compile(src, m.__file__, 'exec')      # 源码里有非法转义序列即抛 SyntaxWarning
+
+
+# ======================= 第三轮（r3）D11b / D15：页面 /detail（线上重启后冒烟抓到） =======================
+# D11b：DefaultTrader.get() 对不存在的 id 返回 False（不是 None）——r2 的 D11 修复只判了 None，线上 /detail?id=<不存在> 仍 500。
+# D15（高）：/detail?id= 未校验就拼进 'SELECT * FROM backtest WHERE instance_id="%s"' % id（dashboard 无认证）——SQL 注入。
+def _patch_detail_get(monkeypatch, impl):
+    """把拼 SQL 的 DefaultTrader.get 换成探针：记录被调用的 id（= 真会进 SQL 拼接层的值）。"""
+    from finhack.server.default import default_server as ds
+    calls = []
+
+    def _get(id):
+        calls.append(id)
+        return impl(id)
+    monkeypatch.setattr(ds.DefaultTrader, 'get', staticmethod(_get))
+    return calls
+
+
+@pytest.mark.parametrize('ret', [False, None])
+def test_d11b_detail_missing_id_is_404(page_client, monkeypatch, ret):
+    _patch_detail_get(monkeypatch, lambda _id: ret)
+    r = page_client.get('/detail?id=ft_nonexistent')
+    assert r.status_code == 404, (ret, r.status_code, r.data[:200])
+    assert b'Traceback (most recent call last)' not in r.data
+
+
+def test_d11b_detail_get_raises_is_404(page_client, monkeypatch):
+    def _boom(_id):
+        raise RuntimeError('db down')
+    _patch_detail_get(monkeypatch, _boom)
+    r = page_client.get('/detail?id=ft_nonexistent')
+    assert r.status_code == 404 and b'Traceback' not in r.data, (r.status_code, r.data[:200])
+
+
+SQLI_IDS = ['x" OR 1=1 -- ', '" UNION SELECT 1,2,3 -- ', 'x"; DROP TABLE backtest; -- ', 'x" OR instance_id LIKE "',
+            "%' OR '1'='1", 'x\\', '中文', 'a b', 'a\x00b', '../../etc/passwd', '<script>alert(1)</script>', 'x' * 5000]
+
+
+@pytest.mark.parametrize('bad', SQLI_IDS)
+def test_d15_detail_id_validated_before_sql(page_client, monkeypatch, bad):
+    """畸形/注入形态的 id 必须 4xx、不回显原样输入、不泄露 traceback；且拼 SQL 的 get() 一次都不能被调用。"""
+    calls = _patch_detail_get(monkeypatch, lambda _id: False)
+    r = page_client.get('/detail', query_string={'id': bad})
+    assert r.status_code in (400, 404), f'id={bad[:30]!r} -> {r.status_code} {r.data[:160]!r}'
+    assert not calls, f'畸形 id 被带进 SQL 拼接层: {[c[:40] for c in calls]}'
+    assert b'Traceback (most recent call last)' not in r.data
+    assert bad.strip()[:12].encode() not in r.data or len(bad.strip()) < 4, f'原样回显了输入: {r.data[:160]!r}'
+
+
+@pytest.mark.parametrize('good', ['20260803_002612_cn_stock_ma_cross', 'ft_ABC-1.2'])
+def test_d15_detail_wellformed_id_reaches_lookup(page_client, monkeypatch, good):
+    calls = _patch_detail_get(monkeypatch, lambda _id: False)
+    r = page_client.get('/detail', query_string={'id': good})
+    assert calls == [good], calls            # 合法 id 原样到达查询层（不被误拦）
+    assert r.status_code == 404, (r.status_code, r.data[:160])   # 探针返回 False = 不存在 → 404
+
+
+def test_d15_instance_id_validator_fuzz_1000():
+    """校验器深测：1000 个随机串不抛异常；判定 ⇔（非空、≤100 字节、每个字符 ∈ [A-Za-z0-9_.-]，独立 oracle）。"""
+    import finhack.server.default.default_server as ds
+    import string as _s
+    rng = random.Random(20261221)
+    allowed = set(_s.ascii_letters + _s.digits + '_.-')
+    alphabet = _s.printable + '"\'`;()=/*\\<>中文é😀'
+    for _ in range(1000):
+        s = ''.join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+        r = ds._is_instance_id(s)
+        expected = bool(s) and len(s.encode('utf-8')) <= 100 and all(c in allowed for c in s)
+        assert r is expected, (repr(s), r, expected)
