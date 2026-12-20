@@ -1696,3 +1696,54 @@ v12/v13b/v14/v16/v18/v2b/v19/v19b/v20 锚点全过；两处红——①pytest �
   hk 双边 0.000097×金额、us 卖出 0.0000131×金额 + TAF。
 - adapter 的 us `trading_activity_fee` 在计算器里按成交额计（真实 FINRA TAF 按每股）——按规则表/计算器
   现状带入，不改语义。
+
+## audit-v2-followup3 — 2026-12-20（快照于 `versions/audit-v2-followup3-20261220/`）
+
+用户裁决第三批（12-20 升级授权「建议明显更优的直接按建议办」）：① hk 规则表那一行——基线不动，补「规则表值 ==
+引擎值」对赌；② factorrsius_us_1d 零成交立项归因；③ 外部宿主按 adapter 规则表对齐、补对赌测试。
+
+**改了什么:**
+- F12（`7fbc237`）：因子引擎 `indicatorEngine._load_inputs` 在因子库只覆盖窗口后半段时，把窗口前段用 `get_klines`
+  补上（库里有的时间段仍以库为准；K 线也补不出时只给库里的数据并告警）。回退路径抽成 `_klines_frame` 与补段共用。
+- `60f455d`：港股印花税对赌——2021-08-01 起规则表 == 引擎 versioned 模式（都是 0.001）；2021-08-01 之前的不一致
+  （规则表 v2000 基线写 0.001、真实为 0.0013）以 strict xfail 登记。v20210801 增量的值本来就是真实值，无需改。
+- F13（`36c0335`）：`resolve_market_fees`（CLI 显式 > cn 系 conf > 市场默认）与 `calculate_regulatory_fees`
+  抽成纯函数，内置引擎（`_apply_market_defaults` / `TradeCenter._calculate_regulatory_fees`）与 backtrader /
+  zipline 宿主共用——两个宿主此前只读 args、拿不到就落 A 股默认（万 3 / 最低 5 / 印花 0.1%），us/hk 下与内置引擎
+  不同源；zipline 的成交表把监管费与印花税同列「税费」。
+
+**为什么做:** factorrsius_us_1d 自 12-13 起两引擎零成交；宿主费率不同源让对账 gap 里一直混着一项可消除的差异；
+费率单一真源是审计 v2 的收尾。
+
+**归因（factorrsius_us_1d，详见会话 artifacts/factorrsius-us-1d-no-trades-attribution.md）:** 数据管线回归，非回测
+读取问题。`461981c`（12-10）把指标输入改成「因子库优先，库里只要有一条就不再回退 K 线」；us_stock 因子库只入库了
+2026 一年，而指标窗口从上一年起算 → 2025 预热年静默丢失 → 默认周期 90 的 RSI / MA / ATR 等在 2026 开头 89~90 根
+全是 NaN（us_stock 13,060 只同病，ADX 到 09-21、T3 整年空；close / open / volume 基础字段全有值）。12-12 那份
+pkl 是 10-30 首算的（当时库里为空、走 K 线直读，1 月有 20 个有效值），12-13 起每日重算走库路径 → 全 NaN。
+codebased us_stock 1d 2025 的 AAPL 250 行无 NaN，带 2025 预热算 RSI(90)：2026-01-02~04-30 有效 82/82。
+
+**基线（改前）:** 对账 us/hk 10 例里 factorrsius_us_1d 为 NO_TRADES（12-12 为 MATCH 2 笔）；bt 宿主在 us/hk 下按
+A 股默认扣费（top10_us gap −0.94bp、factorrt_us_1m −0.97bp）。
+
+**KEEP 判定:**
+- F12：tests/test_factor_input_leading_fill.py 5 例（对赌 3 例修前红 / 对照 2 例绿；突变 3 红 / 2 绿）；相关因子测试
+  98 passed。cn_stock 等整库在的市场不触发补段、行为不变。
+- `60f455d`：tests/test_fee_consistency.py 58 passed + 1 xfailed（strict）。
+- F13：tests/test_fee_parity_hosts.py 26 例——三方对赌 native == bt == zipline（hk/us × 买卖 × 金额 100~1,000,000）、
+  宿主取市场默认、CLI 覆盖仍优先、cn_stock 宿主费率字典逐键不变；finhack 环境 58 passed（含 test_v26 / v28 既有
+  用例），突变（宿主换回修前实现）22 红 / 36 绿。对账 A/B（us/hk 10 例）：verdict 10/10 不变、native 逐字相同、
+  gap 收敛（top10_us −0.94→0.11bp、factorrt_us_1m −0.97→0.06bp、holiday_us −0.1→0.01bp）。
+- pytest 全量 **1758 passed / 28 skipped / 1 xfailed**；ma_cross -4.1320% / -41320.32 不变。
+- `verify.sh full`：**✅ ALL GREEN（exit 0；日志 /tmp/verify.pHdz60）**——pytest 1758 passed / 28 skipped / 1 xfailed +
+  全部探针锚点 + ma_cross 新锚。
+
+**登记 / 未带入:**
+- 规则表 v2000 基线 0.001（2021-08-01 之前真实为 0.0013）按裁决未改；versioned 模式的 hk 印花税仍走引擎内时间表
+  （结果对，两份来源并存）。
+- us_stock 因子 pkl 的预热要等下一次指标重算才落地：每日 05:45–06:26 的 us_stock 指标任务不在 `update_all` 的
+  `[factors]` 步骤里、调用方未定位；`finhack factor run market=us_stock task_list=all` 的 task_list 指的是 alphalist
+  公式清单（us_stock 没有），定向重算未执行。明早验收：AAPL `RSI_0.pkl` 首个有效日应回到 2026-01-02；在那之前
+  factorrsius_us_1d 仍是 NO_TRADES。AAPL 的 2026 因子目录已备份（会话 work/ 下），原文件未动。
+- rqalpha / veighna / nautilus / lean / freqtrade 宿主未做费率同源。
+- 给 conda finhack 环境装了 pytest（`pip install --user`）；该环境用户站点的 zarr 注册了一个起不来的 pytest 插件，
+  跑测试要 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`。
