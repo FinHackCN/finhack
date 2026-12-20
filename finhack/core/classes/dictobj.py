@@ -3,6 +3,10 @@ class DictObj:
     def __init__(self, attr=None):
         if attr is None:
             attr = {}
+        if not isinstance(attr, dict):
+            # 【全面测试第二轮 D8】list / str 一路走到 .items() 才 AttributeError
+            from finhack.library.user_error import UserFacingError
+            raise UserFacingError(f"DictObj 只接受字典，收到 {type(attr).__name__}：{str(attr)[:80]!r}")
         # 确保所有字典都被封装为 DictObj
         for key, value in attr.items():
             if isinstance(value, dict):
@@ -87,4 +91,10 @@ class DictObj:
 
     def to_json(self):
         """将对象转换为JSON字符串。"""
-        return json.dumps(self.__getstate__(), ensure_ascii=False)
+        # 【全面测试第二轮 D8】自引用 → RecursionError；set 等不可序列化的值 → TypeError。现在自引用清晰报错、
+        # 不可序列化的值按字符串写出。
+        from finhack.library.user_error import UserFacingError
+        try:
+            return json.dumps(self.__getstate__(), ensure_ascii=False, default=str)
+        except RecursionError:
+            raise UserFacingError("DictObj 里有循环引用，无法转成 JSON（检查是否把自己 push 进了自己）") from None

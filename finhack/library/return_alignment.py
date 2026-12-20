@@ -37,12 +37,14 @@ def to_date_key(v):
     if v is None:
         return None
     if isinstance(v, (datetime.datetime, datetime.date)):
+        if v != v:                      # pd.NaT 是 datetime 子类，且 NaT != NaT → 认不出（取 .year 会 ValueError）
+            return None
         return '%04d%02d%02d' % (v.year, v.month, v.day)
     if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
         s = str(int(v))
         return s if len(s) == 8 and _valid(s) else None
     if isinstance(v, (float, np.floating)):
-        if np.isnan(v) or v != int(v):
+        if not np.isfinite(v) or v != int(v):     # nan / ±inf 都认不出（int(inf) 会 OverflowError）
             return None
         s = str(int(v))
         return s if len(s) == 8 and _valid(s) else None

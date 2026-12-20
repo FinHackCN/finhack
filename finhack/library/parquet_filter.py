@@ -16,6 +16,7 @@ codebased parquet 的行组横跨全年、code 的 min/max 统计覆盖几乎整
 """
 from typing import List, Optional, Sequence
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -33,6 +34,11 @@ def time_scalar(time_type: pa.DataType, value) -> pa.Scalar:
     """
     if not pa.types.is_timestamp(time_type):
         raise KlinePushdownError(f"time 列不是时间戳类型，无法构造过滤条件: {time_type}")
+    if isinstance(value, (bool, int, float, np.integer, np.floating)):
+        # pandas 把数字当纳秒纪元：1678752000 → 1970-01-01 00:00:01.678、20230101 → 1970 年——不报错，
+        # 静默读空窗口 / 读全量。边界只认字符串与 datetime。
+        raise KlinePushdownError(f"时间边界不要用数字（{value!r} 会被当成纳秒纪元、解释到 1970 年）："
+                                 "用 'YYYYMMDD' / 'YYYY-MM-DD' 字符串或 datetime")
     try:
         ts = pd.Timestamp(value)
         if time_type.tz:

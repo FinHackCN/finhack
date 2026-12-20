@@ -140,7 +140,16 @@ def make_daily_time(dates, market: str) -> pd.Series:
     us_stock 走市场时区（America/New_York）本地化，输出随冬夏令时变化的偏移，与存量 parquet 一致。
     """
     spec = DAILY_STAMP.get(market, _DEFAULT_STAMP)
-    d = pd.to_datetime(pd.Series(dates).astype(str).str.replace('-', '').str.slice(0, 8), format='%Y%m%d')
+    _raw = pd.Series(dates).astype(str).str.replace('-', '').str.slice(0, 8)
+    # 【全面测试第二轮 D6】'nan' / 'NaN' 这类值被 pandas 当空值，不报错直接出 NaT；'20230230' / None 则是 pandas 原始
+    # ValueError。现在统一：认不出的日期一律 UserFacingError，并给出前几个原值。
+    from finhack.library.user_error import UserFacingError
+    try:
+        d = pd.to_datetime(_raw, format='%Y%m%d')
+    except (ValueError, TypeError) as _e:
+        raise UserFacingError(f"交易日里有认不出的日期（前几个：{[str(x) for x in _raw.head(3)]}）：{_e}") from None
+    if d.isna().any():
+        raise UserFacingError(f"交易日里有空值（{int(d.isna().sum())} 个，如 {[str(x) for x in _raw[d.isna()].head(5)]}）：请先清洗交易日后重试")
     if spec[1] is None:
         from finhack.library.market_context import MARKET_CONFIG
         tz = MARKET_CONFIG.get(market, {}).get('tz', 'UTC')
@@ -268,15 +277,27 @@ def normalize_kline_units(df: pd.DataFrame, market: str, freq: str,
     返回 (新 DataFrame, 提示列表)。
     """
     notes: List[str] = []
+    reported = set()
+
+    def _num(col):
+        """转数值；非数值（如 '1,200' / '--'）被置空时在 notes 里报出来——【全面测试第二轮 D7】以前静默变 NaN。"""
+        raw = out[col]
+        num = _to_num(raw)
+        lost = raw.notna() & num.isna()
+        if lost.any() and col not in reported:
+            reported.add(col)
+            notes.append(f"{col} 有 {int(lost.sum())} 个非数值被置空（如 {raw[lost].iloc[0]!r}）")
+        return num
+
     out = df.copy()
     if source is not None and source.shares_per_volume and source.yuan_per_amount:
-        out['volume'] = _to_num(out['volume']) * source.shares_per_volume
-        out['amount'] = _to_num(out['amount']) * source.yuan_per_amount
+        out['volume'] = _num('volume') * source.shares_per_volume
+        out['amount'] = _num('amount') * source.yuan_per_amount
     spec = get_unit_spec(market, freq)
     if spec.shares_per_volume:
-        out['volume'] = _to_num(out['volume']) / spec.shares_per_volume
+        out['volume'] = _num('volume') / spec.shares_per_volume
     if spec.yuan_per_amount:
-        out['amount'] = _to_num(out['amount']) / spec.yuan_per_amount
+        out['amount'] = _num('amount') / spec.yuan_per_amount
     if not is_registered_unit(market, freq):
         notes.append(f'({market},{freq}) 未登记单位口径，volume/amount 原样写入')
     return out, notes

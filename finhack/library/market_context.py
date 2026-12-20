@@ -17,6 +17,8 @@ adapter 字段是 trader/backtest/markets/ 下 adapter 类名（由 MARKET_ADAPT
 """
 from typing import Dict, List, Optional
 
+from finhack.library.user_error import UserFacingError
+
 
 def _fees(open_tax=0.0, close_tax=0.0, open_commission=0.0003, close_commission=0.0003,
           min_commission=5.0, slip_value=0.001, **regulatory):
@@ -239,7 +241,25 @@ SEC_FEE_MIN, SEC_FEE_MAX = 0.01, 5.9565
 TAF_MIN, TAF_MAX = 0.0001, 5.95
 
 
-def calculate_regulatory_fees(amount: float, is_buy: bool, settings) -> float:
+def _fee_number(value, what: str) -> float:
+    """费率 / 封顶 / 成交额统一转 float。
+
+    conf 与命令行原样进来的数字是字符串（'0.001'）——以前直接拿去做乘法：float 金额时 TypeError，
+    int 金额时更隐蔽（先做字符串重复再 float += str）。数字字符串按数字算；其余一律 UserFacingError。
+    【全面测试第二轮 D2】
+    """
+    if isinstance(value, bool) or value is None:
+        raise UserFacingError(f"{what}={value!r} 不是数字：请写成数字（如 0.001）")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise UserFacingError(f"{what}={value!r} 不是数字：请写成数字（如 0.001）") from None
+    if number != number or number in (float("inf"), float("-inf")):
+        raise UserFacingError(f"{what}={value!r} 不是有限数字（NaN / inf）：请检查配置与成交额")
+    return number
+
+
+def calculate_regulatory_fees(amount, is_buy: bool, settings) -> float:
     """adapter 规则表里佣金/印花税之外的费种——内置引擎与外部宿主共用的唯一实现。
 
     hk（双边）：交易费 + 交易征费 + 交收费（交收费封顶 clearing_fee_max）
@@ -248,25 +268,27 @@ def calculate_regulatory_fees(amount: float, is_buy: bool, settings) -> float:
         —— USCommissionCalculator.calculate_commission
     费率来自 settings（MARKET_CONFIG 经 resolve_market_fees 注入）；未配置（缺键 / 0）的市场为 0，
     与历史结果逐位一致。规则表没写的费种不在此自造。
+    费率可以是数字或数字字符串；不是数字、成交额不是有限数字 → UserFacingError（【全面测试第二轮 D2】）。
     """
-    get = (settings or {}).get
+    settings = settings or {}
+    amount = _fee_number(amount, "成交额 amount")
     fees = 0.0
-    rate = get('trading_fee_rate', 0.0) or 0.0
-    fees += amount * rate
-    rate = get('trading_levy_rate', 0.0) or 0.0
-    fees += amount * rate
-    rate = get('clearing_fee_rate', 0.0) or 0.0
+    for key in ("trading_fee_rate", "trading_levy_rate"):
+        rate = settings.get(key, 0.0)
+        if rate:
+            fees += amount * _fee_number(rate, f"费率 {key}")
+    rate = settings.get("clearing_fee_rate", 0.0)
     if rate:
-        cap = get('clearing_fee_max', None)
-        clearing = amount * rate
-        fees += clearing if cap is None else min(clearing, cap)
+        cap = settings.get("clearing_fee_max", None)
+        clearing = amount * _fee_number(rate, "费率 clearing_fee_rate")
+        fees += clearing if cap is None else min(clearing, _fee_number(cap, "clearing_fee_max"))
     if not is_buy:
-        rate = get('sec_fee', 0.0) or 0.0
+        rate = settings.get("sec_fee", 0.0)
         if rate:
-            fees += max(min(amount * rate, SEC_FEE_MAX), SEC_FEE_MIN)
-        rate = get('trading_activity_fee', 0.0) or 0.0
+            fees += max(min(amount * _fee_number(rate, "费率 sec_fee"), SEC_FEE_MAX), SEC_FEE_MIN)
+        rate = settings.get("trading_activity_fee", 0.0)
         if rate:
-            fees += max(min(amount * rate, TAF_MAX), TAF_MIN)
+            fees += max(min(amount * _fee_number(rate, "费率 trading_activity_fee"), TAF_MAX), TAF_MIN)
     return fees
 
 
