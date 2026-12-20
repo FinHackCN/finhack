@@ -3752,10 +3752,14 @@ def model_evaluate():
     if not re.match(r'^\w+$', mid):
         return jsonify({'error': 'invalid model_id'}), 400
     try:
+        nq = int(request.args.get('n_quantiles', 10) or 10)   # int() 原在 try 外：非整数 → 未处理 500
+        if nq < 2:
+            raise ValueError('n_quantiles 必须 ≥ 2')
         out = evaluate_model(mid, market=request.args.get('market', 'cn_stock'),
-                             freq=request.args.get('freq', '1d'),
-                             n_quantiles=int(request.args.get('n_quantiles', 10) or 10))
+                             freq=request.args.get('freq', '1d'), n_quantiles=nq)
         return nj(out)
+    except ValueError as e:          # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
+        return jsonify({'error': str(e)[:300]}), 400
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
 
@@ -3768,8 +3772,11 @@ def model_compare():
     order = request.args.get('order_by', 'created_at')
     if order not in ('created_at', 'score_ic', 'rank_ic'):
         order = 'created_at'
-    return nj(compare_runs(model_ids=ids or None,
-                           limit=int(request.args.get('limit', 30) or 30), order_by=order))
+    try:
+        limit = int(request.args.get('limit', 30) or 30)
+    except ValueError:                 # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
+        return jsonify({'error': 'limit 必须是整数'}), 400
+    return nj(compare_runs(model_ids=ids or None, limit=limit, order_by=order))
 
 
 @api_bp.route('/model/daily_toggle', methods=['POST'])
@@ -3782,6 +3789,8 @@ def model_daily_toggle():
         return jsonify({'error': 'invalid model_id'}), 400
     try:
         return nj(daily_toggle(mid, bool(data.get('on', True))))
+    except ValueError as e:          # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
+        return jsonify({'error': str(e)[:300]}), 400
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
 
@@ -3816,6 +3825,8 @@ def model_monitor():
         try:
             p = monitor_models(today=request.args.get('today') or None)
             return nj(p)
+        except ValueError as e:      # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
+            return jsonify({'error': str(e)[:300]}), 400
         except Exception as e:
             return jsonify({'error': str(e)[:300]}), 500
     try:

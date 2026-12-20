@@ -16,6 +16,7 @@ CLI / WebUI 对比入口：compare_runs(ids)。
 """
 import json
 import os
+import re
 import subprocess
 import uuid
 from datetime import datetime
@@ -34,6 +35,29 @@ def _json_sql_safe(obj) -> str:
     无损还原；SQL 字面量内不再含裸单引号）。根治而非规避；参数化收口另批。
     """
     return json.dumps(obj, ensure_ascii=True, default=str).replace("'", '\\u0027')
+
+
+_MODEL_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+
+
+def assert_model_id(model_id):
+    """model_id 白名单校验（必须为 32 位小写 hex），不合法抛 ValueError。
+
+    【2026-12 审查修复】DB 门面（MySQL/SQLite/DuckDB 适配器）均 `cursor.execute(sql)` 无参数化，
+    trainer 各入口用 f-string / % 把 model_id 拼进 `hash='...'`——model_id 来自 WebUI/API 参数，
+    是注入面。在所有对外入口（getPredData / score / evaluate_model / pred_daily / monitor_models）
+    先过白名单，等价于参数化的防护效果且改动最小。
+    """
+    if not isinstance(model_id, str) or not _MODEL_ID_RE.match(model_id):
+        raise ValueError(f"非法 model_id {model_id!r}：必须是 32 位小写十六进制（auto_train.hash）")
+    return model_id
+
+
+def assert_model_ids(model_ids):
+    """批量版：列表逐个校验，返回原列表。"""
+    for m in (model_ids or []):
+        assert_model_id(m)
+    return model_ids
 
 
 
@@ -140,6 +164,8 @@ def new_run(run_type='single', model_id=None, algorithm=None, market='cn_stock',
             config=None, status='running'):
     """开 run：返回 run_id。config 序列化进 config_json。"""
     run_id = uuid.uuid4().hex[:12] + datetime.now().strftime('%m%d%H%M')
+    if model_id:
+        assert_model_id(model_id)   # 【2026-12-20 全面测试 F2】写路径同样过白名单（原 12-19 修复只在外部入口加了 assert_model_id）
     # 【2026-12-10 修复】见 _json_sql_safe：内容无损且 SQL 字面量安全
     cfg = _json_sql_safe(config or {})
     try:
@@ -156,6 +182,8 @@ def new_run(run_type='single', model_id=None, algorithm=None, market='cn_stock',
 
 def finish_run(run_id, model_id=None, status='ok', metrics=None):
     """收 run：状态 + 指标回填（metrics dict → metrics_json）。"""
+    if model_id:
+        assert_model_id(model_id)   # 【2026-12-20 全面测试 F2】写路径同样过白名单（原 12-19 修复只在外部入口加了 assert_model_id）
     try:
         sql = f"UPDATE train_runs SET status='%s'" % status
         if model_id:
@@ -170,6 +198,7 @@ def finish_run(run_id, model_id=None, status='ok', metrics=None):
 
 def sync_model_row(model_id, run_id=None, config=None, metrics=None, code_ver=None):
     """auto_train 行回填新列（训练成功后调用；不动旧列）。"""
+    assert_model_id(model_id)   # 【2026-12-20 全面测试 F2】写路径同样过白名单（原 12-19 修复只在外部入口加了 assert_model_id）
     try:
         sets = []
         if run_id:
@@ -188,6 +217,8 @@ def sync_model_row(model_id, run_id=None, config=None, metrics=None, code_ver=No
 
 def record_window(run_id, window_no, train_start, train_end, valid_start, valid_end,
                   test_start, test_end, window_model_id, valid_ic=None, n_pred=None):
+    if window_model_id:
+        assert_model_id(window_model_id)   # 【2026-12-20 全面测试 F2】写路径同样过白名单（原 12-19 修复只在外部入口加了 assert_model_id）
     try:
         DB.exec(
             "INSERT INTO train_windows (run_id, window_no, train_start, train_end, valid_start, "

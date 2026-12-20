@@ -493,9 +493,34 @@ def load_preds_data(model_id,cache=False,trainer='lightgbm',start_time="",end_ti
     end_time=context.trade.end_time if end_time=="" else end_time
     start_date=start_time.replace("-",'')[0:8]
     end_date=end_time.replace("-",'')[0:8]
-    preds_df=Trainer.getPredData(model_id,start_date,end_date)
-    clsLgbTrainer=LightgbmTrainer()
-    preds=clsLgbTrainer.pred(preds_df,md5=model_id,save=False)
+    # 【2026-12 审查修复 P0】原写法 Trainer.getPredData(model_id,start_date,end_date) 是 3 个位置参数
+    # 对 5 必填签名——TypeError，这条 load_preds_data 链路（--vendor=default 旧风格策略）一直是断的；
+    # 且恒走 LightgbmTrainer.pred，sklearn 系模型（ridge/lasso/…）会因找不到 lgb 模型文件而炸。
+    # 现在：显式关键字调用；按 auto_train.algorithm 分派；rolling run 不走单模型推理（直接消费 pred 因子）。
+    import runtime.global_var as global_var
+    _freq = getattr(getattr(global_var, 'args', None), 'freq', None) or '1d'
+    preds_df=Trainer.getPredData(market=context.trade.market, freq=_freq, model_id=model_id,
+                                 start_date=start_date, end_date=end_date)
+    if preds_df is None or preds_df.empty:
+        return pd.DataFrame()
+    from finhack.library.db import DB
+    algo = trainer or 'lightgbm'
+    try:
+        _row = DB.select_to_df(f"select algorithm from auto_train where hash='{model_id}'", 'finhack')
+        if _row is not None and not _row.empty and str(_row.iloc[0].get('algorithm') or '').strip():
+            algo = str(_row.iloc[0]['algorithm']).strip()
+    except Exception as _e:
+        print(f"load_preds_data: 查询 auto_train.algorithm 失败，按默认 {algo} 推理: {_e}")
+    if algo.endswith('_rolling'):
+        raise ValueError(f"模型 {model_id} 是滚动训练（{algo}）——没有单一模型文件，"
+                         f"请直接消费全期 OOS 预测因子 pred_{model_id}（策略内 get_factors），"
+                         f"不要用 load_preds_data 做单模型推理")
+    if algo in ('lgb', 'lightgbm'):
+        clsLgbTrainer=LightgbmTrainer()
+        preds=clsLgbTrainer.pred(preds_df,md5=model_id,save=False)
+    else:
+        from finhack.trainer.sklearn.sklearn_trainer import SklearnTrainer
+        preds=SklearnTrainer().pred(preds_df,md5=model_id,algorithm=algo,save=False)
     del preds_df
     if cache==True:
         preds.to_pickle(pred_data_path)

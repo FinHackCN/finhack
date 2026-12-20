@@ -26,6 +26,8 @@ def _daily_cs(df, pred_col, ret_col, method, min_codes=10, warn=True):
     模型与 pred 都已生成，只是标的太少算不出 IC。"""
     from scipy.stats import spearmanr
     from scipy.stats import pearsonr
+    if method not in ('rank', 'pearson'):     # 【2026-12-20 全面测试 F4】method 拼写错原来静默返回空 Series
+        raise ValueError(f"method 只支持 'rank' 或 'pearson'，收到 {method!r}")
     f = spearmanr if method == 'rank' else pearsonr
     skipped = []
     def _one(g):
@@ -51,6 +53,8 @@ def evaluate_model(model_id, market='cn_stock', freq='1d', horizons=(1, 5, 10, 2
     start_date/end_date 可显式指定评估区间（rolling run 的 OOS pred 在 auto_train.end_date
     之前——walk-forward 的 test 段在全期尾部，默认起点会加载为空，需显式传入 OOS 段）。
     默认行为不变：start=auto_train.end_date（单窗语义），end=明天。"""
+    from finhack.trainer.recorder import assert_model_id
+    assert_model_id(model_id)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
     pname = f'pred_{model_id}'
     row = DB.select_to_df(f"SELECT * FROM auto_train WHERE hash='{model_id}'", 'finhack')
     if row is None or row.empty:

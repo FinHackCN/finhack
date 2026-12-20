@@ -282,6 +282,8 @@ def compare_runs(model_ids=None, limit=20, order_by='created_at'):
 def daily_toggle(model_id, on=True):
     """推理日更开关（M5-A）：auto_train.daily_pred 置位。"""
     _ensure_path()
+    from finhack.trainer.recorder import assert_model_id
+    assert_model_id(model_id)   # 【2026-12-20 全面测试 F2】model_id 直接拼进 UPDATE，原来不过白名单（WebUI 可达）
     from finhack.library.db import DB
     from finhack.trainer import recorder
     recorder.ensure_tables()

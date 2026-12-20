@@ -6,7 +6,10 @@
   * cs_mad / cs_zscore / cs_ranknorm：逐交易日横截面计算（groupby('time')），
     每日截面独立、不引用任何未来或其他日期的统计量——天然无时点泄漏，
     训练段与 pred 段行为完全一致，无需「fit 保存参数再复用」；
-  * ts_zscore：expanding 前向标准化（只用了 T 日及以前的数据），同样无未来引用。
+  * ts_zscore：expanding 前向标准化（只用了 T 日及以前的数据），无未来引用；
+    但它是**有状态的**（依赖从面板起点累计的均值/方差）——训练时起点是 start_date，
+    推理回放若只加载短窗口（如日更的 35 天）则统计口径完全不同（min_periods 不足时全 NaN）。
+    因此注册表标 stateful=True，推理侧（daily）遇到它直接 skip 并告警，不做短窗回放。
   这等价于「fit_transform 仅用训练窗数据」的要求（更严格：任何一天的变换都只
   用当天/以前的信息），且规避了 pred 侧参数漂移问题（D2 的隐患从根上消灭）。
 - 处理器按配置列表顺序执行：processors=['cs_mad', 'cs_zscore']。
@@ -17,6 +20,8 @@
     df = run_processors(df, features=['alpha191_001','alpha191_002'],
                         processors=['cs_mad','cs_zscore'])
 """
+import json
+
 import numpy as np
 import pandas as pd
 
@@ -75,19 +80,51 @@ def _ts_zscore(df, features, **kw):
 
 PROCESSORS = {
     'cs_mad': {'fn': _cs_mad, 'desc': '逐日截面 MAD 去极值（k=5 倍 MAD 截断）',
-               'params': {'k': 5.0}},
+               'params': {'k': 5.0}, 'stateful': False},
     'cs_zscore': {'fn': _cs_zscore, 'desc': '逐日截面 z-score 标准化（均值0/方差1）',
-                  'params': {}},
+                  'params': {}, 'stateful': False},
     'cs_ranknorm': {'fn': _cs_ranknorm, 'desc': '逐日截面 rank 高斯化（正态分位映射）',
-                    'params': {}},
-    'ts_zscore': {'fn': _ts_zscore, 'desc': 'expanding 前向 z-score（min_periods=60，仅用历史）',
-                  'params': {'min_periods': 60}},
+                    'params': {}, 'stateful': False},
+    'ts_zscore': {'fn': _ts_zscore, 'desc': 'expanding 前向 z-score（min_periods=60，仅用历史；有状态——'
+                                          '推理侧短窗回放口径失真，日更跳过）',
+                  'params': {'min_periods': 60}, 'stateful': True},
 }
 
 
 def list_processors():
-    return [{'name': k, 'desc': v['desc'], 'params': v['params']}
+    return [{'name': k, 'desc': v['desc'], 'params': v['params'],
+             'stateful': bool(v.get('stateful', False))}
             for k, v in PROCESSORS.items()]
+
+
+def extract_processors(config_json):
+    """从 auto_train.config_json 提取训练时的 processors 链（无/损坏/空 → None）。
+
+    供推理侧（daily.pred_daily / Trainer.getPredData）回放训练期变换，保证同一模型
+    两条推理路径特征口径一致。解析失败降级 None（不比错误回放更坏）并打日志。
+    """
+    if not config_json or str(config_json) in ('nan', 'None'):
+        return None
+    try:
+        cfg = json.loads(str(config_json))
+    except Exception as ex:
+        print(f'[processors] config_json 解析失败（不回放 processors）: {ex}', flush=True)
+        return None
+    procs = cfg.get('processors') if isinstance(cfg, dict) else None
+    if not procs:
+        return None
+    # 保留原对象：字符串（'cs_zscore'）与 dict（{'name':..,'params':{..}}）两种 spec 都合法，
+    # 强转 str 会把 dict spec 变成未知名字（normalize_processor_spec 报未知 processor）
+    return list(procs) if isinstance(procs, (list, tuple)) else [procs]
+
+
+def has_stateful_processor(processors):
+    """链中是否含有状态处理器（如 ts_zscore）——推理侧短窗回放不可信。"""
+    for spec in (processors or []):
+        name = spec if isinstance(spec, str) else (spec or {}).get('name', '')
+        if PROCESSORS.get(name, {}).get('stateful'):
+            return True
+    return False
 
 
 def normalize_processor_spec(spec):
@@ -118,6 +155,21 @@ def run_processors(df, features, processors=None):
         merged_kw.update(kw or {})
         df = PROCESSORS[name]['fn'](df, features, **merged_kw)
     return df
+
+
+def run_processors_panel(df, features, processors=None, index_names=('time', 'code')):
+    """(time, code) MultiIndex 面板入口：reset_index → run_processors → 还原 MultiIndex。
+
+    推理侧（daily.pred_daily / Trainer.getPredData）加载出来的是 MultiIndex 帧，而各处理器
+    用 df['time'] / df[['code','time',c]] 取**列**——直接传 MultiIndex 帧会 KeyError
+    （2026-12 审查实锤：日更回放 ts_zscore 报 "['code','time'] not in index"）。
+    """
+    if not processors or not features:
+        return df
+    if isinstance(df.index, pd.MultiIndex) and set(index_names) <= set(df.index.names):
+        out = run_processors(df.reset_index(), features, processors)
+        return out.set_index(list(index_names))
+    return run_processors(df, features, processors)
 
 
 def _selftest():

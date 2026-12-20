@@ -56,6 +56,10 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
     """返回 {'level': ALARM/WARN/OK, 'results': [...]}。"""
     from runtime.constant import DATA_DIR
     today = today or datetime.now().strftime('%Y%m%d')
+    from finhack.trainer.recorder import assert_model_ids
+    assert_model_ids(only_models)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
+    from finhack.trainer.trainer import _assert_ymd
+    _assert_ymd(today, 'today')   # 【2026-12-20 全面测试 F6】
     ensure_monitor_table()
     where = ''
     if only_models:
@@ -97,16 +101,23 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
                 if len(d1) >= 50 and len(hist) >= 200:
                     ks = float(ks_2samp(d1.iloc[:, 0].values, hist).statistic)
                     r['ks_stat'] = round(ks, 4)
-                # lagged IC（shift<=3 才有意义：pred(T-1-s) vs close(T-1)/close(T-1-s)-1）
+                # lagged IC：pred(T-1-shift) 对应已实现收益 close(T-1)/close(T-1-shift)-1。
+                # 【2026-12 审查修复】原限定 0<shift<=3——但 _lagged_ic 取 dates[-1-shift] 的 pred 对应
+                # 已实现收益，对任意 shift 都成立（加载窗口 shift*2+25 自然日足够）；旧限定让主流
+                # shift=5/10 的模型永远没有 IC 退化监控（最重要的监控项失明）。
                 shift = int(m.get('shift') or 0)
-                if 0 < shift <= 3:
+                if shift > 0:
                     try:
                         ic = _lagged_ic(mid, m.get('market') or 'cn_stock',
                                         m.get('freq') or '1d', today, shift)
                         if ic is not None:
                             r['lagged_ic'] = round(ic, 4)
-                    except Exception:
-                        pass
+                    except Exception as ex:
+                        # 不再裸吞：算不出来要让监控自己可见（数据不齐返回 None 是正常路径，不进这里）
+                        r['lagged_ic_error'] = f'{type(ex).__name__}: {str(ex)[:120]}'
+                        print(f"[monitor] lagged IC 计算异常 model={mid}: {r['lagged_ic_error']}", flush=True)
+                        if r['level'] == OK:
+                            r['level'] = WARN; r['reason'] = 'lagged_ic_error'
                 # 判级
                 if lag > max_lag_days:
                     r['level'] = ALARM; r['reason'] = f'freshness_lag_{lag}d'
@@ -135,8 +146,8 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
                    r.get('ks_stat') if r.get('ks_stat') is not None else 'NULL',
                    r.get('lagged_ic') if r.get('lagged_ic') is not None else 'NULL',
                    r['level'], detail), 'finhack')
-        except Exception:
-            pass
+        except Exception as ex:
+            print(f"[monitor] 落库降级 model={mid}: {ex}", flush=True)
 
     level = OK
     if any(x.get('level') == ALARM for x in results):
@@ -183,15 +194,21 @@ def _lagged_ic(mid, market, freq, today, shift):
     if len(dates) < shift + 2:
         return None
     t1, t0 = dates[-1], dates[-1 - shift]
-    p0 = df[df.index.get_level_values('time') == t0][pname].dropna()
-    c0 = df[df.index.get_level_values('time') == t0]['close']
-    c1 = df[df.index.get_level_values('time') == t1]['close']
+    # 【2026-12 审查修复·真实数据实锤】原写法 df[df.index.get_level_values('time') == t0]['close']
+    # 布尔筛选后 MultiIndex (time, code) 两层都保留——c0/c1 的索引是 (各自日期, code) 元组，
+    # c1 / c0 按索引对齐时两边 time 不同、交集为空 → 全 NaN → 恒走 len(j)<30 返回 None。
+    # 即 lagged IC 在真实数据上从未算出来过（单测桩掉本函数时看不出来）。
+    # xs(level='time') 取截面后索引只剩 code，对齐正确。
+    p0 = df.xs(t0, level='time')[pname].dropna()
+    c0 = df.xs(t0, level='time')['close']
+    c1 = df.xs(t1, level='time')['close']
     ret = (c1 / c0 - 1).dropna()
+    ret.name = 'ret'   # 【2026-12 审查修复】原名沿用 'close'——实为收益，列名误导
     j = pd.concat([p0, ret], axis=1, join='inner').dropna()
     if len(j) < 30:
         return None
     from scipy.stats import spearmanr
-    return float(spearmanr(j[pname], j['close'])[0])
+    return float(spearmanr(j[pname], j['ret'])[0])
 
 
 if __name__ == '__main__':
