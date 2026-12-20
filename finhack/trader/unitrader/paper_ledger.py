@@ -45,17 +45,25 @@ SNAPSHOT_COLUMNS = [
 
 
 def sanitize_run_id(raw: str) -> str:
-    """run_id 只留安全文件名字符（中文/空格/冒号→下划线）。"""
-    return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_') or 'run'
+    """run_id 只留安全文件名字符（中文/空格/冒号→下划线）。
+
+    【fulltest 2026-12-20 M-4】纯点名（'.' / '..'）落回 'run'：此前 os.path.join(root, '..')
+    使账本目录逃出 data/paper/（三张表写进上级 data/），'.' 则直接写进 paper 根。
+    """
+    out = re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_') or 'run'
+    if set(out) <= {'.'}:
+        return 'run'
+    return out
 
 
 def make_run_id(market: str, strategy: str, freq: str, mode: str,
                 ts: Optional[datetime] = None) -> str:
+    explicit = ts is not None  # 【fulltest M-5】先记再赋默认：原写法在赋值后判 is None 永假，随机后缀成死代码
     ts = ts or datetime.now()
     # 【2026-12-10 修复】秒级时间戳在同秒同策略并发时撞 run 目录（flush 全量重写互相
     # 覆盖）——追加微秒+短随机后缀保证唯一；ts 显式传入（重放/测试定 timestamp）时
     # 保持确定性输出以便既有引用不受影响。
-    if ts is None:
+    if not explicit:
         import random as _random
         suffix = f"{ts.microsecond:06d}{_random.randrange(100):02d}"
     else:

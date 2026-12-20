@@ -221,16 +221,33 @@ class PaperChannel(ExecutionChannel):
 
     # ---- 连接与订阅（paper：本地即连接）----
     def connect(self, config: Dict[str, Any]) -> None:
-        if config.get('cash'):
-            self.cash = self.available = float(config['cash'])
+        import math
+        # 【fulltest 2026-12-20 M-1】撮合参数硬闸：非法值直接拒绝，不再静默进账本。
+        # 此前 cash=NaN/负数被接受（账本 NaN 污染/全部静默拒单）、显式 cash=0 被
+        # config.get('cash') 的真值判断换成默认百万、vol_ratio=NaN 使截量失效、
+        # slip_value=NaN 在 _affordable_volume 处 int(nan) 崩溃、slip_value≥1 使卖出价为负。
+        if config.get('cash') is not None:
+            cash = float(config['cash'])
+            if not (math.isfinite(cash) and cash > 0):
+                raise ValueError(f'paper cash 非法：{config["cash"]!r}（须为有限正数）')
+            self.cash = self.available = cash
         self.match_mode = str(config.get('match_mode', 'legacy')).lower()
         self.vol_ratio = float(config.get('vol_ratio', self.vol_ratio))
+        if not (math.isfinite(self.vol_ratio) and 0 < self.vol_ratio <= 1):
+            raise ValueError(f'paper vol_ratio 非法：{self.vol_ratio!r}（须在 (0, 1] 内）')
         if self.match_mode == 'bar_replay':
             # 滑点/费用与回测同参同源：默认 pricerelated 0.001
             # （= trade_center._apply_slippage 引擎默认），费用默认开启
             # （佣金万3最低5元 + 卖出印花税千1，与 trader.conf 同参）
             self.slip_type = str(config.get('slip_type', 'pricerelated'))
             self.slip_value = float(config.get('slip_value', 0.001))
+            if self.slip_type == 'pricerelated':
+                slip_ok = math.isfinite(self.slip_value) and 0 <= self.slip_value < 1
+            else:  # fixed 等：绝对量，只要求有限且非负
+                slip_ok = math.isfinite(self.slip_value) and self.slip_value >= 0
+            if not slip_ok:
+                raise ValueError(f'paper slip_value 非法：{self.slip_value!r}'
+                                 f'（{self.slip_type} 下须为有限非负数，pricerelated 另需 <1）')
             fees = dict(config.get('fees') or {})
             fees_enabled = bool(fees.pop('enabled', True))
             self.fees.update(fees)
@@ -305,8 +322,9 @@ class PaperChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'  # 带价默认限价（与 unitrader 限价单必填 price 对齐）
+        import math
         vol = abs(float(volume))
-        if vol <= 0:
+        if not math.isfinite(vol) or vol <= 0:  # 【fulltest M-2】NaN 数量不建单（同 vol<=0 约定）
             return None
         px = float(price) if price else self._last_price.get(symbol, 0.0)
         ts = self._now_iso()
@@ -326,8 +344,9 @@ class PaperChannel(ExecutionChannel):
                     'ts_submit': ts, 'ts_update': ts, 'submit_day': sub_day}
 
         # 前端校验（与实盘通道一致）：市价单需行情快照估值、限价单需价
-        if px <= 0:
-            o = _order('REJECTED', '无行情快照', limit_px=float(price) if price else None)
+        if not math.isfinite(px) or px <= 0:  # 【fulltest M-2】NaN/inf/负价显式拒单
+            reason = '价格非法' if price is not None else '无行情快照'
+            o = _order('REJECTED', reason, limit_px=float(price) if price else None)
             self.orders[oid] = o
             self._ledger_order(o)
             return oid
@@ -388,7 +407,11 @@ class PaperChannel(ExecutionChannel):
 
     def on_bar_price(self, symbol: str, price: float) -> None:
         """宿主回放收盘价（legacy 驱动）：更新快照价 + 持仓市值。"""
-        self._last_price[symbol] = float(price)
+        import math
+        price = float(price)
+        if not (math.isfinite(price) and price > 0):
+            return  # 【fulltest H-1】脏价（≤0/NaN）不估值：否则持仓市值归零、NAV 跌坑
+        self._last_price[symbol] = price
         base = symbol.split('_')[0]
         pos = self.positions.get(base)
         if pos:
@@ -401,13 +424,26 @@ class PaperChannel(ExecutionChannel):
     def on_bar(self, symbol: str, bar_time, open_: float, high: float,
                low: float, close: float, volume: float) -> None:
         """宿主回放单根 bar：更新快照价；bar_replay 下逐单撮合。"""
-        self._last_price[symbol] = float(close)
+        import math
         if self._clock is None or (bar_time is not None and str(bar_time) > str(self._clock)):
             self._clock = bar_time  # bar 推进时钟（撮合时间戳用 bar_time）
+        # 【fulltest H-1】脏 bar 守卫：任一价格非有限或 ≤0 → 不估值、不撮合（同停牌处理）。
+        # 数据层虽有「任一价格 ≤0 即丢」清洗，通道层不应依赖上游（收盘价为 0 会让持仓市值归零）。
+        try:
+            o_, h_, l_, c_ = (float(open_), float(high), float(low), float(close))
+            prices_ok = all(math.isfinite(x) and x > 0 for x in (o_, h_, l_, c_))
+        except (TypeError, ValueError):
+            prices_ok = False
+        if not prices_ok:
+            return
+        v_ = float(volume) if volume is not None else 0.0
+        if not math.isfinite(v_) or v_ < 0:
+            v_ = 0.0  # 成交量非法 → 当无成交 bar（截量闸门不得被 NaN 绕过）
+        self._last_price[symbol] = c_
         base = symbol.split('_')[0]
         pos = self.positions.get(base)
         if pos:
-            pos['last_price'] = float(close)
+            pos['last_price'] = c_
         if self.match_mode == 'bar_replay':
             d = self._current_day
             for oid in list(self.orders.keys()):
@@ -419,9 +455,7 @@ class PaperChannel(ExecutionChannel):
                 sub = o.get('submit_day')
                 if d is None or (sub and str(d) <= str(sub)):
                     continue  # 当日所下订单，次一交易日方可撮合（防未来函数）
-                self._match_against_bar(o, base, bar_time, float(open_),
-                                        float(high), float(low), float(close),
-                                        float(volume or 0))
+                self._match_against_bar(o, base, bar_time, o_, h_, l_, c_, v_)
         self._mark()
 
     def on_day_end(self, date) -> None:

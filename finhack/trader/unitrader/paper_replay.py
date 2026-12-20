@@ -224,6 +224,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.run_id:
         ap.error('需要 --run_id（或 --list）')
+    if args.date:
+        # 【fulltest 2026-12-20 M-8】非法日期此前静默接受（rc=0 且输出与合法日期相同）
+        try:
+            args.date = pd.Timestamp(args.date).strftime('%Y-%m-%d')
+        except (ValueError, TypeError, OverflowError):
+            ap.error(f'--date 非法日期：{args.date!r}（须为 YYYY-MM-DD）')
     run_dir = f"{paper_root(args.project)}/{args.run_id}"
     if args.validate:
         rep = validate_against_snapshots(run_dir)
