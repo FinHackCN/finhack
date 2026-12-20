@@ -115,7 +115,10 @@ def align_strategy_benchmark(returns, bench_returns, returns_dates=None, bench_d
         s = r_all
     else:
         k = min(len(r_all), len(b_all))
-        s, b_all = r_all[-k:], b_all[-k:]
+        # 【fulltest M11-10 2026-12-20】原来写 r_all[-k:] / b_all[-k:]：k == 0 时 -0 == 0 取到的是整个数组，
+        # 两侧行数不等 → 广播 ValueError。策略没有日收益（如单日回测）而基准有收益时，整个富指标计算直接抛异常。
+        s = r_all[len(r_all) - k:]
+        b_all = b_all[len(b_all) - k:]
     keep = np.isfinite(s) & np.isfinite(b_all)
     return s[keep], b_all[keep]
 
