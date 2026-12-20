@@ -470,9 +470,16 @@ class DataInterface:
         cleanup_thread.start()
     
     def _generate_cache_key(self, *args) -> str:
-        """生成缓存键"""
-        key_str = "|".join(str(arg) for arg in args)
-        return hashlib.md5(key_str.encode()).hexdigest()
+        """生成缓存键。
+
+        【全面测试 D8 2026-12-20】用 JSON 编码入参：原实现把各参数用 "|" 拼接，相邻参数里的
+        "|" 会粘连——("A|B", "C") 与 ("A", "B|C") 生成同一个键，两个不同的请求会拿到彼此的
+        缓存数据。JSON 的引号与转义保证一一对应。键只在进程内的 LRU 缓存里用、不落盘，
+        换编码没有迁移问题。
+        """
+        import json
+        key_str = json.dumps(list(args), ensure_ascii=False, default=str)
+        return hashlib.md5(key_str.encode('utf-8')).hexdigest()
     
     # ==================== K线数据接口 ====================
     

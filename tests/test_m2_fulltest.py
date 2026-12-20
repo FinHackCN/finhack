@@ -81,6 +81,37 @@ def test_d1_truly_broken_row_is_still_rejected(tmp_path):
         di.get_klines(**KW)
 
 
+def test_s4_window_lower_bound_is_enforced(tmp_path, monkeypatch):
+    """【变异抽查 M2 补测】请求窗口的下界必须由 get_klines 入口裁剪来保证。
+
+    变异「入口裁剪去掉下界（只留 <= end）」原先 33 例全过：CSV / parquet 路径自己会按
+    start 过滤，那些夹具的数据也都不早于 start。只有 timebased 路径不裁时间——它按日挑
+    文件，日文件里早于 start 的 bar 只能靠入口裁剪去掉。
+    """
+    monkeypatch.setenv('DISABLE_TIMEBASED_EARLY_EXIT', '1')
+    di = _di(tmp_path)
+    monkeypatch.setattr(di, '_get_tb_byte_index', lambda p: None)
+    for day, c in (('02', 9.9), ('03', 10.1), ('04', 10.4), ('05', 10.6)):
+        d = tmp_path / 'data/market/kline/timebased/cn_stock/1d/2024/01' / day
+        d.mkdir(parents=True)
+        (d / 'cn_stock_kline_1d.csv').write_text(
+            f'2024-01-{day} 09:30:00,000001.SZ,{c - 0.1},{c + 0.1},{c - 0.2},{c},1000,10000\n',
+            encoding='utf-8')
+    df = di.get_klines(codes=['000001.SZ'], market='cn_stock', freq='1d',
+                       start_date='2024-01-03 12:00:00', end_date='2024-01-04 23:59:59',
+                       adj_type='none', use_cache=False)
+    times = [str(t)[:16] for t in df.index.get_level_values('time')]
+    assert times == ['2024-01-04 09:30'], times      # 01-03 09:30 早于下界，01-05 晚于上界
+
+
+def test_d8_cache_key_does_not_glue_adjacent_args(tmp_path):
+    """【深测 D8】缓存键对相邻入参必须一一对应：("A|B","C") 与 ("A","B|C") 原来是同一个键。"""
+    di = _di(tmp_path)
+    k = di._generate_cache_key
+    assert k('A|B', 'C', '1d', 'x', 'y', 'z', 'none') != k('A', 'B|C', '1d', 'x', 'y', 'z', 'none')
+    assert k('a', 'b') == k('a', 'b')                # 同入参同键
+
+
 # ---------------------------------------------------------------- D2 / D3
 def _write_calendar(tmp_path):
     d = tmp_path / 'data' / 'market' / 'reference' / 'cn_stock'
