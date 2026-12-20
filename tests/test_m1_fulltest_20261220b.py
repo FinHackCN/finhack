@@ -142,3 +142,71 @@ def test_run_collector_missing_or_bad_action(monkeypatch, tmp_path):
     for body in ({}, {'action': 'rm'}, {'action': None}):
         resp, code = _call(app, '/api/run/collector', body)
         assert code == 400 and calls == []
+
+
+# ====================== 第二轮（2026-12-20 r2）：复核上一班修复的同类入口 + 收尾 =====================
+def _ref_frames():
+    return {
+        'write_list': pd.DataFrame({'code': ['000001.SZ'], 'name': ['x']}),
+        'write_adj': pd.DataFrame({'code': ['000001.SZ'], 'date': ['20260304'], 'adj_factor': [1.0]}),
+        'write_calendar': pd.DataFrame({'exchange': ['SSE'], 'cal_date': ['20260304'], 'is_open': [1],
+                                        'pretrade_date': ['20260303']}),
+    }
+
+
+@pytest.mark.parametrize('meth', ['write_list', 'write_adj', 'write_calendar'])
+def test_reference_writers_reject_path_unsafe_market(tmp_path, meth):
+    """同类入口复核（上一班只修了 write_kline）：reference 三件套的 market 同样拼进落盘路径。
+    market='..' 时目录已存在 → 修前成功写到 data/market/.._xxx.csv（reference 之外）；'../escape' 时修前 FileNotFoundError。"""
+    df = _ref_frames()[meth]
+    with pytest.raises(ValueError):
+        getattr(_collector(tmp_path), meth)('..', df)
+    assert not list((tmp_path / 'data/market').glob('.._*')), '写到了 reference 目录之外'
+    assert not list((tmp_path / 'data/market/reference').glob('*')), '有 error 时不应落盘'
+    with pytest.raises(ValueError):
+        getattr(_collector(tmp_path), meth)('../escape', df)
+    assert not (tmp_path.parent / 'escape').exists()
+
+
+def test_reference_writers_good_market_still_work(tmp_path):
+    """合法市场名不误伤：三件套照常落盘。"""
+    for meth, df in _ref_frames().items():
+        res = getattr(_collector(tmp_path), meth)('cn_stock', df)
+        assert res.ok, (meth, res.errors)
+    assert (tmp_path / 'data/market/reference/cn_stock/cn_stock_list.csv').exists()
+    assert (tmp_path / 'data/market/reference/cn_stock/cn_stock_adj.csv').exists()
+    assert (tmp_path / 'data/market/reference/cn_stock/cn_stock_calendar.csv').exists()
+
+
+def test_write_kline_rejects_dotdot_market(tmp_path):
+    """'..' 能通过 [\\w.\\-]+ 字符校验，但会把目录抬到上一层——同样要拒绝。"""
+    with pytest.raises(ValueError):
+        _collector(tmp_path).write_kline('..', '1d', _df())
+    codebased_up = tmp_path / 'data/market/kline/1d'
+    assert not codebased_up.exists(), "market='..' 不得把 codebased/.. 解析成 kline/1d"
+
+
+def test_run_endpoints_non_dict_json_body_is_400(monkeypatch, tmp_path):
+    """非 dict JSON 请求体（数组/字符串/数字）：before_request 守卫与视图里的 data.get → AttributeError 500（修前实测）。
+    期望 400、不建任务；视图直调（绕过守卫）也不得抛异常。"""
+    app, calls = _api(monkeypatch, tmp_path)
+    c = app.test_client()
+    for ep in ('/api/run/collector', '/api/run/kline_cache'):
+        for body in ([1, 2], 'abc', 5):
+            r = c.post(ep, json=body)
+            assert r.status_code == 400, (ep, body, r.status_code)
+    resp, code = _call(app, '/api/run/collector', [1, 2])
+    assert code == 400
+    resp, code = _call(app, '/api/run/kline_cache', [1, 2])
+    assert code == 400, '非 dict body 不得被当成「全市场重建」放行'
+    assert calls == []
+
+
+@pytest.mark.parametrize('k,good', [('market', 'cn_stock,hk_stock'), ('freq', '1d,1m'), ('year', '2025,2026')])
+def test_run_kline_cache_ascii_tokens_only(monkeypatch, tmp_path, k, good):
+    """收尾上一班 B7：`\\w` 含 Unicode 字母，中文 market/freq/year 能进 argv（要等子进程才报未知市场）。"""
+    app, calls = _api(monkeypatch, tmp_path)
+    resp, code = _call(app, '/api/run/kline_cache', {k: '美股'})
+    assert code == 400 and calls == [], (code, calls)
+    resp, code = _call(app, '/api/run/kline_cache', {k: good})
+    assert code == 200 and f'{k}={good}' in calls[0], calls
