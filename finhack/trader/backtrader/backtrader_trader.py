@@ -113,19 +113,36 @@ class BacktraderTrader:
         """【v26】费率与内置引擎同一来源、同一默认值：args.conf [trader] + 命令行覆盖
         （open_commission / close_commission 默认 0.0003，close_tax 默认 0.001，min_commission 默认 5）。
         backtrader 买卖佣金是同一个率，开平费率不同时取较大的那个；买入印花税（open_tax）与滑点（slip）不生效，
-        对账时算已知差异。"""
+        对账时算已知差异。
+        【F13 2026-12-20】没被 CLI / cn 系 conf 接管的费率键取 MARKET_CONFIG 的市场默认（与内置引擎
+        _apply_market_defaults 同一条优先级链），并带上 adapter 规则表的监管费键——此前只读 args、拿不到
+        就落 A 股默认（万 3 / 最低 5 / 印花 0.1%），us/hk 下与内置引擎不同源。"""
+        from finhack.library.market_context import _REGULATORY_FEE_KEYS, resolve_market_fees
+        a = self.args
+        eff = resolve_market_fees(getattr(a, 'market', None) or 'cn_stock',
+                                  getattr(a, '_cmdline_args', {}) or {},
+                                  vars(a) if hasattr(a, '__dict__') else {})
+
         def _g(key, default):
             try:
-                return float(getattr(self.args, key, default) or 0)
+                return float(getattr(a, key, default) or 0)
             except (TypeError, ValueError):
                 return float(default)
-        return {'commission': max(_g('open_commission', 0.0003), _g('close_commission', 0.0003)),
-                'stamp_tax': _g('close_tax', 0.001),
-                'min_commission': _g('min_commission', 5.0),
-                'open_tax': _g('open_tax', 0.0), 'slip': _g('slip', 0.0)}
+
+        def _v(key, default):
+            return float(eff[key]) if key in eff else _g(key, default)
+
+        f = {'commission': max(_v('open_commission', 0.0003), _v('close_commission', 0.0003)),
+             'stamp_tax': _v('close_tax', 0.001),
+             'min_commission': _v('min_commission', 5.0),
+             'open_tax': _v('open_tax', 0.0), 'slip': _g('slip', 0.0)}
+        f.update({k: float(eff[k]) for k in _REGULATORY_FEE_KEYS if k in eff})
+        return f
 
     def _commission_info(self, bt):
-        """A 股费用：双边佣金 max(成交额 × 佣金率, 最低佣金)、卖出另收印花税。"""
+        """费用：双边佣金 max(成交额 × 佣金率, 最低佣金)、卖出另收印花税，再加 adapter 规则表的监管费
+        （与内置引擎 TradeCenter._calculate_regulatory_fees 同一实现）。"""
+        from finhack.library.market_context import calculate_regulatory_fees
         f = self._fees()
 
         class _StockCommInfo(bt.CommInfoBase):
@@ -133,9 +150,11 @@ class BacktraderTrader:
                       ('stamp_tax', f['stamp_tax']), ('min_commission', f['min_commission']))
 
             def _getcommission(self, size, price, pseudoexec):
-                comm = max(abs(size) * price * self.p.comm, self.p.min_commission) if self.p.comm > 0 else 0.0
+                notional = abs(size) * price
+                comm = max(notional * self.p.comm, self.p.min_commission) if self.p.comm > 0 else 0.0
                 if size < 0 and self.p.stamp_tax:
-                    comm += abs(size) * price * self.p.stamp_tax
+                    comm += notional * self.p.stamp_tax
+                comm += calculate_regulatory_fees(notional, size > 0, f)
                 return comm
         return _StockCommInfo()
 

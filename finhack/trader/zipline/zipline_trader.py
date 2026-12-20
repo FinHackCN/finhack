@@ -452,9 +452,12 @@ class _Host:
                 sid = int(t['sid'])
                 code = self._code_by_sid.get(sid, str(t['sid']))
                 amt = int(t['amount'])
-                total_cost = comm_by_order.get(t['order_id'], 0.0)      # zipline 的 commission 是一个数（佣金 + 税）
+                total_cost = comm_by_order.get(t['order_id'], 0.0)      # zipline 的 commission 是一个数（佣金 + 税 + 监管费）
                 notional = abs(amt) * float(t['price'])
                 tax = notional * float(fees.get('close_tax') or 0.0) if amt < 0 else 0.0
+                # 【F13】监管费与印花税同列「税费」，佣金 = 总费 − 税费——与内置引擎成交表的列口径一致
+                from finhack.library.market_context import calculate_regulatory_fees
+                tax += calculate_regulatory_fees(notional, amt > 0, fees)
                 self._fills.append({
                     'order_ref': t['order_id'], 'symbol': code,
                     'side': 'BUY' if amt > 0 else 'SELL',
@@ -577,7 +580,7 @@ class ZiplineTrader:
 
             res = self._build_and_run(ctx, host, universe, name)
             self.result = res
-            res.meta['transaction_cost'] = dict(getattr(self, '_fees_used', {}), model='佣金 max(成交额×费率, 最低佣金) + 卖出印花税；成交 = T+1 开盘价')
+            res.meta['transaction_cost'] = dict(getattr(self, '_fees_used', {}), model='佣金 max(成交额×费率, 最低佣金) + 卖出印花税 + adapter 规则表监管费；成交 = T+1 开盘价')
 
             out_dir = os.path.join(base_dir, 'backtest', 'zipline_results')
             prefix = res.save(out_dir, name=f"{ctx.market}_{ctx.strategy_name}_{ctx.freq}")
@@ -630,14 +633,31 @@ class ZiplineTrader:
         return host.build_result()
 
     def _fees(self):
-        """finhack 的费率参数（与内置引擎同一来源、同一默认）。"""
+        """finhack 的费率参数（与内置引擎同一来源、同一默认）。
+        【F13 2026-12-20】没被 CLI / cn 系 conf 接管的费率键取 MARKET_CONFIG 的市场默认（与内置引擎
+        _apply_market_defaults 同一条优先级链），并带上 adapter 规则表的监管费键——此前只读 args、
+        拿不到就落 A 股默认，us/hk 下与内置引擎不同源。"""
+        from finhack.library.market_context import _REGULATORY_FEE_KEYS, resolve_market_fees
         a = self.args
-        return {
-            'open_commission': float(getattr(a, 'open_commission', 0.0003) or 0.0),
-            'close_commission': float(getattr(a, 'close_commission', 0.0003) or 0.0),
-            'close_tax': float(getattr(a, 'close_tax', 0.001) or 0.0),
-            'min_commission': float(getattr(a, 'min_commission', 5.0) or 0.0),
+        eff = resolve_market_fees(getattr(a, 'market', None) or 'cn_stock',
+                                  getattr(a, '_cmdline_args', {}) or {},
+                                  vars(a) if hasattr(a, '__dict__') else {})
+
+        def _v(key, default):
+            if key in eff:
+                return float(eff[key])
+            return float(getattr(a, key, default) or 0.0)
+
+        fees = {
+            'open_commission': _v('open_commission', 0.0003),
+            'close_commission': _v('close_commission', 0.0003),
+            'close_tax': _v('close_tax', 0.001),
+            'min_commission': _v('min_commission', 5.0),
         }
+        for k in _REGULATORY_FEE_KEYS:
+            if k in eff:
+                fees[k] = float(eff[k])
+        return fees
 
 
 def _make_next_open_slippage():
@@ -656,8 +676,10 @@ def _make_next_open_slippage():
 
 
 def _make_fh_commission(fees):
-    """佣金 = max(成交额 × 费率, 最低佣金)，卖出另收印花税（成交额 × 税率）；费率来自命令行 / 配置，与内置引擎同源。"""
+    """佣金 = max(成交额 × 费率, 最低佣金)，卖出另收印花税（成交额 × 税率），再加 adapter 规则表的监管费
+    （与内置引擎 TradeCenter 同一实现）；费率与内置引擎同源。"""
     from zipline.finance.commission import CommissionModel
+    from finhack.library.market_context import calculate_regulatory_fees
 
     class _Model(CommissionModel):
         def calculate(self, order, transaction):
@@ -665,6 +687,6 @@ def _make_fh_commission(fees):
             rate = fees['open_commission'] if transaction.amount > 0 else fees['close_commission']
             comm = max(notional * rate, fees['min_commission']) if rate > 0 else 0.0
             tax = notional * fees['close_tax'] if transaction.amount < 0 else 0.0
-            return comm + tax
+            return comm + tax + calculate_regulatory_fees(notional, transaction.amount > 0, fees)
 
     return _Model()

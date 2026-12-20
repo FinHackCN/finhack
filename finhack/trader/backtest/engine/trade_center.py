@@ -913,39 +913,14 @@ class TradeCenter:
         # 【F10c 2026-12-19】adapter 规则表里印花税之外的费种（hk 交易费/征费/交收费双边、us 监管费仅卖出）
         return amount * tax_rate + self._calculate_regulatory_fees(amount, side)
 
-    # 监管费上下限：USCommissionCalculator.calculate_commission 里的实现常量（规则表未单列，登记在此）
-    _SEC_FEE_MIN, _SEC_FEE_MAX = 0.01, 5.9565
-    _TAF_MIN, _TAF_MAX = 0.0001, 5.95
-
     def _calculate_regulatory_fees(self, amount: float, side: Side) -> float:
-        """adapter 规则表里佣金/印花税之外的费种——口径同各市场 adapter 的 CommissionCalculator。
+        """adapter 规则表里佣金/印花税之外的费种（hk 交易费/征费/交收费双边、us 卖出 SEC 费/交易活动费）。
 
-        hk（双边）：交易费 + 交易征费 + 交收费（交收费封顶 clearing_fee_max）
-            —— HKStockCommissionCalculator.calculate_commission
-        us（仅卖出）：SEC 费（夹在 [0.01, 5.9565]）+ 交易活动费（夹在 [0.0001, 5.95]）
-            —— USCommissionCalculator.calculate_commission
-        费率来自 MARKET_CONFIG（_apply_market_defaults 注入 settings）；未配置（缺键 / 0）的市场为 0，
-        与历史结果逐位一致。规则表没写的费种不在此自造。
+        【F13 2026-12-20】实现上移为纯函数 library.market_context.calculate_regulatory_fees——
+        backtrader / zipline 宿主共用同一份，保证「费率同源」；口径与上下限见该函数。
         """
-        settings = self.context['settings']
-        fees = 0.0
-        rate = settings.get('trading_fee_rate', 0.0) or 0.0
-        fees += amount * rate
-        rate = settings.get('trading_levy_rate', 0.0) or 0.0
-        fees += amount * rate
-        rate = settings.get('clearing_fee_rate', 0.0) or 0.0
-        if rate:
-            cap = settings.get('clearing_fee_max', None)
-            clearing = amount * rate
-            fees += clearing if cap is None else min(clearing, cap)
-        if side not in (Side.BUY, Side.SHORT_OPEN):
-            rate = settings.get('sec_fee', 0.0) or 0.0
-            if rate:
-                fees += max(min(amount * rate, self._SEC_FEE_MAX), self._SEC_FEE_MIN)
-            rate = settings.get('trading_activity_fee', 0.0) or 0.0
-            if rate:
-                fees += max(min(amount * rate, self._TAF_MAX), self._TAF_MIN)
-        return fees
+        from finhack.library.market_context import calculate_regulatory_fees
+        return calculate_regulatory_fees(amount, side in (Side.BUY, Side.SHORT_OPEN), self.context['settings'])
 
     def _get_last_price(self, symbol: str) -> float:
         """获取最新价格（同步版本）

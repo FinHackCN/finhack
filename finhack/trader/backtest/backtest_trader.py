@@ -455,27 +455,12 @@ class BacktestTrader:
         # 万3 收（实测 bugverify v3：ZN2611 平仓 tax=50.21），市场费率个性化全部失效。
         # 兼容性：cn 系市场保留 conf 覆盖（A 股项目的 conf 费率习惯）；非 cn 市场
         # 一律用市场默认，除非 CLI 显式传参。
+        # 【F13 2026-12-20】这条优先级链抽成纯函数 library.market_context.resolve_market_fees，
+        # backtrader / zipline 宿主共用同一实现（费率同源）；行为与原逐键循环逐条相同
+        # （CLI 显式 > cn 系 conf > 市场默认；只写 cfg['fees'] 里存在的键，含 F10c 的监管费键）。
         cmdline_args = getattr(self.args, '_cmdline_args', {}) or {}
-        # conf 费率兼容仅限 A 股现货类市场；期货/港美/crypto 的 conf 默认
-        # （A 股口径）本身就是本次修复的对象，一律用市场默认
-        cn_family = str(market).startswith('cn_') and market != 'cn_future'
         args_dict = self.args.__dict__
-        fees = cfg.get('fees', {})
-        for fee_key in ['open_tax', 'close_tax', 'open_commission', 'close_commission',
-                        'min_commission', 'slip_value',
-                        # 【F10c 2026-12-19】adapter 规则表里的其余费种（hk 交易费/征费/交收费、us 监管费）；
-                        # 不在 cfg['fees'] 里的键自动跳过，其余市场 settings 逐键不变
-                        'trading_fee_rate', 'trading_levy_rate', 'clearing_fee_rate', 'clearing_fee_max',
-                        'sec_fee', 'trading_activity_fee']:
-            # 滑点特例：CLI 键名是 slip（settings 键是 slip_value）
-            cli_key = 'slip' if fee_key == 'slip_value' else fee_key
-            if cli_key in cmdline_args and cmdline_args.get(cli_key) is not None:
-                continue  # CLI 显式传参最优先，不被覆盖
-            if fee_key not in fees:
-                continue
-            if cn_family and cli_key in args_dict and args_dict.get(cli_key) is not None:
-                continue  # cn 系市场保留 conf 默认（向后兼容）
-            settings[fee_key] = fees[fee_key]
+        settings.update(market_context.resolve_market_fees(market, cmdline_args, args_dict))
 
         # 资金费率（cryptoswap）
         funding = cfg.get('funding')

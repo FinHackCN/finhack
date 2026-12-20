@@ -207,8 +207,67 @@ def supports_adj(market: str) -> bool:
 
 
 def get_fees(market: str) -> dict:
-    """返回费率字典（open_tax/close_tax/open_commission/close_commission/min_commission/slip_value）。"""
+    """返回费率字典（open_tax/close_tax/open_commission/close_commission/min_commission/slip_value [+ 监管费键]）。"""
     return dict(get_market_config(market).get('fees', _fees()))
+
+
+def resolve_market_fees(market, cmdline_args=None, conf_values=None) -> dict:
+    """某市场「应写入 settings 的费率键」——内置引擎与外部宿主共用的同一条优先级链（费率同源）。
+
+    优先级：CLI 显式传参（cmdline_args，slip_value 的 CLI 键名是 slip）> cn 系现货的 conf 默认
+    （conf_values，向后兼容 A 股项目的 conf 费率习惯）> 市场默认（MARKET_CONFIG.fees）。
+    只返回 cfg['fees'] 里存在的键：没被 CLI / conf 接管的键才出现，调用方 update 进自己的费率字典即可。
+    【F13 2026-12-20】此前只有 BacktestTrader._apply_market_defaults 有这条链，backtrader / zipline 宿主
+    只读 args、拿不到就落 A 股默认（万 3 / 最低 5 / 印花 0.1%）——us/hk 下与内置引擎不同源。
+    """
+    fees = get_market_config(market).get('fees', {})
+    cmdline_args = cmdline_args or {}
+    cn_family = str(market).startswith('cn_') and market != 'cn_future'
+    out = {}
+    for fee_key, value in fees.items():
+        cli_key = 'slip' if fee_key == 'slip_value' else fee_key
+        if cli_key in cmdline_args and cmdline_args.get(cli_key) is not None:
+            continue                                  # CLI 显式传参最优先，不被覆盖
+        if cn_family and conf_values and cli_key in conf_values and conf_values.get(cli_key) is not None:
+            continue                                  # cn 系市场保留 conf 默认（向后兼容）
+        out[fee_key] = value
+    return out
+
+
+# 监管费上下限：USCommissionCalculator.calculate_commission 里的实现常量（规则表未单列，登记在此）
+SEC_FEE_MIN, SEC_FEE_MAX = 0.01, 5.9565
+TAF_MIN, TAF_MAX = 0.0001, 5.95
+
+
+def calculate_regulatory_fees(amount: float, is_buy: bool, settings) -> float:
+    """adapter 规则表里佣金/印花税之外的费种——内置引擎与外部宿主共用的唯一实现。
+
+    hk（双边）：交易费 + 交易征费 + 交收费（交收费封顶 clearing_fee_max）
+        —— HKStockCommissionCalculator.calculate_commission
+    us（仅卖出）：SEC 费（夹在 [0.01, 5.9565]）+ 交易活动费（夹在 [0.0001, 5.95]）
+        —— USCommissionCalculator.calculate_commission
+    费率来自 settings（MARKET_CONFIG 经 resolve_market_fees 注入）；未配置（缺键 / 0）的市场为 0，
+    与历史结果逐位一致。规则表没写的费种不在此自造。
+    """
+    get = (settings or {}).get
+    fees = 0.0
+    rate = get('trading_fee_rate', 0.0) or 0.0
+    fees += amount * rate
+    rate = get('trading_levy_rate', 0.0) or 0.0
+    fees += amount * rate
+    rate = get('clearing_fee_rate', 0.0) or 0.0
+    if rate:
+        cap = get('clearing_fee_max', None)
+        clearing = amount * rate
+        fees += clearing if cap is None else min(clearing, cap)
+    if not is_buy:
+        rate = get('sec_fee', 0.0) or 0.0
+        if rate:
+            fees += max(min(amount * rate, SEC_FEE_MAX), SEC_FEE_MIN)
+        rate = get('trading_activity_fee', 0.0) or 0.0
+        if rate:
+            fees += max(min(amount * rate, TAF_MAX), TAF_MIN)
+    return fees
 
 
 def get_currency(market: str) -> str:
