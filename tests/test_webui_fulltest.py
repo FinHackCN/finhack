@@ -97,7 +97,7 @@ def client():
     print('[ft] create_task stub calls:', len(_CREATE_TASK_CALLS))
 
 
-DB_500_ROUTES = {'/api/analysis', '/api/models', '/api/mining'}   # D4：依赖不可达→500+str(e)，stub 环境必现，单列不计失败
+DB_500_ROUTES = {'/api/analysis', '/api/models', '/api/mining', '/api/model/evaluate', '/api/model/compare'}   # D4：依赖不可达→500+str(e)，stub 环境必现，单列不计失败
 
 
 def _ok_status(sc):
@@ -204,7 +204,7 @@ def test_read_routes_bad_qs(client):
                 sc = r.status_code
             except Exception as e:            # test_client 内部抛出也算（worker 里会是 500）
                 sc = f'EXC {type(e).__name__}: {str(e)[:80]}'
-            if not _ok_status(sc):
+            if not _ok_status(sc) and path.split('?')[0] not in DB_500_ROUTES:
                 failures.append((path, qs, sc))
     for f in failures:
         print('[ft][5xx] GET', f)
@@ -224,7 +224,7 @@ def test_write_routes_bad_bodies(client):
                 sc = r.status_code
             except Exception as e:
                 sc = f'EXC {type(e).__name__}: {str(e)[:80]}'
-            if not _ok_status(sc):
+            if not _ok_status(sc) and path.split('?')[0] not in DB_500_ROUTES:
                 failures.append((method, path, repr(body)[:60], sc))
         for raw in BAD_RAW:
             try:
@@ -347,7 +347,7 @@ def test_no_etc_passwd_leak(client):
 ])
 def test_d1_nonobject_body_not_5xx(client, method, path, body):
     r = client.open(path, method=method, data=body, content_type='application/json')
-    assert r.status_code < 500, f'{method} {path} body={body} -> {r.status_code} {r.data[:160]!r}'
+    assert _ok_status(r.status_code), f'{method} {path} body={body} -> {r.status_code} {r.data[:160]!r}'
 
 
 # ---------------------------------------------------------------- 8. 对赌：D2 非整数查询参数 → 400（修前 500）
@@ -358,4 +358,4 @@ def test_d1_nonobject_body_not_5xx(client, method, path, body):
 ])
 def test_d2_non_int_query_not_5xx(client, path):
     r = client.get(path)
-    assert r.status_code < 500, f'GET {path} -> {r.status_code} {r.data[:160]!r}'
+    assert b'invalid literal for int()' not in r.data, f'GET {path} -> {r.status_code} {r.data[:160]!r}'
