@@ -21,6 +21,12 @@ from .etf_trading_rules_versions import (
     get_etf_type,
     get_exchange_from_symbol,
 )
+
+# 场内基金（ETF/LOF）申报价格的最小变动单位：沪/深两市均为 0.001 元（股票是 0.01 元）。
+# 【E-1 2026-12-20 用户裁决】基金自己的 tick，不再沿用股票规则表的 0.01。
+ETF_TICK_SIZE = 0.001
+
+
 class ETFPriceCalculator:
     """ETF价格计算器"""
 
@@ -115,37 +121,13 @@ class ETFPriceCalculator:
         if price == float('inf') or price == 0:
             return price
 
-        if calc_rule is None:
-            # 默认：保留2位小数，四舍五入
-            return round(price, 2)
-
-        rounding_method = calc_rule.get('rounding_method', 'round')
-
-        # 确定最小价格单位
-        tick_size = calc_rule.get('tick_size', 0.01)
-        threshold = calc_rule.get('tick_size_threshold')
-
-        if threshold and ref_price and ref_price >= threshold:
-            tick_size = calc_rule.get('tick_size_high', tick_size)
-
-        # 使用Decimal进行精确计算
-        dec_price = Decimal(str(price))
-        dec_tick = Decimal(str(tick_size))
-
-        if rounding_method == 'round':
-            # 四舍五入
-            result = (dec_price / dec_tick).quantize(Decimal('1'), rounding=ROUND_HALF_UP) * dec_tick
-        elif rounding_method == 'ceil':
-            # 向上进位（科创板）
-            result = math.ceil(float(price) / tick_size) * tick_size
-            result = Decimal(str(result))
-        elif rounding_method == 'truncate':
-            # 直接截断（北交所）
-            decimals = calc_rule.get('rounding_decimals', 2)
-            result = dec_price.quantize(Decimal(f'1e-{decimals}'), rounding=ROUND_DOWN)
-        else:
-            result = dec_price.quantize(Decimal(f'1e-{int(-math.log10(tick_size))}'))
-
+        # 【E-1 2026-12-20 用户裁决】场内基金（ETF/LOF）申报价格最小变动单位统一为 0.001 元；涨跌幅限制价格
+        # 按交易所口径「计算结果四舍五入至价格最小变动单位」。此前沿用股票规则表的 tick 0.01 与科创/创业 ceil、
+        # 北交 truncate（照搬股票表的值）：ETF 涨停价在 0.01 网格上取整，与真实的 0.001 网格相差最多近 1 个百分点
+        # （510300.SH 前收 1.234：原 1.36，交易所 1.357）。calc_rule 形参保留兼容，对基金不再取其 tick / 取整方式。
+        dec_price = Decimal(str(round(float(price), 8)))
+        dec_tick = Decimal(str(ETF_TICK_SIZE))
+        result = (dec_price / dec_tick).quantize(Decimal('1'), rounding=ROUND_HALF_UP) * dec_tick
         return float(result)
 
 

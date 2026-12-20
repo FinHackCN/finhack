@@ -194,7 +194,7 @@ class TimeFormatter:
         cls._cache_date = None
 
 
-from .trade_center import TradeCenter, _match_quote_symbols  # TradeCenter 拆分至独立模块（再导出保持兼容）
+from .trade_center import TradeCenter, _match_quote_symbols, _is_positive_finite_number as _is_positive_finite  # TradeCenter 拆分至独立模块（再导出保持兼容）
 
 def _safe_float(val, default=0.0):
     """安全转换为float，处理pd.NA/NaN等异常值"""
@@ -1069,6 +1069,12 @@ class BacktestEngine:
                 # 按市场规则取整（委托给trade_center的_normalize_volume）
                 lot_size = self.trade_center._get_lot_size(security)
                 if lot_size > 0 and side.lower() == 'buy':
+                    # 【M7-07 2026-12-20 用户裁决】金额 <= 0 / 非数 / NaN·inf 一律拒单：原来只拦负数，0 元下单会被
+                    # 下面的「至少买入 1 手」变成买 1 手（与 place_order_sync 拒 0 的口径不一致）。正数但不足一手
+                    # 仍按既有设计买 1 手（保留）。
+                    if not _is_positive_finite(amount):
+                        Log.logger.warning(f"[order_value] {security} 下单金额无效({amount!r})，已拒绝下单")
+                        return None
                     if volume < 0:
                         Log.logger.warning(f"[order_value] {security} 计算数量为负({volume})，已拒绝下单")
                         return None
@@ -1126,8 +1132,9 @@ class BacktestEngine:
                 # 按市场规则取整（委托给trade_center的_normalize_volume）
                 lot_size = self.trade_center._get_lot_size(security)
                 if lot_size > 0 and side.lower() == 'buy':
-                    if volume < 0:
-                        Log.logger.warning(f"[order_volume] {security} 下单数量为负({volume})，已拒绝下单")
+                    # 【M7-07 2026-12-20 用户裁决】数量 <= 0 / 非数 / NaN·inf 一律拒单（原来 0 会被「至少 1 手」变成买 1 手）
+                    if not _is_positive_finite(volume):
+                        Log.logger.warning(f"[order_volume] {security} 下单数量无效({volume!r})，已拒绝下单")
                         return None
                     volume = int(volume / lot_size) * lot_size
                     if volume <= 0:

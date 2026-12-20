@@ -13,7 +13,7 @@ A股涨跌停价计算器
 import math
 from datetime import date
 from typing import Dict, Optional
-from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR, ROUND_CEILING
 
 from .cn_stock_trading_rules_versions import (
     get_stock_board_type,
@@ -82,7 +82,10 @@ class StockPriceCalculator:
             raw_upper = prev_close * (1 + limit_ratio)
             raw_lower = prev_close * (1 - limit_ratio)
             tick_size = StockPriceCalculator._get_tick_size(calc_rule, prev_close)
-            # 交易所口径：涨停向下取整（floor）、跌停向上取整（ceil）
+            # 交易所口径：涨跌幅限制价格 = 前收盘价 × (1 ± 涨跌幅限制比例)，计算结果**四舍五入**至价格最小变动单位
+            # （沪/深/北交易所交易规则同款表述）。
+            # 【M7-08 2026-12-20 用户裁决】原实现「涨停 floor、跌停 ceil」与交易所口径相反：随机 1000 个前收盘价里
+            # 涨停价 518 例、跌停价 444 例差 1 个 tick（如 157.07 → 原 172.77，交易所 172.78）。
             upper_limit = StockPriceCalculator._round_limit(raw_upper, tick_size, 'down')
             lower_limit = StockPriceCalculator._round_limit(raw_lower, tick_size, 'up')
 
@@ -109,16 +112,17 @@ class StockPriceCalculator:
 
     @staticmethod
     def _round_limit(price: float, tick_size: float, direction: str) -> float:
-        """按 tick 取整：'down'→floor（涨停）、'up'→ceil（跌停）"""
+        """按 tick 取整到交易所口径：**四舍五入**（涨停、跌停同一规则；direction 参数保留兼容、不再影响结果）。
+
+        先把浮点乘积 round 到 8 位小数再做 Decimal 四舍五入：前收盘价（2 位小数）× (1±10%/20%/5%/30%)
+        的真值至多 4 位小数，8 位足以消掉二进制尾差（如 13.584999999999999），不会把 .5 边界判错。
+        【M7-08 2026-12-20 用户裁决】原实现涨停 floor / 跌停 ceil，与交易所「四舍五入至最小变动单位」不一致。
+        """
         if price == float('inf') or price <= 0 or tick_size <= 0:
             return price
-        dec_price = Decimal(str(price))
+        dec_price = Decimal(str(round(float(price), 8)))
         dec_tick = Decimal(str(tick_size))
-        quotient = dec_price / dec_tick
-        if direction == 'down':
-            ticks = quotient.to_integral_value(rounding=ROUND_FLOOR)
-        else:
-            ticks = quotient.to_integral_value(rounding=ROUND_CEILING)
+        ticks = (dec_price / dec_tick).to_integral_value(rounding=ROUND_HALF_UP)
         return float(ticks * dec_tick)
 
     @staticmethod
