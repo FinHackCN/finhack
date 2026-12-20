@@ -23,6 +23,27 @@ def _norm_date(s, default=''):
     return s[:8] if s else default
 
 
+def _assert_ymd(s, name='date'):
+    """【2026-12-20 全面测试 F6】日期入参规范化后必须是合法 YYYYMMDD——畸形值（'abcdef'、'2026-13-45'）原来
+    静默返回空结果，调用方以为「没数据」。返回规范化后的值；空串放行（调用方默认语义）。"""
+    from datetime import datetime as _dt
+    s = _norm_date(s)
+    if not s:
+        return s
+    try:
+        _dt.strptime(s, '%Y%m%d')
+    except ValueError:
+        raise ValueError(f'{name} 必须是 YYYYMMDD 或 YYYY-MM-DD 格式的合法日期，收到 {s!r}') from None
+    return s
+
+
+def _assert_ident(s, name):
+    """【2026-12-20 全面测试 F2】拼进 SQL 的标识符（market 等）只允许字母数字下划线——DB 门面无参数化。"""
+    import re as _re
+    if not isinstance(s, str) or not _re.fullmatch(r'[A-Za-z0-9_]+', s):
+        raise ValueError(f'{name} 只允许字母、数字、下划线，收到 {s!r}')
+
+
 def warn_empty_pred(market, freq, why):
     """模型训练成功、但预测段产不出 pred 时的提示（LightgbmTrainer / SklearnTrainer 共用）。
 
@@ -87,8 +108,8 @@ class Trainer:
             _a = getattr(global_var, 'args', None)
             market = market or getattr(_a, 'market', None) or 'cn_stock'
             freq = freq or getattr(_a, 'freq', None) or '1d'
-        start_date = _norm_date(start_date)
-        end_date = _norm_date(end_date)
+        start_date = _assert_ymd(start_date, 'start_date')
+        end_date = _assert_ymd(end_date, 'end_date')
         if norm:
             print('[trainer] getPredData 的 norm 已移除（与训练侧口径分叉的半成品，'
                   '截面标准化请用 processors=["cs_zscore"]）；本次忽略 norm=True', flush=True)

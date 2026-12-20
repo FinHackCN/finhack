@@ -109,6 +109,10 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
     today = today or datetime.now().strftime('%Y%m%d')
     from finhack.trainer.recorder import assert_model_ids
     assert_model_ids(only_models)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
+    from finhack.trainer.trainer import _assert_ymd, _assert_ident
+    _assert_ymd(today, 'today')          # 【2026-12-20 全面测试 F6】畸形日期不再静默返回空结果
+    if market:
+        _assert_ident(market, 'market')  # 【2026-12-20 全面测试 F2】market 直接拼进 WHERE，原不过白名单
     where_extra = ''
     if only_models:
         ids = ','.join(f"'{m}'" for m in only_models)
@@ -127,7 +131,8 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
     results, n_ok, n_skip = [], 0, 0
 
     if models is None or models.empty:
-        _write_status(today, results, note='无 daily_pred=1 的模型（webui 模型管理页可开启）')
+        if not dry_run:      # 【2026-12-20 全面测试 F3】dry_run 不改生产状态文件（webui 日更状态卡读它）
+            _write_status(today, results, note='无 daily_pred=1 的模型（webui 模型管理页可开启）')
         return {'ok': 0, 'skip': 0, 'results': results, 'status_file': _status_file()}
 
     lookback_start = (datetime.strptime(today, '%Y%m%d') - timedelta(days=lookback_days)).strftime('%Y%m%d')
@@ -249,7 +254,8 @@ def pred_daily(only_models=None, market=None, today=None, min_codes=1000,
             n_skip += 1
         results.append(st)
 
-    _write_status(today, results)
+    if not dry_run:          # 【2026-12-20 全面测试 F3】
+        _write_status(today, results)
     return {'ok': n_ok, 'skip': n_skip, 'results': results, 'status_file': _status_file()}
 
 

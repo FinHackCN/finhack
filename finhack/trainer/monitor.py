@@ -58,6 +58,8 @@ def monitor_models(today=None, max_lag_days=3, min_coverage=0.5, ks_alert=0.25,
     today = today or datetime.now().strftime('%Y%m%d')
     from finhack.trainer.recorder import assert_model_ids
     assert_model_ids(only_models)   # 【2026-12 审查修复】model_id 拼 SQL 前过白名单
+    from finhack.trainer.trainer import _assert_ymd
+    _assert_ymd(today, 'today')   # 【2026-12-20 全面测试 F6】
     ensure_monitor_table()
     where = ''
     if only_models:

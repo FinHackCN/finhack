@@ -26,6 +26,8 @@ def _daily_cs(df, pred_col, ret_col, method, min_codes=10, warn=True):
     模型与 pred 都已生成，只是标的太少算不出 IC。"""
     from scipy.stats import spearmanr
     from scipy.stats import pearsonr
+    if method not in ('rank', 'pearson'):     # 【2026-12-20 全面测试 F4】method 拼写错原来静默返回空 Series
+        raise ValueError(f"method 只支持 'rank' 或 'pearson'，收到 {method!r}")
     f = spearmanr if method == 'rank' else pearsonr
     skipped = []
     def _one(g):

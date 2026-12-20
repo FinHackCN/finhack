@@ -66,6 +66,8 @@ def _daily_rank_ic(df, pred_col='pred', label_col='label', min_n=10):
         if len(g) < min_n:
             return np.nan
         return spearmanr(g[pred_col], g[label_col])[0]
+    if df is None or len(df) == 0 or pred_col not in df or label_col not in df:   # 【2026-12-20 全面测试 F5】None 原来抛 AttributeError
+        return pd.Series(dtype=float)
     return df.groupby(df['time'])[[pred_col, label_col]].apply(_one).dropna()
 
 
