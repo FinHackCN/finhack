@@ -68,10 +68,12 @@ class CnFundMarketAdapter(BaseMarket):
 
     def validate_order(self, symbol: str, volume: float, price: float,
                        side: str) -> Tuple[bool, str]:
-        """下单关卡：ETF 涨跌停校验（此前未接线，ETF 涨跌停约束在回测中缺失）
+        """下单关卡：ETF 涨跌停校验（此前未接线，ETF 涨跌停约束在回测中缺失）。
 
-        复用 cn_stock 的 StockPriceCalculator（按代码前缀识别科创/创业板 20%），
-        ETF 无 ST 概念。封板容差 0.005 与 cn_stock 一致（float32 数据尾差问题）。
+        【E-1 2026-12-20 用户裁决】改用基金自己的 ETFPriceCalculator（场内基金 tick 0.001、涨跌停价四舍五入至 tick）。
+        此前复用 cn_stock 的 StockPriceCalculator（股票规则、tick 0.01）：820 组随机前收盘价里 596 组涨停价与
+        ETF 计算器不一致，封板判定与「委托价超涨停价」判定都偏一档。ETF 无 ST 概念；封板容差取半个最小变动价位
+        （0.0005，float32 K 线尾差 ≤ 3e-7 仍能吸收）。
         """
         try:
             is_valid, msg = super().validate_order(symbol, volume, price, side)
@@ -88,21 +90,21 @@ class CnFundMarketAdapter(BaseMarket):
             if not prev_close or prev_close <= 0:
                 return True, ""
 
-            from ..cn_stock.cn_stock_calculator import StockPriceCalculator
-            result = StockPriceCalculator.validate_order_price(
-                symbol, price, side, prev_close, self._current_date,
-                is_st=False,
-            )
-            if not result['valid']:
-                return False, result['message']
-
-            upper = result.get('limit_upper')
-            lower = result.get('limit_lower')
-            eps = 0.005
-            if upper and abs(price - upper) < eps and str(side).lower() == 'buy':
-                return False, f'{symbol} ETF已涨停，买入被拒（涨停价 {upper:.2f}）'
-            if lower and abs(price - lower) < eps and str(side).lower() == 'sell':
-                return False, f'{symbol} ETF已跌停，卖出被拒（跌停价 {lower:.2f}）'
+            from ..cn_fund.etf_calculator import ETFPriceCalculator
+            limits = ETFPriceCalculator.calculate_limit_prices(symbol, prev_close, self._current_date)
+            upper = limits.get('upper_limit')
+            lower = limits.get('lower_limit')
+            if limits.get('is_new_stock') or not upper or not lower or upper == float('inf'):
+                return True, ""                            # 上市初期无涨跌幅限制
+            if price > upper + 1e-9:
+                return False, f'委托价 {price:.3f} 超过涨停价 {upper:.3f}'
+            if price < lower - 1e-9:
+                return False, f'委托价 {price:.3f} 低于跌停价 {lower:.3f}'
+            eps = 0.0005                               # 半个最小变动价位（基金 tick 0.001）
+            if abs(price - upper) < eps and str(side).lower() == 'buy':
+                return False, f'{symbol} ETF已涨停，买入被拒（涨停价 {upper:.3f}）'
+            if abs(price - lower) < eps and str(side).lower() == 'sell':
+                return False, f'{symbol} ETF已跌停，卖出被拒（跌停价 {lower:.3f}）'
 
             return True, ""
         except UserFacingError:
