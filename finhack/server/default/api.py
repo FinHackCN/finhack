@@ -100,7 +100,7 @@ def _is_name(v):
     【fulltest M11-07 2026-12-20】长度上限：此前 20000 字符也能过 \\w+，带着去落盘 ENAMETOOLONG → 500。
     现网标识符最长 63 字节（含扩展名），100 字节留足余量。
 
-    【fulltest M11-06 2026-12-20】此前 40 余处直接 re.match(r'^\w+$', x)：JSON 里传 null / list 时
+    【fulltest M11-06 2026-12-20】此前 40 余处直接 re.match(r'^\\w+$', x)：JSON 里传 null / list 时
     re.match 抛 TypeError → 未处理 → 500（/strategy_file、/factor/create、/indicator_module/new 等约 10 个处理器）。"""
     return isinstance(v, str) and len(v.encode('utf-8')) <= 100 and re.match(r'^\w+$', v) is not None
 
@@ -2814,7 +2814,9 @@ def _enrich_meta(d):
 @api_bp.route('/vendor_results')
 def vendor_results():
     """外部引擎 VendorResult 结果列表（data/backtest/{v}_results/*__result.json 摘要）。
-    vendor=all 或缺省 → 汇总全部引擎。"""
+    vendor=all 或缺省 → 汇总全部引擎。
+    契约与 /backtests 同款：不带 page/size → 裸 list（mtime 倒序，前 200 条）；
+    带 page/size（或任一）→ {total,page,size,items}，size 夹逼到 [1,200]，非整数 400。"""
     vendor = request.args.get('vendor', 'all')
     if vendor != 'all' and not _is_name(vendor):
         return jsonify({'error': 'invalid vendor'}), 400
@@ -2842,6 +2844,14 @@ def vendor_results():
             except Exception:
                 continue
     out.sort(key=lambda x: x['mtime'], reverse=True)
+    # r3 D5（用户裁决「契约统一」）：与 /backtests 同款双契约——带 page/size → 分页 dict（非整数 400、越界夹逼）；
+    # 不带 → 裸 list（默认前 200 条）。此前 page/size 被静默忽略（page=abc 也 200），且超 200 条无途可取。
+    has_page = bool(request.args.get('page') or request.args.get('size'))
+    page = _int_arg('page', 1, lo=1)
+    size = _int_arg('size', 50, lo=1, hi=200)
+    if has_page:
+        return nj({'total': len(out), 'page': page, 'size': size,
+                   'items': out[(page - 1) * size: page * size]})
     return nj(out[:200])
 
 

@@ -473,3 +473,128 @@ def test_page_static_traversal_blocked(page_client, path):
     r = page_client.get(path)
     assert b'root:x:0:0:' not in r.data, f'静态代理疑似泄露: {path}'
     assert r.status_code in (301, 404), (path, r.status_code)
+
+
+# ======================= 第三轮（r3）对赌：D5 /vendor_results 契约统一（用户裁决「统一」） =======================
+# 修前：/vendor_results 恒返回裸 list（前 200 条），page/size 被静默忽略（page=abc → 200，兄弟端点 /backtests 为 400），
+# 且结果超 200 条时无任何途径取到其余结果。统一为 /backtests 同款契约：
+#   带 page/size → {total,page,size,items}（非整数 400、越界夹逼）；不带 → 裸 list（默认前 200 条，前端零改动）。
+import contextlib
+
+
+@contextlib.contextmanager
+def _vnd_results(files):
+    """在临时数据根下造 <vendor>_results/<name>__result.json；files=[(vendor, name, mtime, ctx)]，退出即清理。"""
+    import finhack.server.default.api as m
+    root = m._vnd_dir()
+    made = []
+    for vendor, name, mt, ctx in files:
+        d = os.path.join(root, vendor + '_results')
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name + '__result.json')
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump({'summary': {'total_return': 0.1, 'trade_num': 3}, 'meta': {'ctx': ctx}}, f)
+        os.utime(p, (mt, mt))
+        made.append(p)
+    try:
+        yield root
+    finally:
+        for p in made:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _vnd5():
+    return [('rqalpha' if i < 3 else 'backtrader', f'20260101_1_cn_stock_st{i}', 1700000000.0 + i,
+             {'vendor': 'rqalpha' if i < 3 else 'backtrader', 'market': 'cn_stock'}) for i in range(5)]
+
+
+@pytest.mark.parametrize('q', ['page=abc', 'size=abc', 'page=1.5', 'page=1e3', 'size=%20x'])
+def test_d5_vendor_results_non_int_paging_is_400(client, q):
+    r = client.get('/api/vendor_results?' + q)
+    body = r.get_json(silent=True) or {}
+    assert r.status_code == 400, f'{q} -> {r.status_code}（兄弟端点 /backtests 同参数为 400）{r.data[:160]!r}'
+    assert body.get('error') and 'invalid literal' not in str(body), (q, body)
+
+
+def test_d5_vendor_results_paged_dict_contract(client):
+    files = _vnd5()
+    with _vnd_results(files):
+        for q, n in [('page=1&size=2', 2), ('page=2&size=2', 2), ('page=3&size=2', 1),
+                     ('page=4&size=2', 0), ('page=1&size=50', 5)]:
+            r = client.get('/api/vendor_results?' + q)
+            assert r.status_code == 200, (q, r.status_code, r.data[:200])
+            j = r.get_json()
+            assert isinstance(j, dict), f'{q} 应为分页 dict，实际 {type(j).__name__}: {str(j)[:120]}'
+            assert set(j) == {'total', 'page', 'size', 'items'}, (q, sorted(j))
+            assert j['total'] == 5 and len(j['items']) == n, (q, j.get('total'), len(j['items']))
+            p, s = [int(x.split('=')[1]) for x in q.split('&')]
+            assert j['page'] == p and j['size'] == s, (q, j['page'], j['size'])
+        # 翻页遍历：各页拼起来 = 全集，无重复无丢失；页内按 mtime 倒序
+        names = []
+        for pg in range(1, 4):
+            j = client.get(f'/api/vendor_results?page={pg}&size=2').get_json()
+            names += [x['name'] for x in j['items']]
+        assert sorted(names) == sorted(f[1] for f in files), names
+        j1 = client.get('/api/vendor_results?page=1&size=2').get_json()
+        assert j1['items'][0]['mtime'] >= j1['items'][1]['mtime']
+        assert j1['items'][0]['name'] == '20260101_1_cn_stock_st4'      # mtime 最大者在前
+        # vendor 过滤与分页叠加
+        j = client.get('/api/vendor_results?vendor=rqalpha&page=1&size=1').get_json()
+        assert j['total'] == 3 and len(j['items']) == 1 and j['items'][0]['vendor'] == 'rqalpha', j
+
+
+def test_d5_vendor_results_default_list_unchanged(client):
+    files = _vnd5()
+    with _vnd_results(files):
+        r = client.get('/api/vendor_results')
+        assert r.status_code == 200, (r.status_code, r.data[:200])
+        j = r.get_json()
+        assert isinstance(j, list), f'不带 page/size 应保持裸 list（前端依赖的默认形态），实际 {type(j).__name__}'
+        assert [x['name'] for x in j] == [f[1] for f in sorted(files, key=lambda f: f[2], reverse=True)]
+        assert all(set(x) == {'vendor', 'name', 'prefix', 'mtime', 'summary', 'ctx'} for x in j)
+    # 契约守卫：前端调用方不带分页参数（依赖上面的裸 list 默认形态）；若改成带 page/size，须同步改取 .items
+    with open(os.path.join(_PKG_ROOT, 'finhack', 'widgets', 'dashboard', 'dashboard.html'), encoding='utf-8') as f:
+        html = f.read()
+    calls = re.findall(r"api\(['\"]vendor_results[^)]*\)", html)
+    assert calls, 'dashboard.html 未找到 vendor_results 调用（调用方变了：请复核本契约守卫）'
+    for c in calls:
+        assert '?' not in c, f'前端开始带查询参数调用 vendor_results：{c} → 响应变为分页 dict，须改取 .items'
+
+
+def test_d5_vendor_results_paging_clamped(client):
+    with _vnd_results(_vnd5()):
+        j = client.get('/api/vendor_results?page=0&size=99999').get_json()
+        assert isinstance(j, dict) and j['page'] == 1 and j['size'] == 200 and len(j['items']) == 5, j
+        j = client.get('/api/vendor_results?page=-7&size=1').get_json()
+        assert isinstance(j, dict) and j['page'] == 1 and j['size'] == 1 and j['total'] == 5 and len(j['items']) == 1, j
+        j = client.get('/api/vendor_results?page=99999999999999999999&size=5').get_json()
+        assert isinstance(j, dict) and j['page'] == 99999999999999999999 and j['items'] == [] and j['total'] == 5, j
+
+
+def test_d5_vendor_results_beyond_200_reachable(client):
+    files = [('rqalpha', f'20260101_1_cn_stock_big{i:04d}', 1700000000.0 + i, {'vendor': 'rqalpha'}) for i in range(205)]
+    with _vnd_results(files):
+        j = client.get('/api/vendor_results').get_json()
+        assert isinstance(j, list) and len(j) == 200, len(j)      # 默认模式上限 200（文档化；分页模式可取全）
+        seen = []
+        for pg in (1, 2):
+            d = client.get(f'/api/vendor_results?page={pg}&size=200').get_json()
+            assert isinstance(d, dict) and d['total'] == 205, d
+            seen += [x['name'] for x in d['items']]
+        assert len(seen) == 205 and len(set(seen)) == 205, (len(seen), len(set(seen)))   # 205 条全部可达、无重复
+
+
+# ======================= 第三轮（r3）D13：api.py 源码级 SyntaxWarning =======================
+# D13（低·r3 关联回归暴露）：非 raw 文档串里写了 \w → 每次 import api.py 都发 SyntaxWarning（Py3.12+ 警告，未来版本升级为 SyntaxError）。
+# 零行为变更的单点修复：文档串里的 \w 改为 \\w。
+def test_d13_api_source_compiles_without_syntax_warning():
+    import warnings
+    import finhack.server.default.api as m
+    with open(m.__file__, encoding='utf-8') as f:
+        src = f.read()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', SyntaxWarning)
+        compile(src, m.__file__, 'exec')      # 源码里有非法转义序列即抛 SyntaxWarning
