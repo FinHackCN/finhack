@@ -11,6 +11,36 @@
 
 ---
 
+## fulltest-m3 — 2026-12-20（快照于 `versions/fulltest-m3-20261220/`）
+
+全面测试班（M3 数据质量与体检）在 `finhack check` 里查出并修掉 10 条确定性缺陷；对赌测试先红后绿
+（`tests/test_fulltest_m3_20261220.py` 16 例 + `tests/test_fulltest_m3_db_guard.py` 1 例；修前 11 红 / 6 绿 → 全绿）。
+
+**改了什么:**
+1. `finhack/check/default/default_check.py`
+   - 七处 `os.popen(f'find "{目录}" …')` / `du` 改成纯 `os.walk`（`_scan_dir`）：市场名、年份名不再进 shell。
+     **判定规则**：目录名含反引号 / `$()` 时不得被执行；文件数与原 `find` 一致，大小口径与原 `du` 一致
+     （目录大小量全部文件、按代码 CSV 只量 `.csv`、1024 进制 MB；`du` 量的是磁盘占用，小文件很多时数值会略有出入）。
+   - `--target` 写错或没有有效目标 → `UserFacingError`（命令行打印消息、退出码 4）。**判定规则**：未知目标不得被
+     静默忽略，上一份 `check_report.*` 不得因此被覆盖。空串 / 空白 / `all` 仍是全部，大小写与首尾空白容错保留。
+   - 没有采集库配置的项目：连续性检查不再因 `DB.table_exists` 抛 `ValueError` 中断，整次体检跑完出报告。
+   - 三份报告改为「内存生成 → 同目录临时文件 → `os.replace`」。**判定规则**：写入途中失败时旧报告必须原样保留。
+     **行为变化**：以前 JSON 先写、Markdown / HTML 后写，后两者失败时 JSON 已经更新；现在三者同成同败。
+   - `KLINE_DIR` / `KLINE_CACHE_DIR` 的「有没有定义」改用 `globals()` 判断（方法内的 `dir()` 看的是局部作用域，恒为 False）。
+     **行为变化**：自定义了这两个目录的项目从此按配置扫；默认布局（`KLINE_DIR=DATA_DIR+"/market/kline/"`）不变。
+     `DB_PATH` / `CACHE_DIR` / `FACTORS_CACHE_DIR` 的同类写法（9 处）没有一起改，见测试班报告 B16。
+   - 非 `1d` / `1m` 的频率目录按目录名建统计桶（`_freq_bucket`），不再因 `KeyError` 被吞而漏统计；
+     报告 JSON 的 `market_stats[*].files.*` 会多出 `5m` 这类键，`1d` / `1m` 的结构不变。
+   - 年 / 月 / 日目录名只认 ASCII 数字（`_is_ascii_digits`）：`²` 不再让体检崩溃，全角数字不再污染日期范围与覆盖率。
+   - 按代码 CSV 的「新鲜度」基准取 `min(现在, 该年 12-31)`，不再出现负数。
+2. `tests/conftest.py`：数据库硬闸——测试进程只许连临时目录 / 本测试树之下的 SQLite、DuckDB，只许连本机 MySQL；
+   同时封 `sqlite3.connect` 与 `sqlite3.dbapi2.connect`（Python 3.13 起后者才是 SQLAlchemy 用的）。`FT_DB_GUARD=0` 可关，仅用于对照复跑。
+
+**没改的（登记在测试班报告）:** 非 A 股市场套 A 股交易日历、财务表 3 天滞后阈值、HTML 报告不转义、
+三个无调用点的推断方法、另外 9 处 `in dir()`、基线自带红例 `test_backtest_without_kline_exits_4`。
+
+**回滚:** `cp versions/fulltest-m3-20261220/*.before 回原位 + 删除 NEW_FILES.txt 列出的文件`。
+
 ## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
 
 用户批准按 `artifacts/backtest-performance-optimization-plan.md`（tasks/08-11月04日-18-42）的 A→C→B 落地；

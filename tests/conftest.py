@@ -223,3 +223,85 @@ def dc_factory(monkeypatch):
     yield _make
     for dc in created:
         dc.close()
+
+
+# ---------------------------------------------------------------------------
+# 【fulltest-m3 2026-12-20】数据库硬闸：测试进程只许连临时目录 / 本测试树之下的文件库
+# 上面的夹具把 runtime.constant 全部指向 /tmp/dummy，缺 db 配置时工厂抛 ValueError——默认路径
+# 不会连到项目库。但通道没有封死：环境里带着 FINHACK_CONFIG_DIR（或真实的 runtime 被先导入）
+# 就能解析出项目的 db.conf，而 path 是相对 cwd 的。这里在 sqlite3 / duckdb 的 connect 上加硬闸：
+# 目标文件不在临时目录或本测试树之下，直接抛错（不是静默改道）。设 FT_DB_GUARD=0 可关，只用于对照复跑。
+# ---------------------------------------------------------------------------
+def _ft_install_db_guard():
+    import os as _os
+    import tempfile as _tf
+
+    if _os.environ.get('FT_DB_GUARD', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+        return
+    roots = []
+    for p in (_tf.gettempdir(), '/dev/shm', _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))):
+        try:
+            roots.append(_os.path.realpath(p) + _os.sep)
+        except Exception:
+            pass
+
+    def _ft_check(target, kind):
+        s = '' if target is None else str(target)
+        if s in ('', ':memory:') or 'mode=memory' in s:
+            return
+        path = s[5:].split('?', 1)[0] if s.startswith('file:') else s
+        real = _os.path.realpath(_os.path.abspath(path))
+        if not real.startswith(tuple(roots)):
+            raise RuntimeError(
+                f'[fulltest db guard] 测试试图连接临时目录之外的 {kind} 库: {real}；'
+                f'只允许 {roots}。测试库必须强制指向临时库，不允许落到项目 / 生产数据目录。')
+
+    import sqlite3 as _sqlite3
+
+    # Python 3.13 起 sqlite3.connect 是包里的 Python 包装，sqlite3.dbapi2.connect 才是 C 函数本体；
+    # SQLAlchemy 的 pysqlite 方言绑的是后者——只换前者会被绕过（fulltest-m3 探针 2026-12-20 实测）。
+    _ft_seen = set()
+    _ft_targets = []
+    for _mod in (_sqlite3, getattr(_sqlite3, 'dbapi2', None)):
+        if _mod is not None and id(_mod) not in _ft_seen:
+            _ft_seen.add(id(_mod))
+            _ft_targets.append((_mod, _mod.connect))
+
+    def _ft_make_sqlite_guard(orig):
+        def _ft_sqlite_guard(database, *args, **kwargs):
+            _ft_check(database, 'SQLite')
+            return orig(database, *args, **kwargs)
+        return _ft_sqlite_guard
+
+    for _mod, _orig in _ft_targets:
+        _mod.connect = _ft_make_sqlite_guard(_orig)
+    try:
+        import duckdb as _duckdb
+    except Exception:
+        _duckdb = None
+    if _duckdb is not None:
+        _ft_duck_connect = _duckdb.connect
+
+        def _ft_duck_guard(database, *args, **kwargs):
+            _ft_check(database, 'DuckDB')
+            return _ft_duck_connect(database, *args, **kwargs)
+
+        _duckdb.connect = _ft_duck_guard
+    try:
+        import pymysql as _pymysql
+    except Exception:
+        _pymysql = None
+    if _pymysql is not None:
+        _ft_my_connect = _pymysql.connect
+
+        def _ft_mysql_guard(*args, **kwargs):
+            host = str(args[0]) if args else str(kwargs.get('host', 'localhost'))
+            if host not in ('127.0.0.1', 'localhost', '::1') and not host.startswith('/'):
+                raise RuntimeError(
+                    f'[fulltest db guard] 测试试图连接非本机 MySQL: {host}；只允许 127.0.0.1 上的测试容器。')
+            return _ft_my_connect(*args, **kwargs)
+
+        _pymysql.connect = _ft_mysql_guard
+
+
+_ft_install_db_guard()

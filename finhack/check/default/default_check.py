@@ -28,6 +28,16 @@ import finhack.library.log as Log
 from runtime.constant import *
 from finhack.library.config import Config
 from finhack.library.db import DB
+from finhack.library.user_error import UserFacingError
+
+
+def _is_ascii_digits(name: str) -> bool:
+    """目录名是不是纯 ASCII 数字（年份 / 月 / 日目录）。
+
+    str.isdigit() 还认全角数字和 ² 这类上标：前者拼出来的日期串会进 min / max 比较，把日期范围和覆盖率带偏；
+    后者 int() 直接抛 ValueError（fulltest-m3 2026-12-20）。
+    """
+    return isinstance(name, str) and name.isascii() and name.isdigit()
 
 
 class DefaultCheck:
@@ -265,17 +275,29 @@ class DefaultCheck:
             'health': {'score': 100, 'issues': []}
         }
 
+    def _resolve_targets(self) -> List[str]:
+        """--target 解析成检查目标列表；写错的目标报用户侧错误，不再静默忽略。
+
+        【fulltest-m3 2026-12-20】原来写错的目标被丢掉：什么都不查、健康分 100，还把上一份报告覆盖掉。
+        """
+        target = getattr(self.args, 'target', None)
+        if target is None or str(target).strip() == '' or str(target).strip().lower() == 'all':
+            return ['data', 'cache', 'factors']
+        targets = [t.strip().lower() for t in str(target).split(',') if t.strip()]
+        unknown = [t for t in targets if t not in ('data', 'cache', 'factors')]
+        if unknown or not targets:
+            raise UserFacingError(
+                f"检查目标不对: {', '.join(unknown) or '（空）'}；可选 data / cache / factors，逗号分隔，"
+                f"留空或 all = 全部（例：finhack check --target=data,cache）")
+        return targets
+
     def run(self):
         """执行检查"""
         print("\n" + "="*100)
         print("  FinHack 数据质量检查工具")
         print("="*100)
 
-        target = getattr(self.args, 'target', None)
-        if target is None or target.strip() == '' or target.strip().lower() == 'all':
-            targets = ['data', 'cache', 'factors']
-        else:
-            targets = [t.strip().lower() for t in target.split(',')]
+        targets = self._resolve_targets()
 
         print(f"\n检查目标: {', '.join(targets)}")
         print(f"检查时间: {self.report['check_time']}")
@@ -363,7 +385,7 @@ class DefaultCheck:
 
     def _check_file_data(self):
         """检查各类文件数据 - 自动检测所有目录中的市场"""
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
 
         # 自动扫描目录发现所有市场
         discovered_markets = set()
@@ -402,19 +424,15 @@ class DefaultCheck:
                     freq_path = os.path.join(market_path, freq_dir)
                     if not os.path.isdir(freq_path):
                         continue
-                    freq = freq_dir if freq_dir in ['1d', '1m'] else 'unknown'
+                    freq = freq_dir          # 其余频率目录按目录名建桶（见 _freq_bucket）
 
                     # 统计 parquet 文件
                     try:
-                        result = os.popen(f'find "{freq_path}" -name "*.parquet" -type f 2>/dev/null | wc -l').read().strip()
-                        file_count = int(result) if result.isdigit() else 0
+                        file_count, size_mb = self._scan_dir(freq_path, '.parquet', size_all=True)
 
                         if file_count > 0:
-                            size_result = os.popen(f'du -sm "{freq_path}" 2>/dev/null | cut -f1').read().strip()
-                            size_mb = float(size_result) if size_result.replace('.','').isdigit() else 0
-
                             stats = self.market_stats[market]
-                            stats['files']['parquet'][freq]['files'] = file_count
+                            self._freq_bucket(stats['files']['parquet'], freq)['files'] = file_count
                             stats['files']['parquet'][freq]['size_mb'] = size_mb
                             stats['files']['parquet']['total']['files'] += file_count
                             stats['files']['parquet']['total']['size_mb'] += size_mb
@@ -423,16 +441,11 @@ class DefaultCheck:
 
                     # 统计 csv 文件 (codebased)
                     try:
-                        result = os.popen(f'find "{freq_path}" -name "*.csv" -type f 2>/dev/null | wc -l').read().strip()
-                        file_count = int(result) if result.isdigit() else 0
+                        file_count, size_mb = self._scan_dir(freq_path, '.csv', size_all=False)
 
                         if file_count > 0:
-                            # 获取该目录大小(只计算csv文件)
-                            size_result = os.popen(f'find "{freq_path}" -name "*.csv" -type f -exec du -cm {{}} + 2>/dev/null | tail -1 | cut -f1').read().strip()
-                            size_mb = float(size_result) if size_result.replace('.','').isdigit() else 0
-
                             stats = self.market_stats[market]
-                            stats['files']['csv_codebased'][freq]['files'] = file_count
+                            self._freq_bucket(stats['files']['csv_codebased'], freq)['files'] = file_count
                             stats['files']['csv_codebased'][freq]['size_mb'] = size_mb
                             stats['files']['csv_codebased']['total']['files'] += file_count
                             stats['files']['csv_codebased']['total']['size_mb'] += size_mb
@@ -453,18 +466,14 @@ class DefaultCheck:
                     freq_path = os.path.join(market_path, freq_dir)
                     if not os.path.isdir(freq_path):
                         continue
-                    freq = freq_dir if freq_dir in ['1d', '1m'] else 'unknown'
+                    freq = freq_dir          # 同上
 
                     try:
-                        result = os.popen(f'find "{freq_path}" -name "*.csv" -type f 2>/dev/null | wc -l').read().strip()
-                        file_count = int(result) if result.isdigit() else 0
+                        file_count, size_mb = self._scan_dir(freq_path, '.csv', size_all=True)
 
                         if file_count > 0:
-                            size_result = os.popen(f'du -sm "{freq_path}" 2>/dev/null | cut -f1').read().strip()
-                            size_mb = float(size_result) if size_result.replace('.','').isdigit() else 0
-
                             stats = self.market_stats[market]
-                            stats['files']['csv_timebased'][freq]['files'] = file_count
+                            self._freq_bucket(stats['files']['csv_timebased'], freq)['files'] = file_count
                             stats['files']['csv_timebased'][freq]['size_mb'] = size_mb
                             stats['files']['csv_timebased']['total']['files'] += file_count
                             stats['files']['csv_timebased']['total']['size_mb'] += size_mb
@@ -607,7 +616,7 @@ class DefaultCheck:
                 fp = os.path.join(mp, freq)
                 if not os.path.isdir(fp) or not freq.startswith(('x', '1')):
                     continue
-                years = sorted(d for d in os.listdir(fp) if d.isdigit() and os.path.isdir(os.path.join(fp, d)))
+                years = sorted(d for d in os.listdir(fp) if _is_ascii_digits(d) and os.path.isdir(os.path.join(fp, d)))
                 if not years:
                     continue
                 f_agg = {'years': len(years), 'codes': set(), 'records': 0}
@@ -659,7 +668,7 @@ class DefaultCheck:
 
     def _apply_file_mode_stats(self):
         """采集库不可用：用文件口径填 market_stats[market]['database']（tables = 年仂数，records = 估算行数）。"""
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         fm = self._file_mode_market_stats(kline_dir)
         self.report['data']['file_mode'] = fm
         if not fm:
@@ -1072,7 +1081,7 @@ class DefaultCheck:
 
         # 3. 检查K线缓存
         print("\n  [3/4] 检查K线缓存...")
-        kline_cache_dir = KLINE_CACHE_DIR if 'KLINE_CACHE_DIR' in dir() else os.path.join(CACHE_DIR, 'kline')
+        kline_cache_dir = KLINE_CACHE_DIR if 'KLINE_CACHE_DIR' in globals() else os.path.join(CACHE_DIR, 'kline')
         if os.path.exists(kline_cache_dir):
             kline_cache = self._check_kline_cache(kline_cache_dir)
             cache_report['kline_cache'] = kline_cache
@@ -1323,6 +1332,62 @@ class DefaultCheck:
         result['size_mb'] = round(result['size_mb'], 2)
         return result
 
+    @staticmethod
+    def _scan_dir(dir_path: str, suffix: str, size_all: bool = True) -> Tuple[int, float]:
+        """数目录下指定后缀的文件个数与大小（MB，1024 进制）。纯 os.walk，不走 shell。
+
+        【fulltest-m3 2026-12-20】原来七处是 os.popen(f'find "{path}" …') / du：市场名、年份名这些目录名
+        直接拼进 shell 命令，目录名里带反引号或 $() 就等于让目录名决定执行什么（dashboard 以 root 跑本检查）。
+        口径与原命令一致：size_all=True 量目录内全部文件（原 du -sm <目录>），False 只量指定后缀的文件；
+        符号链接不算文件（原 find -type f），不跟随目录符号链接，读不到的子目录跳过。
+        """
+        count, bytes_suffix, bytes_all = 0, 0, 0
+        for root, dirs, files in os.walk(dir_path):
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    if os.path.islink(fp):
+                        continue
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                bytes_all += st.st_size
+                if f.endswith(suffix):
+                    count += 1
+                    bytes_suffix += st.st_size
+        size_bytes = bytes_all if size_all else bytes_suffix
+        return count, round(size_bytes / (1024 * 1024), 2)
+
+    @staticmethod
+    def _freq_bucket(group: dict, freq: str) -> dict:
+        """取某频率的统计桶；1d / 1m 之外的频率目录（如 5m、1w）也建桶。
+
+        【fulltest-m3 2026-12-20】原来把非 1d/1m 的目录记成 'unknown' 再去下标取桶：桶不存在 → KeyError
+        被 except 吞掉，这些数据不进统计、也不提示。
+        """
+        if freq == 'total':
+            freq = 'unknown'          # 频率目录恰好叫 total：不许占用汇总桶
+        if freq not in group:
+            group[freq] = {'files': 0, 'size_mb': 0}
+        return group[freq]
+
+    @staticmethod
+    def _write_text_atomic(path: str, text: str) -> None:
+        """先写同目录临时文件再 os.replace：读者要么看到旧文件、要么看到写完整的新文件。"""
+        tmp = f"{path}.tmp-{os.getpid()}"
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
     def _get_dir_size(self, path: str) -> int:
         """获取目录大小"""
         total = 0
@@ -1393,7 +1458,12 @@ class DefaultCheck:
 
         for table, date_field, code_table in key_tables:
             # 没采这张表就不查：原来直接发 SQL，日志里每次留两条「no such table」的 ERROR（2026-12-14）
-            if not DB.table_exists(table, 'tushare'):
+            try:
+                table_there = DB.table_exists(table, 'tushare')
+            except Exception:
+                # 没有采集库配置的项目（_check_database 已报「未找到数据库配置」）：这里不该再把整次体检炸掉
+                table_there = False
+            if not table_there:
                 continue
             self._check_table_data_integrity(table, date_field, code_table)
 
@@ -1403,7 +1473,7 @@ class DefaultCheck:
     def _check_csv_data_integrity(self):
         """检查CSV文件数据完整性"""
         print("\n  检查CSV文件数据完整性...")
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         timebased_dir = os.path.join(kline_dir, 'timebased')
 
         if not os.path.exists(timebased_dir):
@@ -1443,17 +1513,17 @@ class DefaultCheck:
                 try:
                     for year_dir in os.listdir(csv_dir):
                         year_path = os.path.join(csv_dir, year_dir)
-                        if not os.path.isdir(year_path) or not year_dir.isdigit():
+                        if not os.path.isdir(year_path) or not _is_ascii_digits(year_dir):
                             continue
 
                         for month_dir in os.listdir(year_path):
                             month_path = os.path.join(year_path, month_dir)
-                            if not os.path.isdir(month_path) or not month_dir.isdigit():
+                            if not os.path.isdir(month_path) or not _is_ascii_digits(month_dir):
                                 continue
 
                             for day_dir in os.listdir(month_path):
                                 day_path = os.path.join(month_path, day_dir)
-                                if not os.path.isdir(day_path) or not day_dir.isdigit():
+                                if not os.path.isdir(day_path) or not _is_ascii_digits(day_dir):
                                     continue
 
                                 date_str = f"{year_dir}{month_dir.zfill(2)}{day_dir.zfill(2)}"
@@ -1571,7 +1641,7 @@ class DefaultCheck:
         如果只有raw文件没有merged文件，说明merge步骤缺失或失败。
         """
         print("\n  检查 timebased CSV 文件命名完整性...")
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         timebased_dir = os.path.join(kline_dir, 'timebased')
 
         if not os.path.exists(timebased_dir):
@@ -1599,17 +1669,17 @@ class DefaultCheck:
                 try:
                     for year_dir in os.listdir(csv_dir):
                         year_path = os.path.join(csv_dir, year_dir)
-                        if not os.path.isdir(year_path) or not year_dir.isdigit():
+                        if not os.path.isdir(year_path) or not _is_ascii_digits(year_dir):
                             continue
 
                         for month_dir in os.listdir(year_path):
                             month_path = os.path.join(year_path, month_dir)
-                            if not os.path.isdir(month_path) or not month_dir.isdigit():
+                            if not os.path.isdir(month_path) or not _is_ascii_digits(month_dir):
                                 continue
 
                             for day_dir in os.listdir(month_path):
                                 day_path = os.path.join(month_path, day_dir)
-                                if not os.path.isdir(day_path) or not day_dir.isdigit():
+                                if not os.path.isdir(day_path) or not _is_ascii_digits(day_dir):
                                     continue
 
                                 csv_files = [f for f in os.listdir(day_path) if f.endswith('.csv')]
@@ -1668,7 +1738,7 @@ class DefaultCheck:
         每个 CSV 文件包含单个股票的历史数据
         """
         print("\n  检查 codebased CSV 文件数据完整性...")
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         codebased_dir = os.path.join(kline_dir, 'codebased')
 
         if not os.path.exists(codebased_dir):
@@ -1708,7 +1778,7 @@ class DefaultCheck:
                     item_path = os.path.join(freq_dir, item)
 
                     # 如果是年份目录
-                    if os.path.isdir(item_path) and item.isdigit():
+                    if os.path.isdir(item_path) and _is_ascii_digits(item):
                         years_found.add(int(item))
 
                         # 统计该年份下的代码文件数
@@ -1729,7 +1799,7 @@ class DefaultCheck:
                 if years_found:
                     max_year = max(years_found)
                     try:
-                        max_dt = datetime.datetime(max_year, 12, 31)
+                        max_dt = min(datetime.datetime.now(), datetime.datetime(max_year, 12, 31))
                         freshness_days = (datetime.datetime.now() - max_dt).days
                     except:
                         pass
@@ -2328,16 +2398,16 @@ class DefaultCheck:
             except Exception:
                 pass
 
-            with open(json_file, 'w', encoding='utf-8') as f:
-                json.dump(self.report, f, ensure_ascii=False, indent=2, default=str)
+            # 【fulltest-m3 2026-12-20】三份报告先在内存里全部生成，再逐个原子替换（临时文件 + os.replace）。
+            # 原来先 'w' 截断再写：写到一半失败（磁盘满 / 进程被杀）会把上一份好报告变成半截文件，
+            # dashboard 读到 report: null。
+            json_text = json.dumps(self.report, ensure_ascii=False, indent=2, default=str)
+            md_text = self._generate_markdown_report()
+            html_text = self._generate_html_report()
 
-            # Markdown
-            with open(md_file, 'w', encoding='utf-8') as f:
-                f.write(self._generate_markdown_report())
-
-            # HTML
-            with open(html_file, 'w', encoding='utf-8') as f:
-                f.write(self._generate_html_report())
+            self._write_text_atomic(json_file, json_text)
+            self._write_text_atomic(md_file, md_text)
+            self._write_text_atomic(html_file, html_text)
 
             print(f"\n  报告已保存:")
             print(f"    JSON:     {json_file}")
@@ -3114,7 +3184,7 @@ class DefaultCheck:
             if max_date:
                 try:
                     year = str(max_date)[:4]
-                    if year.isdigit():
+                    if _is_ascii_digits(year):
                         years[year] = years.get(year, 0) + 1
                 except:
                     pass
@@ -3124,7 +3194,7 @@ class DefaultCheck:
 
     def _html_parquet_detail(self, markets: List[str], market_names: List[str]) -> str:
         """生成Parquet详情 - 可展开查看每年的数据分布"""
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         codebased_dir = os.path.join(kline_dir, 'codebased')
 
         html = f"""
@@ -3186,7 +3256,7 @@ class DefaultCheck:
         """获取parquet文件的年份分布"""
         years = {}
         try:
-            kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+            kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
             market_dir = os.path.join(kline_dir, 'codebased', market, freq)
             if os.path.exists(market_dir):
                 for f in os.listdir(market_dir):
@@ -3194,7 +3264,7 @@ class DefaultCheck:
                         # 从文件名提取年份
                         try:
                             year = f.split('_')[0][:4]
-                            if year.isdigit():
+                            if _is_ascii_digits(year):
                                 years[year] = years.get(year, 0) + 1
                         except:
                             pass
@@ -3207,7 +3277,7 @@ class DefaultCheck:
 
     def _html_csv_detail(self, markets: List[str], market_names: List[str]) -> str:
         """生成CSV详情 - 区分timebased和codebased"""
-        kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+        kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
         timebased_dir = os.path.join(kline_dir, 'timebased')
         codebased_dir = os.path.join(kline_dir, 'codebased')
 
@@ -3326,12 +3396,12 @@ class DefaultCheck:
         """获取codebased CSV文件的年份分布"""
         years = {}
         try:
-            kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+            kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
             market_dir = os.path.join(kline_dir, 'codebased', market, freq)
             if os.path.exists(market_dir):
                 # 检查是否有年份子目录
                 for item in os.listdir(market_dir):
-                    if item.isdigit() and len(item) == 4:
+                    if _is_ascii_digits(item) and len(item) == 4:
                         item_path = os.path.join(market_dir, item)
                         if os.path.isdir(item_path):
                             csv_count = len([x for x in os.listdir(item_path) if x.endswith('.csv')])
@@ -3347,14 +3417,14 @@ class DefaultCheck:
     def _get_csv_date_range(self, market: str, freq: str) -> dict:
         """获取CSV文件的日期范围和年份分布"""
         try:
-            kline_dir = KLINE_DIR if 'KLINE_DIR' in dir() else os.path.join(DATA_DIR, 'market', 'kline')
+            kline_dir = KLINE_DIR if 'KLINE_DIR' in globals() else os.path.join(DATA_DIR, 'market', 'kline')
             base_dir = os.path.join(kline_dir, 'timebased', market, freq)
 
             if not os.path.exists(base_dir):
                 return {'min': '-', 'max': '-', 'years': {}, 'health': 'good', 'health_pct': 100, 'health_msg': '无数据'}
 
             # 找最新和最早的目录
-            year_dirs = sorted([d for d in os.listdir(base_dir) if d.isdigit()])
+            year_dirs = sorted([d for d in os.listdir(base_dir) if _is_ascii_digits(d)])
             if not year_dirs:
                 return {'min': '-', 'max': '-', 'years': {}, 'health': 'good', 'health_pct': 100, 'health_msg': '无数据'}
 
@@ -3368,8 +3438,7 @@ class DefaultCheck:
                 if os.path.isdir(year_path):
                     # 递归统计csv文件数
                     try:
-                        result = os.popen(f'find "{year_path}" -name "*.csv" -type f 2>/dev/null | wc -l').read().strip()
-                        file_count = int(result) if result.isdigit() else 0
+                        file_count, _size_mb = self._scan_dir(year_path, '.csv', size_all=False)
                         if file_count > 0:
                             years[year_dir] = file_count
                     except:
@@ -3377,12 +3446,12 @@ class DefaultCheck:
 
             # 获取最新月份
             max_year_dir = os.path.join(base_dir, max_year)
-            months = sorted([d for d in os.listdir(max_year_dir) if d.isdigit()]) if os.path.exists(max_year_dir) else []
+            months = sorted([d for d in os.listdir(max_year_dir) if _is_ascii_digits(d)]) if os.path.exists(max_year_dir) else []
             max_month = months[-1] if months else '01'
 
             # 获取最新日期
             max_month_dir = os.path.join(max_year_dir, max_month)
-            days = sorted([d for d in os.listdir(max_month_dir) if d.isdigit()]) if os.path.exists(max_month_dir) else []
+            days = sorted([d for d in os.listdir(max_month_dir) if _is_ascii_digits(d)]) if os.path.exists(max_month_dir) else []
             max_day = days[-1] if days else '01'
 
             max_date = f"{max_year}-{max_month}-{max_day}"
