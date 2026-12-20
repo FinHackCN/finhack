@@ -230,9 +230,9 @@ def test_markets_without_regulatory_fees_are_unchanged(market):
 
 
 # ---------------------------------------------------------------------------
-# 港股印花税：规则表 vs 引擎 versioned 模式（2026-12-20 用户裁决：规则表 v2000 基线不动）
-#   v20210801 增量的值本来就是 2021-08-01 起的真实税率 0.001（== 引擎硬编码的 0.0010），无需改；
-#   唯一的不一致是基线 v2000 写 0.001（2021-08-01 之前真实为 0.0013）——以 strict xfail 登记，修表那天会以 XPASS 报出来。
+# 港股印花税：规则表是唯一真源（2026-12-20 用户裁决：v2000 基线回改 0.0013，
+#   引擎 versioned 模式只读规则表，去掉引擎里的第二份时间表）。此前基线写 0.001、
+#   与 2021-08-01 之前真实税率 0.0013 不一致，曾以 strict xfail 登记（60f455d）。
 # ---------------------------------------------------------------------------
 
 def _hk_engine_versioned_stamp_rate(d):
@@ -253,15 +253,72 @@ def _hk_rule_table_stamp_rate(d):
     return calc.get_commission_info('00005.HK', d)['stamp_tax_sell']
 
 
-@pytest.mark.parametrize('d', [date(2021, 8, 2), date(2024, 2, 1)])
-def test_hk_stamp_tax_rule_table_equals_engine_from_2021_08(d):
-    """对赌：2021-08-01 起，规则表给的港股卖出印花税率 == 引擎 versioned 模式的税率（都是 0.001）。"""
-    assert _hk_rule_table_stamp_rate(d) == 0.001
-    assert _hk_engine_versioned_stamp_rate(d) == pytest.approx(0.001)
+@pytest.mark.parametrize('d, want', [
+    (date(2021, 7, 30), 0.0013), (date(2021, 7, 31), 0.0013),     # 下调前：0.13%
+    (date(2021, 8, 1), 0.001), (date(2021, 8, 2), 0.001),          # 2021-08-01 起：0.10%
+    (date(2024, 2, 1), 0.001),
+])
+def test_hk_stamp_tax_history_follows_rule_table(d, want):
+    """规则表按日期给出历史真实税率：2021-07-31 → 0.0013、2021-08-01 → 0.001（经 adapter 计算器）。
+
+    【A1】修前 v2000 基线写 0.001，2021-08-01 之前算成 0.10%（少收 0.03 个百分点）。
+    """
+    assert _hk_rule_table_stamp_rate(d) == want
 
 
-@pytest.mark.xfail(strict=True, reason='规则表 v2000 基线写 0.001，与 2021-08-01 之前的真实税率 0.0013'
-                                       '（引擎硬编码）不一致；用户裁决基线暂不动（2026-12-20）——修表后本例 XPASS 即去掉标记')
-def test_hk_stamp_tax_rule_table_equals_engine_before_2021_08():
-    """登记：2021-08-01 之前规则表（0.001）≠ 引擎（0.0013）。"""
-    assert _hk_rule_table_stamp_rate(date(2021, 7, 31)) == _hk_engine_versioned_stamp_rate(date(2021, 7, 31))
+@pytest.mark.parametrize('d, want', [(date(2021, 8, 2), 0.001), (date(2024, 2, 1), 0.001)])
+def test_hk_stamp_tax_rule_table_equals_engine_from_2021_08(d, want):
+    """对赌：2021-08-01 起，规则表给的港股卖出印花税率 == 引擎 versioned 模式的税率。"""
+    assert _hk_rule_table_stamp_rate(d) == want
+    assert _hk_engine_versioned_stamp_rate(d) == pytest.approx(want)
+
+
+@pytest.mark.parametrize('d, rate', [(date(2021, 7, 31), 0.0013), (date(2021, 8, 2), 0.001)])
+def test_hk_versioned_stamp_tax_amount_unchanged(d, rate):
+    """回归锁：切到只读规则表后，versioned 模式的税额逐位不变（= 成交额×历史税率 + 监管费）。"""
+    from finhack.trader.backtest.engine.trade_center import TradeCenter
+    from finhack.trader.backtest.models.enums import Side
+    from finhack.library.market_context import get_fees, resolve_market_fees, calculate_regulatory_fees
+    ctx = _make_context('hk_stock', '1d', 100000)
+    ctx['settings']['rule_mode'] = 'versioned'
+    ctx['settings'].update(resolve_market_fees('hk_stock'))      # 与真实回测同口径：市场默认费率（含监管费键）注入 settings
+    tc = TradeCenter(ctx)
+    tc.context['current_dt'] = datetime(d.year, d.month, d.day, 10, 0)
+    amount = 123456.0
+    reg = calculate_regulatory_fees(amount, False, get_fees('hk_stock'))
+    assert tc._calculate_tax(amount, Side.SELL) == pytest.approx(amount * rate + reg)
+    assert tc._calculate_tax(amount, Side.BUY) == pytest.approx(calculate_regulatory_fees(amount, True, get_fees('hk_stock')))
+
+
+def test_hk_versioned_stamp_tax_reads_rule_table_only(monkeypatch):
+    """单一真源对赌：把规则表基线改成别的值，引擎 versioned 模式的税率必须跟着变。
+
+    【A2】修前引擎里另有一份硬编码时间表（2021-08-01 前 0.0013），改规则表引擎不跟随。
+    """
+    import finhack.trader.backtest.markets.hk_stock.hk_trading_rules_versions as hk_rules
+    patched = []
+    for v in hk_rules.COMMISSION_VERSIONS:
+        v2 = dict(v)
+        if v['version'] == 'v2000':
+            v2['rules'] = {'stock': dict(v['rules']['stock'], stamp_tax_sell=0.002)}
+        patched.append(v2)
+    monkeypatch.setattr(hk_rules, 'COMMISSION_VERSIONS', patched)
+    assert hk_rules.RuleVersion.get_applicable_rule(patched, 'stock', date(2021, 7, 30))['stamp_tax_sell'] == 0.002
+    assert _hk_engine_versioned_stamp_rate(date(2021, 7, 30)) == pytest.approx(0.002)
+    assert _hk_engine_versioned_stamp_rate(date(2021, 8, 2)) == pytest.approx(0.001)   # 增量段未动
+
+
+@pytest.mark.parametrize('d', [date(2021, 7, 31), date(2024, 2, 1)])
+def test_hk_default_mode_stamp_tax_is_date_invariant(d):
+    """对照：默认模式（anachronistic）恒用 settings.close_tax，不随日期变。"""
+    from finhack.trader.backtest.engine.trade_center import TradeCenter
+    from finhack.trader.backtest.models.enums import Side
+    from finhack.library.market_context import get_fees, resolve_market_fees
+    ctx = _make_context('hk_stock', '1d', 100000)
+    ctx['settings'].update(resolve_market_fees('hk_stock'))
+    tc = TradeCenter(ctx)
+    tc.context['current_dt'] = datetime(d.year, d.month, d.day, 10, 0)
+    amount = 1_000_000.0
+    fees = get_fees('hk_stock')
+    assert tc._calculate_tax(amount, Side.SELL) == pytest.approx(amount * fees['close_tax'] + tc._calculate_regulatory_fees(amount, Side.SELL))
+    assert tc._calculate_tax(amount, Side.SELL) > amount * fees['close_tax']       # 监管费确实计入了

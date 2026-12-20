@@ -908,10 +908,39 @@ class TradeCenter:
                 if _mkt == 'cn_stock':
                     tax_rate = 0.001 if (t is None or t < datetime(2023, 8, 28)) else 0.0005
                 elif _mkt == 'hk_stock':
-                    tax_rate = 0.0013 if (t is None or t < datetime(2021, 8, 1)) else 0.0010
+                    # 【A2 2026-12-20 用户裁决】港股印花税只读 adapter 规则表（单一真源）——引擎里原有
+                    # 一份硬编码时间表（2021-08-01 前 0.0013、之后 0.0010）与规则表两处维护；规则表 v2000
+                    # 基线修正（A1）后两者一致，去掉第二份。A 股仍保留硬编码（其规则表是否含历史税率未核实）。
+                    tax_rate = self._hk_versioned_stamp_rate(t.date() if t is not None else None)
 
         # 【F10c 2026-12-19】adapter 规则表里印花税之外的费种（hk 交易费/征费/交收费双边、us 监管费仅卖出）
         return amount * tax_rate + self._calculate_regulatory_fees(amount, side)
+
+    def _hk_versioned_stamp_rate(self, query_date) -> float:
+        """港股 versioned 模式的卖出印花税率——只读 adapter 规则表（COMMISSION_VERSIONS['stock']），按日期缓存。
+
+        【A2 2026-12-20】每笔卖出多一次规则表查询，按日期缓存后每个交易日只查一次。
+        规则表查不到（日期早于首个版本 / 表被改坏 / 缺 stamp_tax_sell 键）时回退 settings.close_tax，
+        不抛异常：规则表的问题只影响税率值，不让回测中断。
+        """
+        cache = getattr(self, '_hk_stamp_rate_cache', None)
+        if cache is None:
+            cache = self._hk_stamp_rate_cache = {}
+        if query_date in cache:
+            return cache[query_date]
+        rate = None
+        if query_date is not None:
+            try:
+                import finhack.trader.backtest.markets.hk_stock.hk_trading_rules_versions as _hk_rules
+                rule = _hk_rules.RuleVersion.get_applicable_rule(_hk_rules.COMMISSION_VERSIONS, 'stock', query_date)
+                if rule:
+                    rate = rule.get('stamp_tax_sell')
+            except Exception as e:
+                Log.logger.debug(f"[RULE_VER] 港股印花税规则表查询失败，回退 settings.close_tax: {e}")
+        if rate is None:
+            rate = self.context['settings'].get('close_tax', 0.001)
+        cache[query_date] = rate
+        return rate
 
     def _calculate_regulatory_fees(self, amount: float, side: Side) -> float:
         """adapter 规则表里佣金/印花税之外的费种（hk 交易费/征费/交收费双边、us 卖出 SEC 费/交易活动费）。
