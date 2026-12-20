@@ -98,6 +98,24 @@ def _consume_lots_fifo(buy_dates, volume):
     return remaining, closed
 
 
+def _is_positive_finite_number(val) -> bool:
+    """有限正数（排除 bool / 字符串 / NaN / inf）——订单数量与委托价的有效性判据"""
+    import math
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(val) and val > 0
+
+
+def _safe_quote_number(val) -> float:
+    """撮合行情数值归一：None / 字符串 / pd.NA / NaN / inf 一律回 0（= 价格无效或无成交量 → 跳过撮合）"""
+    import math
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
 class TradeCenter:
     """交易中心 - 模拟交易所功能"""
 
@@ -266,15 +284,35 @@ class TradeCenter:
         """
         self.event_center = event_center
 
+    def _reject_order_and_release(self, order: Order, reason: str) -> None:
+        """撮合环节拒单的统一出口：解冻下单时冻结的资金 → 置 REJECTED → 移出活跃订单。
+
+        【M7-01 全面测试 2026-12-20】此前各拒单分支只改状态并移出 active_orders，
+        order._frozen_amount（限价买单 / 保证金开仓单在下单校验时冻结）无人解冻；
+        收盘 / 日终的解冻只遍历 active_orders，被移出的拒单漏掉 → cash_available
+        永久少一块（复现：冻结 1001.10，拒单后 cash_frozen 仍 1001.10）。
+        """
+        frozen = getattr(order, '_frozen_amount', 0)
+        if frozen > 0:
+            self.account.unfreeze_cash(frozen)
+            order._frozen_amount = 0
+        order.status = OrderStatus.REJECTED
+        order.rejected_reason = reason
+        self.active_orders.pop(order.order_id, None)
+
     def validate_order_sync(self, order: Order) -> bool:
         """同步版本的订单验证（供place_order_sync调用）
 
         包含：资金充足性、交割月检查、持仓充足性、手数/市场规则验证
         """
-        if order.volume <= 0:
+        # 【M7-05 全面测试 2026-12-20】数量 / 委托价必须是有限正数：NaN 的 `<= 0` 恒假，
+        # 曾让 NaN 数量的卖单、NaN 限价的买单被受理为永不成交流单（僵尸清理阈值也命中不了）。
+        if not _is_positive_finite_number(order.volume):
+            order.rejected_reason = f"订单数量无效({order.volume})"
             return False
 
-        if order.order_type == OrderType.LIMIT and (not order.price or order.price <= 0):
+        if order.order_type == OrderType.LIMIT and not _is_positive_finite_number(order.price):
+            order.rejected_reason = f"委托价无效({order.price})"
             return False
 
         # 标的合法性：完全无行情数据的标的（代码打错/未上市，如 999999.SZ）
@@ -502,8 +540,15 @@ class TradeCenter:
                 else:
                     order_type = OrderType.LIMIT  # 默认为限价单
 
-            # 订单数量校验
-            if volume is None or volume <= 0:
+            # 标的合法性（M7-05b）：空串 / 空白 / 非字符串直接拒，不生成永不成交的僵尸单
+            if not isinstance(symbol, str) or not symbol.strip():
+                bt_time = self.context.get('current_dt')
+                time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                Log.logger.warning(f"[{time_str}] 标的不合法({symbol!r})，已拒绝下单")
+                return None
+
+            # 订单数量校验（M7-05：类型错误 / NaN / inf 与非正数一样按无效数量拒绝，不走异常分支）
+            if not _is_positive_finite_number(volume):
                 bt_time = self.context.get('current_dt')
                 time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
                 Log.logger.warning(f"[{time_str}] 订单数量无效({volume})，已拒绝: {symbol}")
@@ -1100,16 +1145,20 @@ class TradeCenter:
             Log.logger.info(f"[RULE_VER] stats day={d} checks={st['checks']} "
                             f"rejects={st['rejects']} ratio_usage={st['ratio_usage']}")
 
-        tol = 0.001   # 0.1% 容差（应对取整误差）
+        # 【M7-04 全面测试 2026-12-20】容差从「相对 0.1%」改为「绝对半个最小变动价位」：
+        # 涨跌停价本身已按 tick 精确取整，0.1% 在 10 元以下的个股上 ≥ 1 个 tick，
+        # 涨停价下一 tick 的买单 / 跌停价上一 tick 的卖单被当封板误拒（随机 1000 例误拒 97%）。
+        # 5e-4 小于任何 A 股 tick（≥ 0.001），仍能吸收 float32 K 线尾差（300 元价位 ~2e-5）。
+        tol_abs = 5e-4
         side = order.side
         otype = order.order_type
         time_str = current_time.strftime('%Y-%m-%d') if current_time else str(d)
         rejected = False
         reason = ''
         # 涨停锁板拒买 / 超带宽废单
-        if side in (Side.BUY,) and current_price >= upper * (1 - tol):
+        if side in (Side.BUY,) and current_price >= upper - tol_abs:
             rejected, reason = True, f"涨停锁板拒买 现价{current_price:.2f}>=涨停{upper:.2f}"
-        elif side in (Side.SELL,) and current_price <= lower * (1 + tol):
+        elif side in (Side.SELL,) and current_price <= lower + tol_abs:
             rejected, reason = True, f"跌停锁板拒卖 现价{current_price:.2f}<=跌停{lower:.2f}"
         elif otype == OrderType.LIMIT and order.price and side in (Side.BUY,) and order.price > upper:
             rejected, reason = True, f"限价超带宽废单 委托{order.price:.2f}>涨停{upper:.2f}"
@@ -1195,8 +1244,17 @@ class TradeCenter:
                 continue
 
             quote = market_data[symbol]
-            current_price = quote.get('close', 0)
-            market_volume = quote.get('volume', 0)  # 【修复】获取市场成交量
+            raw_price, raw_volume = quote.get('close', 0), quote.get('volume', 0)  # 【修复】获取市场成交量
+            # 【M7-02/M7-03 全面测试 2026-12-20】坏行情防御：close / volume 先归一成有限浮点数——
+            # 此前 NaN/inf 的 `<= 0` 恒假直接放行成交（账户被写成 NaN），字符串 / None 则抛
+            # TypeError 冲出撮合。归一后 0 = 价格无效 / 无成交量，走既有跳过分支。
+            current_price = _safe_quote_number(raw_price)
+            market_volume = _safe_quote_number(raw_volume)
+            # 无效价告警每订单只打一次（raw 可能是 pd.NA，不能拿去做 == / in 比较）
+            if current_price <= 0 and not getattr(order, '_warned_bad_price', False) \
+                    and not (isinstance(raw_price, (int, float)) and raw_price == 0):
+                order._warned_bad_price = True
+                Log.logger.warning(f"[{time_str}] 行情收盘价无效，跳过撮合: {symbol} close={raw_price!r}")
             Log.logger.debug(f"[{time_str}] 订单 {order_id} 当前价格: {current_price}, 市场成交量: {market_volume}")
 
             if current_price <= 0:
@@ -1205,10 +1263,7 @@ class TradeCenter:
 
             # ===== RAB 实验：涨跌停校验（查询两模式对称执行，判断仅 versioned 生效）=====
             if not self._rab_check_limit(order, current_price, current_time):
-                order.status = OrderStatus.REJECTED
-                order.rejected_reason = "RULE_VER 涨跌停"
-                if order_id in self.active_orders:
-                    del self.active_orders[order_id]
+                self._reject_order_and_release(order, "RULE_VER 涨跌停")
                 continue
 
             # ===== 撮合时刻封板校验（adapter 层，默认生效）=====
@@ -1221,13 +1276,10 @@ class TradeCenter:
                     ok_limit, limit_msg = self.market_adapter.validate_order(
                         symbol, order.volume, current_price, order.side.value)
                     if not ok_limit and current_price > 0:
-                        order.status = OrderStatus.REJECTED
-                        order.rejected_reason = f"涨跌停封板: {limit_msg}"
                         Log.logger.warning(
                             f"[{time_str}] 订单被拒(封板): {symbol} {order.side.value} "
                             f"撮合价{current_price:.2f} —— {limit_msg}")
-                        if order_id in self.active_orders:
-                            del self.active_orders[order_id]
+                        self._reject_order_and_release(order, f"涨跌停封板: {limit_msg}")
                         continue
                 except Exception as _e:
                     Log.logger.debug(f"[{time_str}] 封板校验异常 {symbol}: {_e}，放行")
@@ -1418,6 +1470,15 @@ class TradeCenter:
             # 计算成交金额
             fill_amount = fill_volume * fill_price
 
+            # 【M7-02 全面测试 2026-12-20】成交金额必须有限且为正：极端坏价（如 1e308）× 数量
+            # 溢出成 inf，账户随即被 inf−inf 写成 NaN——拒单而不让非有限值进账户。
+            import math as _math2
+            if not _math2.isfinite(fill_amount) or fill_amount <= 0:
+                Log.logger.error(f"[{time_str}] 成交金额无效，拒单: {order.symbol} "
+                                 f"{fill_volume}×{fill_price} = {fill_amount!r}")
+                self._reject_order_and_release(order, f"成交金额无效({fill_amount!r})")
+                return
+
             # 计算费用（保证金市场需按合约价值计算手续费）
             # 【F9 2026-12-12】传成交数量：平今/平昨按成交量 FIFO 拆分计费
             if self._uses_margin():
@@ -1488,10 +1549,8 @@ class TradeCenter:
                         # 有持仓但被冻结，拒绝订单
                         Log.logger.error(f"[{time_str}] 持仓冻结中，卖出被拒绝: {order.symbol} "
                                        f"总持仓{total_volume}，可用{available_volume}")
-                        order.status = OrderStatus.REJECTED
-                        order.rejected_reason = f"持仓冻结中: 总持仓{total_volume}, 可用{available_volume}"
-                        if order.order_id in self.active_orders:
-                            del self.active_orders[order.order_id]
+                        self._reject_order_and_release(
+                            order, f"持仓冻结中: 总持仓{total_volume}, 可用{available_volume}")
                         return
                     else:
                         # 期货/合约市场：有可用持仓但不足时，缩减至可用量（部分平仓）
@@ -1513,10 +1572,8 @@ class TradeCenter:
                         else:
                             Log.logger.error(f"[{time_str}] 持仓不足，成交被拒绝: {order.symbol} "
                                            f"需要{fill_volume}股，可用{available_volume}股")
-                            order.status = OrderStatus.REJECTED
-                            order.rejected_reason = f"持仓不足: 需要{fill_volume}, 可用{available_volume}"
-                            if order.order_id in self.active_orders:
-                                del self.active_orders[order.order_id]
+                            self._reject_order_and_release(
+                                order, f"持仓不足: 需要{fill_volume}, 可用{available_volume}")
                             return
 
             elif order.side == Side.SHORT_OPEN:
@@ -1608,11 +1665,7 @@ class TradeCenter:
             current_time = self.context.get('current_dt', datetime.now())
             time_str = current_time.strftime('%Y-%m-%d %H:%M:%S')
             Log.logger.error(f"[{time_str}] 执行成交失败: {e}")
-            order.status = OrderStatus.REJECTED
-            order.rejected_reason = f"成交执行失败: {str(e)}"
-            # 从活跃订单中移除失败的订单
-            if order.order_id in self.active_orders:
-                del self.active_orders[order.order_id]
+            self._reject_order_and_release(order, f"成交执行失败: {str(e)}")
             
     def _update_position_sync(self, trade: Trade, total_cost: float = 0.0) -> float:
         """更新持仓 - 同步版本
