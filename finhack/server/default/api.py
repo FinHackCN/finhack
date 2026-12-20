@@ -55,6 +55,19 @@ def _int_arg(name, default, lo=None, hi=None):
     return val
 
 
+def _json_silent():
+    """_json_silent() 的版本无关版：解析不了就返回 None。
+
+    【2026-12-21 · CI 的 py3.11 job 实测 33 个写入口 × 500】Python 3.11 的 json 解析对深层嵌套抛的是 RecursionError，
+    不是 ValueError（3.12+ 才是 ValueError，会被 silent=True 吞成 None）；一个 `b'[' * 3000` 的 body 就能让所有写入口 500
+    并在日志里刷 traceback。这里把 RecursionError 也吞成 None，再由 _json_object() 把「不是 JSON 对象」归一成 400。
+    对赌：tests/test_api_json_deep_nesting.py。"""
+    try:
+        return request.get_json(silent=True)      # 助手自己必须调 Flask 的原函数（不要被批量替换吃掉）
+    except RecursionError:
+        return None
+
+
 def _body():
     """JSON 对象 body。非对象（字符串/数字/数组/坏 JSON/空）一律归一为 {}——
     随后的必填校验给 400，而不是 `.get` → AttributeError 500 / `**data` → TypeError 500。
@@ -65,7 +78,7 @@ def _body():
 def _json_object():
     """JSON 对象 body：空 / 坏 JSON → {}（随后的必填校验给 400）；数组 / 字符串 / 数字等非对象 → 400。
     （合并整理班：m11 的「非对象 JSON 不得 data.get → 500、回 400」与 webui 的 _body() 统一到这一个函数）"""
-    d = request.get_json(silent=True)
+    d = _json_silent()
     if d is None:
         return {}
     if not isinstance(d, dict):
@@ -2723,7 +2736,7 @@ def sched_task_op(sub):
     url = f'{_SCHED_URL}/api/tasks/{sub}'
     try:
         r = _rq.request(request.method, url, headers=hdr, timeout=15,
-                        json=request.get_json(silent=True) if request.method in ('POST', 'PUT') else None,
+                        json=_json_silent() if request.method in ('POST', 'PUT') else None,
                         params=request.args)
         return jsonify(r.json()), r.status_code
     except HTTPException:
@@ -3841,7 +3854,7 @@ def run_collector():
     from runtime.constant import BASE_DIR
     # 【合并整理修正】run 入口的非对象 JSON 请求体：按 m1 的对赌用「返回 400」而不是 abort——
     # m1 的测试直接调用视图函数（绕过 before_request 守卫），要求视图不得抛异常。
-    data = request.get_json(silent=True)
+    data = _json_silent()
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -3898,7 +3911,7 @@ def run_kline_cache():
     from runtime.constant import BASE_DIR
     # 【合并整理修正】run 入口的非对象 JSON 请求体：按 m1 的对赌用「返回 400」而不是 abort——
     # m1 的测试直接调用视图函数（绕过 before_request 守卫），要求视图不得抛异常。
-    data = request.get_json(silent=True)
+    data = _json_silent()
     if data is None:
         data = {}
     if not isinstance(data, dict):

@@ -11,6 +11,19 @@
 
 ---
 
+## json-recursion-py311 — 2026-12-21（CI 的 py3.11 job 红；快照于 `versions/json-recursion-py311-20261221/`）
+
+**改了什么:** `finhack/server/default/api.py` 新增 `_json_silent()`——`request.get_json(silent=True)` 的版本无关版，额外把 `RecursionError`
+吞成 None；读请求体的 5 处（`_json_object`、调度转发、`run/collector`、`run/kline_cache`、`run/backtest`）全部改走它。
+
+**为什么:** Python 3.11 的 `json` 对深层嵌套抛的是 `RecursionError`，不是 `ValueError`（3.12+ 才是 ValueError，会被 Flask 的
+`silent=True` 吞成 None）；一个 `b'[' * 3000` 的请求体就能让**每个写入口 500** 并在日志刷 traceback。CI run 50659626919 的
+py3.11 job 实测 `test_webui_fulltest.py::test_write_routes_bad_bodies` 报 33 个写入口 × 500（3.12 / 3.13 job 是绿的）；最小复现：
+3.11.16 + Flask 3.1.3 → `RecursionError: maximum recursion depth exceeded while decoding a JSON array`，3.13.15 → `JSONDecodeError`（被吞成 None → 400）。
+
+**判定规则:** `tests/test_api_json_deep_nesting.py`（6 例：3000 层未闭合 / 2000 层合法但非对象 / 坏 JSON / 非 UTF-8 的写入口都必须 400 不 5xx；
+深而合法的对象仍能解析）全绿，且 CI 的 py3.11 job 恢复绿。效果不好按回滚流程恢复（api.py 一个文件）。
+
 ## docs-standard — 2026-12-21（按《开源项目帮助文档编写规范》逐项对过；纯文档与检查，不改运行行为）
 
 用户 12-21 定时任务：参考一份开源项目文档规范完善项目文档。盘点后补的缺口：
