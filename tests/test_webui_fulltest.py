@@ -419,3 +419,57 @@ def test_singleflight_409_blocks_new_task(client):
     assert r.status_code == 409, (r.status_code, r.data[:160])
     assert (r.get_json() or {}).get('busy') is True
     assert len(_CREATE_TASK_CALLS) == before, '409 时不得创建任务'
+
+
+# ======================= 第二轮（r2）页面路由 =======================
+# default_server 的页面路由是 DefaultServer.run() 内的闭包：monkeypatch Flask.run 捕获 app，不起端口。
+@pytest.fixture(scope='module')
+def page_client(client):
+    pytest.importorskip('lightgbm', reason='页面路由经 default_server 连带导入 trader 包；缺 lightgbm 的环境记环境跳过（用线上同款 finhack-dev 解释器跑）')
+    import flask
+    captured = {}
+    orig_run = flask.Flask.run
+
+    def _cap(self, *a, **kw):
+        captured['app'] = self
+    flask.Flask.run = _cap
+    try:
+        from types import SimpleNamespace
+        from finhack.server.default.default_server import DefaultServer
+        DefaultServer(SimpleNamespace(project_path=_TMP_ROOT, host='127.0.0.1', port=18801)).run()
+    finally:
+        flask.Flask.run = orig_run
+    assert captured.get('app'), 'DefaultServer.run() 未创建 app'
+    return captured['app'].test_client()
+
+
+def test_page_dashboard_served(page_client):
+    r = page_client.get('/dashboard')
+    assert r.status_code == 200, (r.status_code, r.data[:200])
+    assert b'<html' in r.data.lower() and b'id="app"' in r.data, 'dashboard 页面正文异常'
+
+
+def test_page_root_not_5xx(page_client):
+    r = page_client.get('/')
+    assert r.status_code in (200, 404), (r.status_code, r.data[:200])
+
+
+def test_page_btlog_empty(page_client):
+    r = page_client.get('/btlog')
+    assert r.status_code == 200 and b'no trader logs' in r.data, (r.status_code, r.data[:200])
+
+
+def test_page_detail_record_status(page_client):
+    """/detail 视图无 return（D11）：记录实际状态；不得泄露 traceback 细节给客户端。"""
+    for q in ['', '?id=ft_none', '?id=../../etc/passwd', '?id=' + 'A' * 5000]:
+        r = page_client.get('/detail' + q)
+        print(f'[ft][page] /detail{q[:30]} -> {r.status_code}')
+        assert b'Traceback (most recent call last)' not in r.data, 'traceback 泄露'
+
+
+@pytest.mark.parametrize('path', ['/..%2F..%2F..%2Fetc%2Fpasswd', '/%2e%2e/%2e%2e/%2e%2e/etc/passwd',
+                                  '/static/..%2F..%2F..%2Fetc%2Fpasswd', '/....//....//etc/passwd'])
+def test_page_static_traversal_blocked(page_client, path):
+    r = page_client.get(path)
+    assert b'root:x:0:0:' not in r.data, f'静态代理疑似泄露: {path}'
+    assert r.status_code in (301, 404), (path, r.status_code)

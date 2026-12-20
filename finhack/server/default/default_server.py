@@ -109,7 +109,13 @@ class DefaultServer:
             
             if id:
                 # 假设您有一个函数get_detail_by_id来根据id获取详细信息
-                context=DefaultTrader.get(id)
+                # r2 D11：不存在的回测 id 原样 500（与 /api/backtest/<id> 的 404 语义不一致）
+                try:
+                    context=DefaultTrader.get(id)
+                except Exception as _e:
+                    return f'未找到回测 {id[:64]!r}：{type(_e).__name__}', 404
+                if context is None:
+                    return f'未找到回测 {id[:64]!r}', 404
                 detail=context
                 
                 
