@@ -84,7 +84,22 @@ def _to_int_date(s: pd.Series) -> pd.Series:
     """'20240102' / '20240102.0' / 20240102 / '2024-01-02' → int 20240102（空值 → NaN）。"""
     txt = s.map(lambda v: '' if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v))
     txt = txt.str.replace(r'\.0$', '', regex=True).str.replace('-', '', regex=False).str.strip()
-    return pd.to_numeric(txt.where(txt != ''), errors='coerce')   # 空串 → NaN
+    out = pd.to_numeric(txt.where(txt != ''), errors='coerce')   # 空串 → NaN
+    return out.mask((out % 1) != 0)                                # 【2026-12-20 全面测试】非整数不是日期 → NaN
+
+
+#: 会拼进落盘路径的名字（market）：只放行字母/数字/._-。覆盖 A 股 cn_stock、US us_stock 等；
+#: 单独的 '.' / '..' 虽能过字符集，却会把目录抬到上一层，单独拒绝。
+_PATH_NAME_RE = re.compile(r'^[\w.\-]+$')
+
+
+def _check_path_name(value: object, what: str) -> str:
+    """market 这类要拼进路径的名字：带 ../ 或 / 时原来直接 FileNotFoundError 整批炸掉，
+    目录存在时还能写到目标目录之外（2026-12-20 全面测试）。四个写入入口统一走这里。"""
+    s = str(value)
+    if not _PATH_NAME_RE.match(s) or set(s) <= {'.'}:
+        raise ValueError(f'{what} 含非法字符: {value!r}')
+    return s
 
 
 class BaseCollector:
@@ -162,6 +177,7 @@ class BaseCollector:
             if c not in out.columns:
                 out[c] = None
         out = out[LIST_COLUMNS].drop_duplicates(subset=['code'], keep='first')
+        market = _check_path_name(market, 'market')      # 【r2 复核】market 拼进 reference 路径，同 write_kline
         res = ds.validate_list(out)
         res.kind = 'list_write'
         if not self._gate(res, f'write_list({market})'):
@@ -180,6 +196,7 @@ class BaseCollector:
     def write_adj(self, market: str, df: pd.DataFrame, mode: str = 'merge') -> ValidationResult:
         """复权因子（code,date,adj_factor）。date 接受 YYYYMMDD / 带横线 / 读回的浮点尾，先规范化再校验。
         mode='merge' 与存量按 (code,date) 合并、新数据优先；'overwrite' 整文件覆盖。"""
+        market = _check_path_name(market, 'market')          # 【r2 复核】market 拼进 reference 路径，同 write_kline
         res = ValidationResult('adj_write')
         missing = [c for c in ADJ_COLUMNS if c not in (df.columns if df is not None else [])]
         if missing:
@@ -214,6 +231,7 @@ class BaseCollector:
     def write_calendar(self, market: str, df: pd.DataFrame, mode: str = 'merge') -> ValidationResult:
         """交易日历（exchange,cal_date,is_open,pretrade_date）。日期接受 YYYYMMDD / 带横线，先规范化再校验；
         多交易所各占一行；exchange 升序、cal_date 倒序（同存量）。"""
+        market = _check_path_name(market, 'market')          # 【r2 复核】market 拼进 reference 路径，同 write_kline
         res = ValidationResult('calendar_write')
         missing = [c for c in CALENDAR_COLUMNS if c not in (df.columns if df is not None else [])]
         if missing:
@@ -267,6 +285,9 @@ class BaseCollector:
             raise ValueError(f'write_kline 仅支持 1d / 1m，收到 {freq!r}')
         if bar_label not in ('start', 'end'):
             raise ValueError("bar_label 只能是 'start' 或 'end'")
+        # 【2026-12-20 全面测试】market/code 会拼进落盘路径：带 ../ 或 / 时原来直接 FileNotFoundError 整批炸掉，
+        # 目录存在时还能写到市场目录之外。只放行字母/数字/._-（覆盖 A 股 .SH/.SZ、US .BRK.B、crypto USDT 后缀）。
+        market = _check_path_name(market, 'market')      # r2：连 '..' 一并拒绝（字符集能过、目录会抬一层）
         res = ValidationResult('kline_write')
         if df is None or len(df) == 0:
             res.err('K线为空')
@@ -280,6 +301,12 @@ class BaseCollector:
 
         work = df[KLINE_COLUMNS].copy()
         work['code'] = work['code'].astype(str).str.strip()
+        bad_code = ~work['code'].str.match(r'^[\w.\-]+$', na=False)
+        if bad_code.any():
+            res.err(f'code 含非法字符 {int(bad_code.sum())} 行（示例 {work.loc[bad_code, "code"].iloc[0]!r}）：'
+                    f'只能是字母/数字/._-，整批不写')
+            self._gate(res, f'write_kline({market},{freq})')
+            return res
 
         # 1) 单位：canonical(或 source_unit) → 目标文件口径
         work, notes = ds.normalize_kline_units(work, market, freq, source=source_unit)

@@ -74,7 +74,13 @@ def _guard_tasks():
     # ② 必填参数校验
     req = _RUN_REQUIRED.get(p)
     if req:
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        # 【2026-12-20 全面测试 r2】数组/字符串/数字等非对象 JSON：原来 data.get → AttributeError 500（实测），应为 400
+        # （空 body / 非 JSON 仍是 None → 走下面的「缺少必填参数」400，语义不变）
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return jsonify({'error': '请求体须为 JSON 对象'}), 400
         if '__any__' in req:
             if not any(data.get(k) for k in ('market', 'freq', 'year', 'force')):
                 return jsonify({'error': '全市场全频率重建开销大，请至少显式传 market/freq/year/force 之一'}), 400
@@ -3654,7 +3660,11 @@ def _cli_task(argv, cwd, label):
 def run_collector():
     """tushare 数据采集/修复。body: {action:'run'|'fix', start_date?, end_date?, auto?}"""
     from runtime.constant import BASE_DIR
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):                       # r2：非对象 JSON 不得 data.get → 500
+        return jsonify({'error': '请求体须为 JSON 对象'}), 400
     action = str(data.get('action', '') or '')
     if not action:
         return jsonify({'error': '缺少必填参数: action（run/fix/stop/count）'}), 400
@@ -3688,8 +3698,13 @@ def run_collector():
     argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'collector', action,
             '--vendor=tushare', f'--project_path={BASE_DIR}']
     for k in ('start_date', 'end_date'):
-        if data.get(k):
-            argv.append(f'{k}={data[k]}')
+        v = data.get(k)
+        if v is None or v == '':
+            continue
+        # 【2026-12-20 全面测试】日期原样拼进 argv、无校验（列表/路径/超长串都能进来）→ 只收 YYYYMMDD
+        if not (isinstance(v, str) and re.fullmatch(r'[0-9]{8}', v)):
+            return jsonify({'error': f'invalid {k}（须为 YYYYMMDD）'}), 400
+        argv.append(f'{k}={v}')
     if data.get('auto'):
         argv.append('auto=true')
     task_id = _cli_task(argv, BASE_DIR, f'collector:{action}')
@@ -3700,13 +3715,18 @@ def run_collector():
 def run_kline_cache():
     """K线缓存重建。body: {market?, freq?, year?, force?}（缺省=全市场全频率）。"""
     from runtime.constant import BASE_DIR
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):                       # r2：非对象 JSON 不得 data.get → 500，更不能被当成「空=全市场重建」
+        return jsonify({'error': '请求体须为 JSON 对象'}), 400
     argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'kline', 'cache',
             f'--project_path={BASE_DIR}']
     for k in ('market', 'freq', 'year'):
         if data.get(k):
             v = str(data[k])
-            if not re.match(r'^[\w,]+$', v):
+            # r2：\w 含 Unicode 字母，中文市场名能进 argv（要等子进程才报未知市场）→ 只收 ASCII
+            if not re.match(r'^[A-Za-z0-9_,]+$', v):
                 return jsonify({'error': f'invalid {k}'}), 400
             argv.append(f'{k}={v}')
     if data.get('force'):
