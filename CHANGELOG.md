@@ -11,6 +11,17 @@
 
 ---
 
+## fulltest-m6 — 2026-12-20（快照于 `versions/fulltest-m6-20261220/`）
+
+全面测试（finhack-m6 班，由代码负责会话自测；测试分支 `test/20261220-fulltest-m6-coder`，未合并）找到并修复三条确定性缺陷。
+对赌 `tests/test_fulltest_m6_coder_20261220.py` 29 例：未修 16 failed / 13 passed → 修后连同相关 12 个测试文件 148 passed。
+
+- **parquet 下推的代码集合归一**（`finhack/library/parquet_filter.py`、`finhack/library/data.py`）：`build_kline_filter` 收到 ndarray / Index / Series 形式的代码集合时抛普通 `ValueError`，调用点只接 `KlinePushdownError`，于是被当成「年份文件读不出来」（默认策略报误导性错误，宽松策略静默返回空）；裸字符串被拆成一组单字符。属 12-20 下推（backtest-slow-paths）引入的回归。**判定规则**：同一份年份文件，codes 用 list / tuple / ndarray / Index / Series / 生成器读出的帧必须逐位相同。
+- **撮合行情价必须是有限正数**（`finhack/trader/backtest/engine/trade_center.py::try_match_orders_sync`）：原来只查 `<= 0`，NaN / inf 能通过并以该价格成交，账户现金被写成 NaN；None 直接 TypeError。**判定规则**：`close` 为 NaN / inf / None / ≤ 0 时订单继续挂着、不产生成交、账户不变。
+- **复权整表版保持价格列 dtype**（`finhack/library/data.py::_apply_adjustment_fast`）：float32 输入被提升成 float64，与逐标的版不等价。**判定规则**：≥30 只走整表版、<30 只走逐标的版，两版的帧必须逐位相同、dtype 相同。
+
+只登记未修：因子表同码同日重复时两版复权结果不同（规格未定）；预加载配置的浮点写法 / 命令行空值覆盖 / 无上限；pyarrow 23.0.1 把 ms / us 带时区 time 列读回 naive（生产文件是 ns，不受影响）。
+
 ## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
 
 用户批准按 `artifacts/backtest-performance-optimization-plan.md`（tasks/08-11月04日-18-42）的 A→C→B 落地；
