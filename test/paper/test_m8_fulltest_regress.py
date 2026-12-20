@@ -347,9 +347,13 @@ def _():
 @case('e2e 测试源码不再硬编码生产项目路径 / 线上代码目录')
 def _():
     bad = ["'/mnt/ssd2/finhack-dev/demo_project'", "sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')"]
-    txt = ''.join(open(os.path.join(HERE, f), encoding='utf-8').read()
+    def _code_only(path):
+        # 只查代码行：注释里引用「原来的硬编码写法」不算命中（否则修复注释自身触发假阳性）
+        return '\n'.join(ln for ln in open(path, encoding='utf-8').read().splitlines()
+                         if not ln.lstrip().startswith('#'))
+    txt = ''.join(_code_only(os.path.join(HERE, f))
                   for f in ('test_paper_ledger.py', 'test_paper_reconcile.py',
-                       'test_paper_matching.py', 'test_paper_calibration.py'))
+                           'test_paper_matching.py', 'test_paper_calibration.py'))
     hits = [b for b in bad if b in txt]
     return not hits, str(hits)
 
