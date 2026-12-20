@@ -348,7 +348,8 @@ def _():
 def _():
     bad = ["'/mnt/ssd2/finhack-dev/demo_project'", "sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')"]
     txt = ''.join(open(os.path.join(HERE, f), encoding='utf-8').read()
-                  for f in ('test_paper_ledger.py', 'test_paper_reconcile.py'))
+                  for f in ('test_paper_ledger.py', 'test_paper_reconcile.py',
+                       'test_paper_matching.py', 'test_paper_calibration.py'))
     hits = [b for b in bad if b in txt]
     return not hits, str(hits)
 

@@ -21,12 +21,18 @@
   cd /mnt/ssd2/finhack-dev && \
   /root/anaconda3/envs/finhack-dev/bin/python test/paper/test_paper_matching.py
 """
+import os
 import sys
 from datetime import date, datetime
 
-sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')
-# trade_center 传递依赖 runtime.constant（Core 预热产物，随项目缓存存在）
-sys.path.insert(0, '/mnt/ssd2/finhack-dev/demo_project/data/cache')
+# 【fulltest 2026-12-20 D-T1 补齐】原为 sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')（线上部署目录）：
+# 在本文件所在的任何副本/worktree 里跑，import 到的都是线上代码而非被测副本——对 worktree 的
+# slippage.py 做变异对本测试无效（M3「漏检」的真因）。改为按 __file__ 推导被测仓库根。
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+# trade_center 传递依赖 runtime.constant（Core 预热产物，随项目缓存存在）：
+# 原硬编码生产项目缓存目录，改为必须由 FINHACK_TEST_RUNTIME_CACHE 显式给出（只读导入），未给出则不插入。
+if os.environ.get('FINHACK_TEST_RUNTIME_CACHE'):
+    sys.path.insert(0, os.environ['FINHACK_TEST_RUNTIME_CACHE'])
 
 from finhack.trader.unitrader.channels import PaperChannel  # noqa: E402
 from finhack.trader.unitrader.paper_ledger import PaperLedger  # noqa: E402

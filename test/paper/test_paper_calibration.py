@@ -14,7 +14,9 @@ import sys
 import tempfile
 from datetime import date
 
-sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')
+# 【fulltest 2026-12-20 D-T1 补齐】原为 sys.path.insert(0, '/mnt/ssd2/finhack-dev/finhack')（线上部署目录）：
+# 在副本/worktree 里跑测的是线上代码而非被测副本。改为按 __file__ 推导被测仓库根。
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from finhack.trader.unitrader.channels import PaperChannel  # noqa: E402
 from finhack.trader.unitrader.paper_ledger import PaperLedger  # noqa: E402
