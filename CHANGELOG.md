@@ -1938,3 +1938,36 @@ A 股默认扣费（top10_us gap −0.94bp、factorrt_us_1m −0.97bp）。
 - rqalpha / veighna / nautilus / lean / freqtrade 宿主未做费率同源。
 - 给 conda finhack 环境装了 pytest（`pip install --user`）；该环境用户站点的 zarr 注册了一个起不来的 pytest 插件，
   跑测试要 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`。
+
+## hk-stamp-host-parity — 2026-12-20（用户裁决第四批；快照于 `versions/hk-stamp-host-parity-20261220/`）
+
+用户裁决（12-20 晚）：① hk 规则表 v2000 基线回改 0.0013，引擎 versioned 模式改「只读规则表」；② factorrsius_us_1d
+零成交立项归因（允许用当前因子引擎重算 us_stock 2026 因子后复跑；探针改「只取回测当日之前的因子末值」并重锚）；
+③ 费率同源扩到 rqalpha / veighna / nautilus（lean / freqtrade 另开一轮）。cn_stock 的 versioned 印花税硬编码不动。
+
+**改了什么:**
+- A1（`a210c02`）：`hk_trading_rules_versions.py` v2000 基线 `stamp_tax_sell` 0.001 → 0.0013（原值把 2021-08-01
+  下调后的税率当成了基线，2021-08-01 之前的港股回测少收 0.03 个百分点的印花税）；注释对齐。
+- A2（`a210c02`）：`TradeCenter._calculate_tax` 的 versioned 港股分支改为 `_hk_versioned_stamp_rate`——只读 adapter
+  规则表 `COMMISSION_VERSIONS['stock']`，按日期缓存；查不到（早于首个版本 / 表被改坏 / 缺键）回退
+  `settings.close_tax`，不抛异常。引擎内第二份硬编码时间表删除；A 股分支保留硬编码。
+- C+（`d54b305`）：`library/market_context.py` 新增纯函数 `split_trade_fee` / `calculate_trade_fee`（与
+  `TradeCenter._calculate_commission + _calculate_tax` 逐位同口径）。rqalpha：`_fee_schedule` 取
+  `resolve_market_fees` 市场默认，运行期把 mod 注册的股票 `TransactionCostDecider` 换成按费率表逐笔算的 decider；
+  veighna：引擎 rates 置 0，宿主影子账本 `_trade_fee` 逐笔扣费并回填成交表；nautilus：零费
+  `MakerTakerFeeModel(0, 0)` 换成 `FeeModel` 子类（按计价币精度取整）。
+- B（非本仓）：`demo_project/strategies/us_stock/factor_rsi_us_probe.py` 改严格 T-1（只取回测当日之前的因子末值）；
+  us_stock 2026 指标用 `FINHACK_FACTOR_FORCE=1` 强制重算（提交时仍在后台跑，收尾见会话归因报告）。
+
+**判定规则（验证）:**
+- `tests/test_fee_consistency.py`：港股印花税历史税率 5 例（2021-07-31 → 0.0013、2021-08-01 → 0.001）+
+  单一真源对赌（改规则表基线引擎跟随）修前红、修后绿；versioned 税额回归锁与默认模式对照不变。
+- `tests/test_fee_parity_hosts.py`：新增 6 组（纯函数 == 内置引擎 4 市场 × 5 金额 × 买卖；三宿主费率表同源与
+  CLI 优先；rqalpha decider / veighna `_trade_fee` / nautilus 费用模型逐笔 == 内置引擎）。基线 `e96d59b` 上 46 红；
+  修后 finhack 环境 125 passed / 2 skipped、finhack-dev 环境 45 passed。
+- 默认配置零漂移：全量 pytest 1768 passed / 28 skipped（a210c02）；hk 探针 factor_rt_hk +98.62 HKD、us
+  factor_rt_us +4.24 USD、ma_cross -4.1320% / -41320.32 不变；端到端 A/B（cn_stock ma_cross 2024-03-01~06-30）
+  rqalpha 逐字相同（-1.0918% / 989082.47）；veighna 1.0467% → 0.8096%、nautilus -0.7463% → -0.9594% 为预期变更
+  （修前零费）。`verify.sh full` 仅 v19b 两红：加密行情数据漂移（建仓价 52846 → 54484），基线 `e96d59b` 逐字相同，
+  与本批无关，锚点待数据定案后重锚。
+- 回滚：`cp versions/hk-stamp-host-parity-20261220/*.before 回原位`（见该目录 README）。

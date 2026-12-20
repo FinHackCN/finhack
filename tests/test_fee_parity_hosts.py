@@ -122,3 +122,99 @@ def test_cn_stock_host_fee_dictionaries_are_unchanged():
                 _native_fee('cn_stock', amount, is_buy), rel=1e-12, abs=1e-9)
             assert _zp_fee(_host_args('cn_stock'), amount, is_buy) == pytest.approx(
                 _native_fee('cn_stock', amount, is_buy), rel=1e-12, abs=1e-9)
+
+
+# ============================================================ rqalpha / veighna / nautilus 宿主费率同源
+#   2026-12-20 用户裁决「六个宿主全做」：逐笔费用 == 内置引擎 TradeCenter 佣金 + 税费（含监管费）。
+#   rqalpha / veighna 跑在 finhack 环境（py3.12），nautilus 跑在 finhack-dev 环境——各自 importorskip。
+_FH_MARKETS = ['cn_stock', 'hk_stock', 'us_stock', 'global_cryptospot']
+
+
+def _trader_class(module):
+    return next(v for k, v in vars(module).items() if isinstance(v, type) and k.endswith('Trader'))
+
+
+@pytest.mark.parametrize('market', _FH_MARKETS)
+@pytest.mark.parametrize('amount', AMOUNTS)
+@pytest.mark.parametrize('is_buy', [True, False])
+def test_split_trade_fee_equals_native_engine(market, amount, is_buy):
+    """纯函数 split_trade_fee（三宿主共用）== 内置引擎逐笔费用"""
+    from finhack.library.market_context import resolve_market_fees, split_trade_fee
+    assert sum(split_trade_fee(amount, is_buy, resolve_market_fees(market))) == pytest.approx(
+        _native_fee(market, amount, is_buy), rel=1e-12, abs=1e-9)
+
+
+@pytest.mark.parametrize('market', _FH_MARKETS)
+def test_rqalpha_veighna_nautilus_fee_schedule_follows_market_defaults(market):
+    """三宿主的费率表与内置引擎 _apply_market_defaults 同源（含监管费键）；CLI 显式仍最高优先"""
+    from finhack.library.market_context import resolve_market_fees
+    import finhack.trader.rqalpha.rqalpha_trader as rq_rt
+    import finhack.trader.veighna.veighna_trader as vn_rt
+    import finhack.trader.nautilus.nautilus_trader as nt_rt
+    eff = resolve_market_fees(market)
+    for mod in (rq_rt, vn_rt, nt_rt):
+        schedule = _trader_class(mod)(_host_args(market))._fee_schedule()
+        assert set(schedule) >= {'open_commission', 'close_commission', 'close_tax', 'min_commission'}
+        for k, v in schedule.items():
+            assert v == pytest.approx(eff[k]), (mod.__name__, k)
+        # CLI 显式 0 / 负不会被市场默认覆盖
+        cli = _host_args(market, _cmdline_args={'open_commission': 0.0, 'min_commission': 7.5})
+        s2 = _trader_class(mod)(cli)._fee_schedule()
+        assert s2['open_commission'] == 0.0 and s2['min_commission'] == 7.5
+
+
+def test_rqalpha_stock_decider_equals_native_engine():
+    pytest.importorskip('rqalpha')
+    from rqalpha.const import SIDE
+    from rqalpha.interface import TransactionCostArgs
+    import finhack.trader.rqalpha.rqalpha_trader as rt
+    from finhack.library.market_context import resolve_market_fees
+    for market in ('cn_stock', 'hk_stock', 'us_stock'):
+        dec = rt._make_fh_stock_decider(resolve_market_fees(market))
+        for amount in AMOUNTS:
+            for is_buy in (True, False):
+                cost = dec.calc(TransactionCostArgs(instrument=None, price=amount, quantity=1,
+                                                    side=SIDE.BUY if is_buy else SIDE.SELL,
+                                                    position_effect=None))
+                assert float(cost.total) == pytest.approx(_native_fee(market, amount, is_buy), rel=1e-12, abs=1e-9), (market, amount, is_buy)
+    # 修前行为对照：倍数制 decider 买卖同一佣金率、无监管费——hk 卖出少收监管费
+    assert _native_fee('hk_stock', 60000.0, False) > 60000.0 * 0.001 * 2   # 佣金 + 印花税 + 监管费 > 两边千一
+
+
+def test_veighna_host_trade_fee_equals_native_engine():
+    pytest.importorskip('vnpy')
+    from vnpy.trader.constant import Direction
+    import finhack.trader.veighna.host as vh
+    from finhack.library.market_context import resolve_market_fees
+    self = types.SimpleNamespace()
+    for market in ('cn_stock', 'hk_stock', 'us_stock'):
+        self._fh_fees = resolve_market_fees(market)
+        for amount in AMOUNTS:
+            for is_buy in (True, False):
+                t = types.SimpleNamespace(price=amount, volume=1.0,
+                                          direction=Direction.LONG if is_buy else Direction.SHORT)
+                assert sum(vh.VeighnaHost._trade_fee(self, t)) == pytest.approx(
+                    _native_fee(market, amount, is_buy), rel=1e-12, abs=1e-9), (market, amount, is_buy)
+    # 未注入费率（旧调用方）→ 0；修前宿主成交表佣金恒 0
+    self._fh_fees = None
+    assert vh.VeighnaHost._trade_fee(self, t) == (0.0, 0.0)
+
+
+def test_nautilus_fee_model_equals_native_engine():
+    pytest.importorskip('nautilus_trader')
+    from nautilus_trader.model import Currency, OrderSide
+    import finhack.trader.nautilus.nautilus_trader as nt
+    from finhack.library.market_context import resolve_market_fees
+    for market, ccy in (('cn_stock', 'CNY'), ('hk_stock', 'HKD'), ('us_stock', 'USD')):
+        model = nt._make_fh_fee_model(resolve_market_fees(market))
+        inst = types.SimpleNamespace(quote_currency=Currency.from_str(ccy))
+        for amount in AMOUNTS:
+            for is_buy in (True, False):
+                order = types.SimpleNamespace(side=OrderSide.BUY if is_buy else OrderSide.SELL)
+                money = model.get_commission(order, 100, amount / 100.0, inst)
+                got = float(money.as_decimal()) if hasattr(money, 'as_decimal') else float(str(money).split()[0])
+                # Money 按计价币精度取整（半分钱）；修前是零费模型
+                assert got == pytest.approx(_native_fee(market, amount, is_buy), abs=0.0051), (market, amount, is_buy)
+    zero = nt._make_fh_fee_model({'open_commission': 0.0, 'close_commission': 0.0, 'close_tax': 0.0, 'min_commission': 0.0})
+    assert float(zero.get_commission(types.SimpleNamespace(side=OrderSide.SELL), 1, 100.0,
+                                     types.SimpleNamespace(quote_currency=Currency.from_str('USD'))).as_decimal()) == 0.0

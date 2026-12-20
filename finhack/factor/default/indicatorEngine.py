@@ -112,8 +112,14 @@ class indicatorEngine():
         ② 因子库无数据（1m 按需 / 未入库市场）→ get_klines 直读 K线并现场构造
            vwap/returns，cn 系 1d 手/千元口径统一换算为 股/元——所有指标模块
            拿到的 amount/volume/vwap 跨市场自洽，模块内无需再关心单位。
-        ③ 【F12 2026-12-20】因子库只覆盖窗口后半段（上一年没入库）→ 窗口前段用 K 线补预热（见 _leading_kline_fill）。"""
+        ③ 【F12 2026-12-20】因子库只覆盖窗口后半段（上一年没入库）→ 窗口前段用 K 线补预热（见 _leading_kline_fill）。
+        ④ 【F12b 2026-12-20 晚】补出来的预热段必须和因子库段**拼成一帧**再交出去：消费端对每个 yield 的帧
+           独立算指标，F12 首版把补段、库段分成两帧先后 yield → 2025 段单独算一份、2026 段又单独算一份
+           （开头 89 根仍 NaN，且后者落盘覆盖前者）。实测：us_stock 全市场强制重算后 AAPL RSI_0 的
+           2026-01~04 仍 81/81 NaN。补段不存在时保持逐帧流式（1m 按需 / 大库不分年合并，内存不变）。"""
         first = None
+        lead = None
+        lib_chunks = []
         for df in factorManager.loadFactorsAuto(matrix_list=load_fields, vector_list=[],
                                                 code_list=code_list, market=market, freq=freq,
                                                 start_date=start_date, end_date=end_date):
@@ -122,10 +128,18 @@ class indicatorEngine():
             if first is None:
                 first = df
                 lead = indicatorEngine._leading_kline_fill(df, load_fields, market, freq, start_date)
-                if lead is not None:
-                    yield lead
+            if lead is not None:
+                lib_chunks.append(df)
+                continue
             yield df
         if first is not None:
+            if lead is not None:
+                import pandas as _pd
+                combined = _pd.concat([lead] + lib_chunks)
+                if isinstance(combined.index, _pd.MultiIndex):
+                    combined = combined[~combined.index.duplicated(keep='last')]   # 同一 (time, code) 以因子库为准
+                    combined = combined.sort_index()
+                yield combined
             return
         # 回退：get_klines 直读（1m 按需主路径；出口时区已归一）
         from finhack.library.data import get_data_interface

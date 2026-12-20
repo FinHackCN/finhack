@@ -64,10 +64,12 @@ else
   grep -q "\[VERIFY-v19-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19 强平未清零"; FAIL=1; }
   grep -q "\[VERIFY-v19-residual\] OK total=39504.80" "$LOGDIR/all.out" || { echo "v19 强平残值漂移（权益口径）"; FAIL=1; }
   grep -q "\[VERIFY-v19-trades\] OK entry=35手@5577 → 强平 2026-03-24@5119" "$LOGDIR/all.out" || { echo "v19 强平成交不可见/价格漂移"; FAIL=1; }
-  # v19b crypto 空头强平（缺口#1 另一半）：02-28 强平@61000（强平价 57866=entry×1.095 价格模型）
+  # v19b crypto 空头强平（缺口#1 另一半）：02-28 强平@62487.9。
+  # 【2026-12-20 重锚，用户裁决】加密行情数据更新后建仓价 52846→54484、残值 53710.13→55927.52、强平收盘价 61000.0→62487.9；
+  # 在 e96d59b（本批改动之前）的临时 worktree 上同一探针逐字相同——是数据变了，不是代码引入。
   grep -q "\[VERIFY-v19b-liquidated\] OK" "$LOGDIR/all.out" || { echo "v19b 空头强平未清零"; FAIL=1; }
-  grep -q "\[VERIFY-v19b-residual\] OK total=53710.13" "$LOGDIR/all.out" || { echo "v19b 空头强平残值漂移"; FAIL=1; }
-  grep -q "\[VERIFY-v19b-trades\] OK entry=5.674@52846 → 强平 2024-02-28@61000.0" "$LOGDIR/all.out" || { echo "v19b 强平成交不可见/价格漂移"; FAIL=1; }
+  grep -q "\[VERIFY-v19b-residual\] OK total=55927.52" "$LOGDIR/all.out" || { echo "v19b 空头强平残值漂移"; FAIL=1; }
+  grep -q "\[VERIFY-v19b-trades\] OK entry=5.5034@54484 → 强平 2024-02-28@62487.9" "$LOGDIR/all.out" || { echo "v19b 强平成交不可见/价格漂移"; FAIL=1; }
   # v20 科创板 200 股起买（comprehensive 语义定案实现）：100 拒/200/250 成/450 无截整
   grep -q "\[VERIFY-v20-final\] OK pos_vol=450.0" "$LOGDIR/all.out" || { echo "v20 科创板起买/递增失效"; FAIL=1; }
   grep -q "\[VERIFY-v20-reject100\] OK" "$LOGDIR/all.out" || { echo "v20 科创板 100 股未拒"; FAIL=1; }

@@ -214,6 +214,19 @@ class VeighnaHost:
     # 影子账本：同步策略视角（native 同步撮合语义）
     # ================================================================
 
+    def _trade_fee(self, t) -> tuple:
+        """一笔 veighna 成交按 finhack 费率表算 (佣金, 税费)（market_context.split_trade_fee，与内置引擎同源）。
+
+        【2026-12-20 用户裁决「六个宿主费率同源」】veighna 的 rates 只是「成交额×单一费率」，表达不了
+        最低佣金 / 卖出印花税 / 监管费——引擎侧置 0，由影子账本逐笔扣。未注入费率（旧调用方）→ (0, 0)。
+        """
+        fees = getattr(self, '_fh_fees', None) or {}
+        if not fees:
+            return 0.0, 0.0
+        from vnpy.trader.constant import Direction
+        from finhack.library.market_context import split_trade_fee
+        return split_trade_fee(float(t.price) * float(t.volume), t.direction != Direction.SHORT, fees)
+
     def _sync_shadow(self):
         """每 bar 开头：与引擎已结算状态对账 + 叠加在途挂单。
 
@@ -227,6 +240,7 @@ class VeighnaHost:
         for t in (getattr(self._engine, 'trades', None) or {}).values():
             v = float(t.price) * float(t.volume)
             cash += v if t.direction == Direction.SHORT else -v
+            cash -= sum(self._trade_fee(t))   # 逐笔费用（佣金含最低 + 税 + 监管费），与 native 现金流同口径
         pos = {vt: int(p) for vt, p in
                (getattr(self._bridge, 'pos_data', None) or {}).items()
                if int(p or 0) != 0}
@@ -496,7 +510,8 @@ class VeighnaHost:
             'symbol': from_vt_symbol(t.vt_symbol),
             'side': str(getattr(getattr(t, 'direction', None), 'value', '')),
             'price': float(t.price), 'volume': float(t.volume),
-            'commission': 0.0, 'tax': 0.0, 'ts': str(t.datetime),
+            'commission': round(self._trade_fee(t)[0], 6), 'tax': round(self._trade_fee(t)[1], 6),
+            'ts': str(t.datetime),
         } for t in trades]
         r.trades_df = pd.DataFrame(trows)
         # equity：前置初始资金行
