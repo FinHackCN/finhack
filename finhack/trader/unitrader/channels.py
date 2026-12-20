@@ -987,7 +987,13 @@ class UnitraderHTTPChannel(ExecutionChannel):
                                 json={'adapter_id': self.adapter_id,
                                       'order_id': order_id},
                                 timeout=self.timeout)
-        payload = _json_object(r)
+        # 【合并整理修正】撤单响应不是合法 JSON（网关错误页等）= 撤单未获确认：返回 False（m10 的修复，执行器据此记
+        # CANCEL_FAILED）；m9 的 _json_object 对此抛 ChannelProtocolError——这里两种修复都保留：解析用 m9 的助手，
+        # 非 JSON 的结局按 m10。
+        try:
+            payload = _json_object(r)
+        except ChannelProtocolError:
+            return False
         return bool(payload.get('success')) if isinstance(payload, dict) else False
 
     def get_order_status(self, order_id: str) -> Dict[str, Any]:
