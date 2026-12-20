@@ -11,6 +11,8 @@
 """
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import os
 
 import pandas as pd
 import pytest
@@ -167,3 +169,136 @@ def test_d4_minute_prices_accepts_time_string():
             dc.get_minute_prices(['000001.SZ'], 'cn_stock', '1m', 'not-a-time')
     finally:
         dc.close()
+
+
+# ---------------------------------------------------------------- D5 / D6 / D7（2026-12-21 用户裁决：修）
+def _klines(di, **over):
+    """get_klines 的默认入参 = 一只正常标的、2024-01-01 ~ 01-05、不走缓存；按需覆盖。"""
+    kw = dict(codes=['000001.SZ'], market='cn_stock', freq='1d',
+              start_date='2024-01-01', end_date='2024-01-05', adj_type='none', use_cache=False)
+    kw.update(over)
+    return di.get_klines(**kw)
+
+
+def _write_leak_csv(tmp_path):
+    """在数据目录之外（项目根下的 outside/）放一个 8 列 K 线格式的 .csv，模拟被穿越读取的文件。"""
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    rows = [f'2024-01-0{d} 00:00:00,LEAK,1.0,1.0,1.0,1.0,100,100' for d in (2, 3)]
+    p = outside / 'leak.csv'
+    p.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+    return p
+
+
+def test_d5_codes_with_path_traversal_are_rejected(tmp_path):
+    """codes 会原样拼进 codebased/<market>/<freq>/<年>/<code>.csv：带 '/' 或 '..' 的代码必须被拒绝——
+    修复前把数据目录之外的 leak.csv 当行情读了出来（2 行，code 列就是那串穿越路径）。"""
+    di = _di(tmp_path)
+    leak = _write_leak_csv(tmp_path)
+    year_dir = tmp_path / 'data' / 'market' / 'kline' / 'codebased' / 'cn_stock' / '1d' / '2024'
+    code = os.path.relpath(str(leak), str(year_dir))[:-4]          # ../../../../../../outside/leak
+    assert code.startswith('../') and 'outside/leak' in code
+    assert leak.exists()                                           # 被读的文件确实在数据目录之外
+    for bad in (code, '../leak', '..', 'a/b', 'a\\b', '/etc/passwd', ''):
+        with pytest.raises(ValueError):
+            _klines(di, codes=[bad])
+    with pytest.raises(ValueError):
+        _klines(di, codes=None)
+    with pytest.raises(TypeError):
+        _klines(di, codes=[123])
+    with pytest.raises(ValueError):                      # codes=None 与 get_klines 同口径（空入参 = ValueError）
+        di.get_quotes(None, 'cn_stock', '1d', datetime(2024, 1, 3))
+    # 正常代码照常可读
+    _write_daily_csv(tmp_path, 'hms')
+    assert len(_klines(di)) == 3
+
+
+@pytest.mark.parametrize('bad', ['../cn_stock', 'cn_stock/1d', '..', None, 123, ''])
+def test_d5_market_and_freq_are_validated_everywhere(tmp_path, bad):
+    """market / freq 同样拼进路径（codebased/<market>/<freq>/…、reference/<market>/…）：
+    五个入口都必须清晰报错，不能静默返回空表（原来 None / 123 被吞成空表，'../x' 落到别的目录）。"""
+    di = _di(tmp_path)
+    _write_daily_csv(tmp_path, 'hms')
+    with pytest.raises((ValueError, TypeError)):
+        _klines(di, market=bad)
+    with pytest.raises((ValueError, TypeError)):
+        _klines(di, freq=bad)
+    with pytest.raises((ValueError, TypeError)):
+        di.get_quotes(['000001.SZ'], bad, '1d', datetime(2024, 1, 3))
+    with pytest.raises((ValueError, TypeError)):
+        di.get_quotes(['000001.SZ'], 'cn_stock', bad, datetime(2024, 1, 3))
+    with pytest.raises((ValueError, TypeError)):
+        di.get_stock_list(market=bad, use_cache=False)
+    with pytest.raises((ValueError, TypeError)):
+        di.get_trading_calendar(bad, use_cache=False)
+    with pytest.raises((ValueError, TypeError)):
+        di.get_adj_factors(market=bad, use_cache=False)
+
+
+@pytest.mark.parametrize('over', [
+    dict(start_date=''), dict(start_date='abc'), dict(start_date='2024-13-45'),
+    dict(end_date=''), dict(end_date='abc'), dict(end_date='2024-02-30'),
+    dict(start_date=True), dict(start_date=2024), dict(start_date=12345),
+])
+def test_d6_bad_arguments_raise_instead_of_empty_frame(tmp_path, over):
+    """入参错了要清晰报错。修复前字符串这几例在 get_klines 的 try 里抛出、被兜底 except 吞成空 DataFrame
+    （入口扫描的 SWALLOWED），调用方分不清「没数据」和「入参错了」。"""
+    di = _di(tmp_path)
+    _write_daily_csv(tmp_path, 'hms')
+    with pytest.raises((ValueError, TypeError)):
+        _klines(di, **over)
+
+
+def test_d6_get_quotes_bad_freq_raises(tmp_path):
+    """get_quotes 自己也有兜底 except：freq=None 修复前被吞成空表；校验必须放在它的 try 之外。"""
+    di = _di(tmp_path)
+    _write_daily_csv(tmp_path, 'hms')
+    with pytest.raises((ValueError, TypeError)):
+        di.get_quotes(['000001.SZ'], 'cn_stock', None, datetime(2024, 1, 3))
+
+
+@pytest.mark.parametrize('start,end', [
+    ('2024-01-02', '2024-01-03'),      # 基线写法
+    ('20240102', '20240103'),          # 紧凑
+    ('2024-1-2', '2024-1-3'),          # 非零填充：修复前 8 个字符被当紧凑串切坏，吞成空表
+    (20240102, 20240103),              # int YYYYMMDD：修复前 len(int) 直接 TypeError
+])
+def test_d6_common_date_forms_all_load(tmp_path, start, end):
+    """认得出的日期写法都要照常出数据（与交易日历 D2/D3 同口径），不是只会报错。"""
+    di = _di(tmp_path)
+    _write_daily_csv(tmp_path, 'hms')
+    df = _klines(di, start_date=start, end_date=end)
+    assert [str(t)[:10] for t in df.index.get_level_values('time')] == ['2024-01-02', '2024-01-03']
+
+
+def _write_adj_csv(tmp_path):
+    d = tmp_path / 'data' / 'market' / 'reference' / 'cn_stock'
+    d.mkdir(parents=True)
+    rows = ['code,date,factor'] + [f'000001.SZ,{day},1.0' for day in (20240102, 20240103, 20240104)]
+    (d / 'cn_stock_adj.csv').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+
+
+@pytest.mark.parametrize('start,end,expect', [
+    ('20240103', None, [20240103, 20240104]),
+    (20240103, None, [20240103, 20240104]),            # int 下界生效（原被当成 1970 年的纳秒，等于不过滤）
+    ('2024-1-3', None, [20240103, 20240104]),
+    ('2024-01-03 09:30:00', None, [20240103, 20240104]),
+    (None, 20240103, [20240102, 20240103]),            # 只给上界也要过滤（原来上界嵌在 if start_date 里，单独给不生效）
+    (20240102, 20240103, [20240102, 20240103]),
+])
+def test_d7_adj_factor_date_filters_apply(tmp_path, start, end, expect):
+    di = _di(tmp_path)
+    _write_adj_csv(tmp_path)
+    out = di.get_adj_factors(market='cn_stock', codes=None, start_date=start, end_date=end, use_cache=False)
+    assert out['date'].tolist() == expect
+
+
+@pytest.mark.parametrize('bad', [-1, 'abc', 2024, '2024013', True, '2024-13-45'])
+def test_d7_adj_factor_bad_date_raises_clearly(tmp_path, bad):
+    """认不出的日期必须清晰报错。修复前先警告、再退到「不过滤」——一个写错的日期静默返回全量因子。"""
+    di = _di(tmp_path)
+    _write_adj_csv(tmp_path)
+    with pytest.raises(ValueError):
+        di.get_adj_factors(market='cn_stock', start_date=bad, use_cache=False)
+    with pytest.raises(ValueError):
+        di.get_adj_factors(market='cn_stock', end_date=bad, use_cache=False)

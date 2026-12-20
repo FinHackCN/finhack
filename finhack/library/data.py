@@ -11,6 +11,7 @@ import sys
 import io
 import pickle
 import logging
+import re
 import threading
 import hashlib
 from abc import ABC, abstractmethod
@@ -104,6 +105,79 @@ def coerce_time(value, name='time'):
         except Exception as e:
             raise ValueError(f"{name} 应为可解析的时间字符串，收到 {value!r}") from e
     raise TypeError(f"{name} 应为 datetime，收到 {type(value).__name__}: {value!r}")
+
+
+_PATH_SEP_RE = re.compile(r'[/\\\x00]')
+
+
+def check_path_component(value, name):
+    """【全面测试 2026-12-20 D5】codes / market / freq 会被原样拼进数据文件路径
+    （codebased/<market>/<freq>/<年>/<code>.csv、reference/<market>/<market>_*.csv）：只接受不含路径分隔符、
+    不是 '.' / '..' 的非空字符串，其余清晰报错——此前 codes=['../../outside/leak'] 能把数据目录之外的
+    任意 .csv 当行情读出来。不设字符白名单：标的写法随市场变（000001.SZ / BTCUSDT / AAPL.SMART / au2612），
+    只拦「路径语义」。"""
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise TypeError(f"{name} 应为非空字符串，收到 {type(value).__name__}: {value!r}")
+    if not value.strip():
+        raise ValueError(f"{name} 不应是空字符串")
+    if value.strip() in ('.', '..') or _PATH_SEP_RE.search(value):
+        raise ValueError(f"{name} 含路径分隔符或 '..'（它会被拼进数据文件路径），收到 {value!r}")
+    return value
+
+
+def _norm_codes(codes):
+    """【全面测试 2026-12-20 D5/D6】codes 归一成 list[str]：单个字符串 → 一个元素；ndarray / Index / Series /
+    生成器 → 物化成 list；None、非字符串元素、含路径分隔符的代码清晰报错（此前在 get_klines 的 try 里
+    抛 TypeError 后被吞成空表）。空列表照旧放行（「空股票池」返回空表是合法语义）。"""
+    if isinstance(codes, str):
+        codes = [codes]
+    elif codes is None:
+        raise ValueError("codes 不应为空：传单个代码字符串或代码列表")
+    elif not hasattr(codes, '__iter__'):
+        raise TypeError(f"codes 应为代码字符串或代码列表，收到 {type(codes).__name__}: {codes!r}")
+    else:
+        codes = list(codes)
+    for c in codes:
+        check_path_component(c, 'codes 里的代码')
+    return codes
+
+
+def _norm_kline_date(value, name, day_time):
+    """【全面测试 2026-12-20 D6】get_klines 的 start_date / end_date 归一成 'YYYY-MM-DD HH:MM:SS'。
+    接受：datetime（含 Timestamp）、date、整数 YYYYMMDD、'YYYYMMDD' / 'YYYY-MM-DD' / 非零填充 '2024-1-5' /
+    带时间的字符串；紧凑串展开成带横杠（下游 csv 路径按 [5:7] 切月份，原实现把 '2024-1-2' 这种 8 个字符的
+    非零填充串当紧凑串切坏）；认不出（空串、'abc'、'2024-13-45'…）清晰报错——此前这些在 get_klines 的 try 里
+    抛出后被兜底 except 吞成空 DataFrame，调用方分不清「没数据」和「入参错了」。
+    day_time：入参只给日期时补的时刻——start 补 ' 00:00:00'，end 补 ' 23:59:59'（沿用原规则）。"""
+    if isinstance(value, datetime):                       # pd.Timestamp 是 datetime 的子类
+        return value.strftime('%Y-%m-%d %H:%M:%S')
+    if isinstance(value, date):
+        return value.strftime('%Y-%m-%d') + day_time
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} 应为 'YYYY-MM-DD' / 'YYYYMMDD' 或 datetime，收到 {value!r}")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            value = str(_to_yyyymmdd(value, name))        # 整数 YYYYMMDD → 'YYYYMMDD'
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{name} 应为 YYYYMMDD 的 8 位整数，收到 {value!r}") from e
+    if not isinstance(value, str):
+        raise TypeError(f"{name} 应为 'YYYY-MM-DD' / 'YYYYMMDD' 字符串或 datetime，收到 {type(value).__name__}: {value!r}")
+    s = value.strip()
+    if not s:
+        raise ValueError(f"{name} 不应是空字符串")
+    if len(s) == 8 and s.isdigit():                       # 紧凑 YYYYMMDD（'2024-1-2' 也是 8 个字符，不走这支）
+        s = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    try:
+        ts = pd.to_datetime(s)
+    except Exception as e:
+        raise ValueError(f"{name} 认不出：{value!r}（应为 'YYYY-MM-DD' / 'YYYYMMDD' 或带时间的字符串）") from e
+    if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
+        raise ValueError(f"{name} 认不出：{value!r}")
+    if re.search(r'\d{1,2}:\d{2}', s):                     # 入参自带时刻 → 保留时刻
+        return ts.strftime('%Y-%m-%d %H:%M:%S')
+    return ts.strftime('%Y-%m-%d') + day_time
+
+
 from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 
 
@@ -534,43 +608,28 @@ class DataInterface:
             DataFrame: K线数据，索引为MultiIndex(datetime, code)
         """
         # 参数标准化
-        if isinstance(codes, str):
-            codes = [codes]
-        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
-            # 【全面测试 2026-12-20】ndarray / Index / Series / 生成器一律先物化成 list（本函数的约定就是 list）：
-            # 下游既有按真值判断的地方、也有多次迭代的地方（parquet 下推的代码子句、pandas 侧的 isin），
-            # 容器原样往下传会在那里出错，生成器更会被第一次迭代消费空。
-            codes = list(codes)
+        # 【全面测试 2026-12-20 D5/D6】codes 归一与 market / freq 校验都放在 try 之外：入参错了就清晰报错，
+        # 不再被下面的兜底 except 吞成空 DataFrame；三者都会拼进数据文件路径，拒绝路径分隔符与 '..'。
+        codes = _norm_codes(codes)
+        check_path_component(market, 'market')
+        check_path_component(freq, 'freq')
         
-        if isinstance(start_date, datetime):
-            # 如果是datetime对象，保留完整时间信息
-            start_date = start_date.strftime('%Y-%m-%d %H:%M:%S')
-        elif start_date is None:
-            start_date = '2024-01-01 00:00:00'
-        elif len(start_date) == 8 and start_date.replace('-', '').isdigit():
-            # 【修复】8 位紧凑 YYYYMMDD（factorManager/indicatorEngine 等全链标准约定）：
-            # 原实现直接拼 ' 00:00:00' 成 '20251206 00:00:00'，下游 csv 路径按
-            # start_date[5:7] 切月份得到 '20' → month must be in 1..12 崩、数据静默丢失
-            _s = start_date.replace('-', '')
-            start_date = f"{_s[:4]}-{_s[4:6]}-{_s[6:8]} 00:00:00"
-        elif ' ' not in start_date:
-            # 如果只有日期没有时间，添加时间
-            start_date = start_date + ' 00:00:00'
+        # 【D6】日期归一同样在 try 之外：int YYYYMMDD / 非零填充 / 带时间的字符串与交易日历（D2/D3）同口径，照常出数据。
+        start_date = _norm_kline_date(
+            start_date if start_date is not None else '2024-01-01', 'start_date', ' 00:00:00')
 
-        if isinstance(end_date, datetime):
-            # 如果是datetime对象，保留完整时间信息
-            end_date = end_date.strftime('%Y-%m-%d %H:%M:%S')
-        elif end_date is None:
-            end_date = datetime.now().strftime('%Y-%m-%d 23:59:59')
-        elif len(end_date) == 8 and end_date.replace('-', '').isdigit():
-            _e = end_date.replace('-', '')
-            end_date = f"{_e[:4]}-{_e[4:6]}-{_e[6:8]} 23:59:59"
-        elif ' ' not in end_date:
-            # 如果只有日期没有时间，添加时间
-            end_date = end_date + ' 23:59:59'
+        end_date = _norm_kline_date(
+            end_date if end_date is not None else datetime.now().strftime('%Y-%m-%d'),
+            'end_date', ' 23:59:59')
         
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume', 'amount']
+        elif isinstance(fields, str):
+            fields = [fields]                               # 【D6】单个字段名是一列，不是逐字符拆开
+        else:
+            fields = list(fields)                          # ndarray / Index / 生成器 → list（同 codes）
+            if not all(isinstance(f, str) and f for f in fields):
+                raise TypeError(f"fields 应为字段名列表，收到 {fields!r}")
         
         # 生成缓存键
         cache_key = self._generate_cache_key(
@@ -728,6 +787,8 @@ class DataInterface:
     def _load_timebased_klines(self, codes: List[str], market: str, freq: str, 
                               start_date: str, end_date: str, fields: List[str]) -> pd.DataFrame:
         """使用timebased方式加载K线数据 - 优化版"""
+        check_path_component(market, 'market')       # 【D5】纵深防御：market / freq 拼进 timebased/<market>/<freq>/…
+        check_path_component(freq, 'freq')
         try:
             logger.info(f"[Timebased] 开始加载: market={market}, freq={freq}, "
                        f"date_range={start_date}~{end_date}, codes={len(codes)}")
@@ -1133,6 +1194,8 @@ class DataInterface:
     def _load_codebased_klines(self, codes: List[str], market: str, freq: str,
                               start_date: str, end_date: str, fields: List[str]) -> pd.DataFrame:
         """使用codebased方式加载K线数据，优先使用Parquet缓存"""
+        check_path_component(market, 'market')       # 【D5】纵深防御：market / freq 拼进 codebased/<market>/<freq>/…
+        check_path_component(freq, 'freq')
         try:
             # 解析日期范围，获取年份
             start_date = _norm_date(start_date, 'start_date')
@@ -1616,6 +1679,9 @@ class DataInterface:
     def _load_single_codebased_kline(self, market: str, symbol: str, freq: str,
                                     start_date: str, end_date: str, fields: List[str]) -> pd.DataFrame:
         """加载单个股票的codebased数据"""
+        check_path_component(market, 'market')       # 【D5】纵深防御：market / freq / symbol 直接拼文件路径
+        check_path_component(freq, 'freq')
+        check_path_component(symbol, 'symbol')
         try:
             logger.debug(f"加载{symbol}的codebased数据: 市场={market}, 频率={freq}, 开始日期={start_date}, 结束日期={end_date}")
             logger.debug(f"[{symbol}] 参数类型: start_date类型={type(start_date)}, end_date类型={type(end_date)}")
@@ -1823,13 +1889,11 @@ class DataInterface:
             DataFrame: 行情数据，索引为symbol
         """
         # 参数标准化
-        if isinstance(codes, str):
-            codes = [codes]
-        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
-            # 【全面测试 2026-12-20】ndarray / Index / Series / 生成器一律先物化成 list（本函数的约定就是 list）：
-            # 下游既有按真值判断的地方、也有多次迭代的地方（parquet 下推的代码子句、pandas 侧的 isin），
-            # 容器原样往下传会在那里出错，生成器更会被第一次迭代消费空。
-            codes = list(codes)
+        # 【全面测试 2026-12-20 D5/D6】codes 归一与 market / freq 校验都放在 try 之外：入参错了就清晰报错，
+        # 不再被下面的兜底 except 吞成空 DataFrame；三者都会拼进数据文件路径，拒绝路径分隔符与 '..'。
+        codes = _norm_codes(codes)
+        check_path_component(market, 'market')
+        check_path_component(freq, 'freq')
         
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume']
@@ -2472,6 +2536,7 @@ class DataInterface:
 
     def get_stock_list(self, market: str = 'cn_stock', use_cache: bool = True) -> pd.DataFrame:
         """获取股票列表"""
+        check_path_component(market, 'market')       # 【D5】market 拼进 reference/<market>/<market>_list.csv
         cache_key = f"stock_list_{market}"
         
         if use_cache:
@@ -2522,14 +2587,13 @@ class DataInterface:
                        start_date: str = None, end_date: str = None,
                        use_cache: bool = True) -> pd.DataFrame:
         """获取复权因子"""
+        check_path_component(market, 'market')       # 【D5】market 拼进 reference/<market>/<market>_adj.csv
         if not MarketConfig.supports_adjustment(market):
             logger.debug(f"市场 {market} 不支持复权")
             return pd.DataFrame()
         
-        if isinstance(codes, str):
-            codes = [codes]
-        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
-            codes = list(codes)       # 【全面测试第二轮 2026-12-20】同上：下一行 `if codes` 对 ndarray / Index / Series 是真值歧义
+        if codes is not None:
+            codes = _norm_codes(codes)                # 【D5/D6】None = 全部代码；其余归一成 list[str] 并校验
         cache_key = self._generate_cache_key('adj_factors', market, tuple(sorted(codes)) if codes else None, start_date, end_date)
         
         if use_cache:
@@ -2552,40 +2616,17 @@ class DataInterface:
         # 过滤条件
         if codes:
             adj_factors = adj_factors[adj_factors['code'].isin(codes)]
-        
-        if start_date:
-            # 处理可能包含时间的日期字符串
-            try:
-                # 尝试解析为datetime，然后格式化为YYYYMMDD
-                start_date = _norm_date(start_date, 'start_date')
-                start_dt = pd.to_datetime(start_date)
-                start_date_int = int(start_dt.strftime('%Y%m%d'))
-                adj_factors = adj_factors[adj_factors['date'] >= start_date_int]
-            except Exception as e:
-                logger.warning(f"解析开始日期失败: {start_date}, 错误: {e}")
-                # 尝试直接转换为整数（处理YYYYMMDD格式）
-                try:
-                    start_date_int = int(start_date.replace('-', '').replace(' ', '').replace(':', ''))
-                    adj_factors = adj_factors[adj_factors['date'] >= start_date_int]
-                except:
-                    logger.warning(f"无法解析开始日期: {start_date}")
-            
-            if end_date:
-                # 处理可能包含时间的日期字符串
-                try:
-                    # 尝试解析为datetime，然后格式化为YYYYMMDD
-                    end_date = _norm_date(end_date, 'end_date')
-                    end_dt = pd.to_datetime(end_date)
-                    end_date_int = int(end_dt.strftime('%Y%m%d'))
-                    adj_factors = adj_factors[adj_factors['date'] <= end_date_int]
-                except Exception as e:
-                    logger.warning(f"解析结束日期失败: {end_date}, 错误: {e}")
-                    # 尝试直接转换为整数（处理YYYYMMDD格式）
-                    try:
-                        end_date_int = int(end_date.replace('-', '').replace(' ', '').replace(':', ''))
-                        adj_factors = adj_factors[adj_factors['date'] <= end_date_int]
-                    except:
-                        logger.warning(f"无法解析结束日期: {end_date}")
+
+        # 【全面测试 2026-12-20 D7】日期只认 _to_yyyymmdd 认得的写法（int / 'YYYYMMDD' / 'YYYY-MM-DD' / 非零填充 /
+        # 带时间 / datetime），认不出直接清晰报错。原先 pd.to_datetime 把 int 当纳秒纪元（20240102 → 1970 年，
+        # 下界形同虚设），解析失败又退到「不过滤」——写错的日期静默返回全量因子；上界还嵌在 `if start_date` 里，
+        # 单独给 end_date 不生效。'' / None 仍按「不设界」处理（调用方约定）。
+        start_date_int = _to_yyyymmdd(start_date, 'start_date') if start_date else None
+        end_date_int = _to_yyyymmdd(end_date, 'end_date') if end_date else None
+        if start_date_int is not None:
+            adj_factors = adj_factors[adj_factors['date'] >= start_date_int]
+        if end_date_int is not None:
+            adj_factors = adj_factors[adj_factors['date'] <= end_date_int]
             
         if use_cache:
             self.reference_cache.put(cache_key, adj_factors)
@@ -2597,6 +2638,7 @@ class DataInterface:
                            end_date: Union[str, date] = None,
                            use_cache: bool = True) -> List[date]:
         """获取交易日历"""
+        check_path_component(market, 'market')       # 【D5】market 拼进 reference/<market>/<market>_calendar.csv
         cache_key = self._generate_cache_key('calendar', market, str(start_date), str(end_date))
 
         if use_cache:

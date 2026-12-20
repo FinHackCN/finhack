@@ -1,0 +1,2 @@
+本批新增的已跟踪文件（源码 / 测试 / 配置）：
+（无——只修改了 finhack/library/data.py 与 tests/test_m2_fulltest.py，另新增 CHANGELOG 条目与本快照目录）
