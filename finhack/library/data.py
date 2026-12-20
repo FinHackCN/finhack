@@ -56,6 +56,15 @@ logger = logging.getLogger(__name__)
 from finhack.library.user_error import UserFacingError
 from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 
+
+def _reject_numeric_date(value, name):
+    """【全面测试第二轮 D3b】数字日期会被 pandas 当成纳秒纪元（20200101 → 1970-01-01 00:00:00.020230101），
+    不报错、静默读全量或读空——与 parquet_filter.time_scalar 的数字边界闸（D3）同类。
+    时间边界只认字符串（'YYYYMMDD' / 'YYYY-MM-DD'）与 datetime / Timestamp；None 表示不设界。"""
+    if isinstance(value, (bool, int, float, np.integer, np.floating)):
+        raise UserFacingError(f"{name} 不要用数字（{value!r} 会被当成纳秒纪元、解释到 1970 年）："
+                              f"用 'YYYYMMDD' / 'YYYY-MM-DD' 字符串或 datetime")
+
 _KLINE_CORRUPT_POLICIES = ('error', 'warn', 'skip')
 _corrupt_klines = {}                       # 本进程读到过的坏文件：路径 -> {reason, where, action}
 _corrupt_klines_lock = threading.Lock()
@@ -507,7 +516,9 @@ class DataInterface:
         try:
             # 智能选择加载方式
             # 解析日期范围，判断是否跨年份
+            _reject_numeric_date(start_date, 'start_date')
             start_dt = pd.to_datetime(start_date)
+            _reject_numeric_date(end_date, 'end_date')
             end_dt = pd.to_datetime(end_date)
             is_cross_year = (start_dt.year != end_dt.year)
 
@@ -1047,7 +1058,9 @@ class DataInterface:
         """使用codebased方式加载K线数据，优先使用Parquet缓存"""
         try:
             # 解析日期范围，获取年份
+            _reject_numeric_date(start_date, 'start_date')
             start_dt = pd.to_datetime(start_date)
+            _reject_numeric_date(end_date, 'end_date')
             end_dt = pd.to_datetime(end_date)
             years = set(range(start_dt.year, end_dt.year + 1))
 
@@ -1578,7 +1591,9 @@ class DataInterface:
                 # 【性能】区间外快速跳过：若查询区间完全在该文件数据范围之外，直接跳过
                 # （部分数据币如小币晚于查询期才上线，对早期区间逐行扫描必为空却反复执行，卡死回测）。
                 try:
+                    _reject_numeric_date(start_date, 'start_date')
                     _qs = pd.to_datetime(start_date)
+                    _reject_numeric_date(end_date, 'end_date')
                     _qe = pd.to_datetime(end_date)
                     _dr = self._get_cb_daterange(symbol_file)
                     if _dr and (_qe < _dr[0] or _qs > _dr[1]):
@@ -1650,7 +1665,9 @@ class DataInterface:
                     # 【S4 修复 2026-12-11】按原始起止时间过滤（原 normalize() 把时间
                     # 放宽到整天：请求 10:00~10:05 返回整天 720 行）。get_klines 入口
                     # 已对「只传日期」的 start/end 补 00:00:00/23:59:59，整天请求不受影响。
+                    _reject_numeric_date(start_date, 'start_date')
                     start_dt = pd.to_datetime(start_date)
+                    _reject_numeric_date(end_date, 'end_date')
                     end_dt = pd.to_datetime(end_date)
 
                     # 已通过slice去掉了时区，无需再tz_localize(None)
@@ -2089,10 +2106,12 @@ class DataInterface:
         """加载matrix格式因子数据"""
         # 统一处理时间格式
         start_date, end_date = self._normalize_dates(start_date, end_date)
+        _reject_numeric_date(start_date, 'start_date')
         start_dt = pd.to_datetime(start_date)
         # 【走查 B82 2026-12-13】_normalize_dates 把结束日统一成 'YYYY-MM-DD'，直接转成 datetime 是当天 00:00，
         # 下面按 `index <= end_dt` 过滤时，最后一天 09:30 的 bar 被截掉——指标 / 估值 pkl 系统性地缺 12-31
         # （只要 12-31 是交易日：2014 / 2015 / 2019 / 2020 / 2021 / 2024 / 2025 年都是）。日期区间的结束日按整天包含。
+        _reject_numeric_date(end_date, 'end_date')
         end_dt = pd.to_datetime(end_date).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
         
         # 获取年份范围
@@ -2211,10 +2230,12 @@ class DataInterface:
         仅外层按 code 分批。"""
         import glob
         start_date, end_date = self._normalize_dates(start_date, end_date)
+        _reject_numeric_date(start_date, 'start_date')
         start_dt = pd.to_datetime(start_date)
         # 【走查 B82 2026-12-13】_normalize_dates 把结束日统一成 'YYYY-MM-DD'，直接转成 datetime 是当天 00:00，
         # 下面按 `index <= end_dt` 过滤时，最后一天 09:30 的 bar 被截掉——指标 / 估值 pkl 系统性地缺 12-31
         # （只要 12-31 是交易日：2014 / 2015 / 2019 / 2020 / 2021 / 2024 / 2025 年都是）。日期区间的结束日按整天包含。
+        _reject_numeric_date(end_date, 'end_date')
         end_dt = pd.to_datetime(end_date).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
         start_year = start_dt.year
         end_year = end_dt.year
@@ -2433,6 +2454,7 @@ class DataInterface:
             # 处理可能包含时间的日期字符串
             try:
                 # 尝试解析为datetime，然后格式化为YYYYMMDD
+                _reject_numeric_date(start_date, 'start_date')
                 start_dt = pd.to_datetime(start_date)
                 start_date_int = int(start_dt.strftime('%Y%m%d'))
                 adj_factors = adj_factors[adj_factors['date'] >= start_date_int]
@@ -2449,6 +2471,7 @@ class DataInterface:
                 # 处理可能包含时间的日期字符串
                 try:
                     # 尝试解析为datetime，然后格式化为YYYYMMDD
+                    _reject_numeric_date(end_date, 'end_date')
                     end_dt = pd.to_datetime(end_date)
                     end_date_int = int(end_dt.strftime('%Y%m%d'))
                     adj_factors = adj_factors[adj_factors['date'] <= end_date_int]
@@ -2486,11 +2509,13 @@ class DataInterface:
             if MarketConfig.is_continuous_market(market):
                 # 连续市场按天生成
                 if isinstance(start_date, str):
+                    _reject_numeric_date(start_date, 'start_date')
                     start_dt = pd.to_datetime(start_date)
                 else:
                     start_dt = pd.Timestamp(start_date)
 
                 if isinstance(end_date, str):
+                    _reject_numeric_date(end_date, 'end_date')
                     end_dt = pd.to_datetime(end_date)
                 else:
                     end_dt = pd.Timestamp(end_date)
@@ -2500,11 +2525,13 @@ class DataInterface:
             else:
                 # 传统市场排除周末
                 if isinstance(start_date, str):
+                    _reject_numeric_date(start_date, 'start_date')
                     start_dt = pd.to_datetime(start_date)
                 else:
                     start_dt = pd.Timestamp(start_date)
 
                 if isinstance(end_date, str):
+                    _reject_numeric_date(end_date, 'end_date')
                     end_dt = pd.to_datetime(end_date)
                 else:
                     end_dt = pd.Timestamp(end_date)

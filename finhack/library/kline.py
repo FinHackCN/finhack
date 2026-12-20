@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
@@ -20,6 +21,15 @@ def inspectKline(market='cn_stock', freq='1m'):
     返回:
     包含K线数据信息的字典，包括开始日期、结束日期、代码数量、文件数量和大小
     """
+    for _label, _value in (("market", market), ("freq", freq)):
+        # 【全面测试第二轮 D4】market / freq 直接拼进路径（"../../../outside" 能读到数据目录之外），
+        # 且异常被吞成全 0（像「没数据」）。只认字母 / 数字 / 下划线 / 连字符。
+        if not isinstance(_value, str) or not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", _value):
+            logging.error(f"inspectKline: {_label}={_value!r} 不合法（只能是字母、数字、下划线、连字符，1~32 个）")
+            return {"market": market, "freq": freq, "start_date": None, "end_date": None, "code_count": 0,
+                    "codebased_files": 0, "codebased_size_mb": 0, "timebased_files": 0,
+                    "timebased_size_mb": 0, "total_size_mb": 0,
+                    "error": f"{_label}={_value!r} 不合法：只能是字母、数字、下划线、连字符（1~32 个）"}
     try:
         result = {
             "market": market,
@@ -149,6 +159,7 @@ def inspectKline(market='cn_stock', freq='1m'):
     
     except Exception as e:
         logging.error(f"Error in inspectKline for {market}/{freq}: {str(e)}")
+        result["error"] = f"{type(e).__name__}: {str(e)[:200]}"     # 失败要说出来，不能和「没数据」长得一样
         import traceback
         traceback.print_exc()
         return {

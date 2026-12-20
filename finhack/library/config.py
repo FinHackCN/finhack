@@ -2,6 +2,8 @@ import configparser
 import os
 import sys
 
+from finhack.library.user_error import UserFacingError
+
 # 【2026-12-09 开箱即用修复（B07）】原实现在 import 时确定配置目录：runtime 模块不可用时，
 # 一路兜底到「仓库上级目录的 demo_project/data/config」——全新机器上这个目录不存在（配置全空、
 # 后续报错不知所云），而源码恰好放在 finhack-dev 下时会读到生产项目的配置，还把那个目录
@@ -43,7 +45,15 @@ def config_dir():
 
 
 def _read(config_name):
-    path = os.path.join(config_dir(), config_name + '.conf')
+    # 【全面测试第二轮 D9】None 名 TypeError；名字带路径分隔符 / '..' 能读到配置目录之外的文件。
+    if not isinstance(config_name, str) or not config_name.strip():
+        raise UserFacingError(f"配置文件名不能为空（收到 {config_name!r}）；应形如 'trader'（对应 <配置目录>/trader.conf）")
+    name = config_name.strip()
+    if (name.startswith(('/', '~')) or os.sep in name or '\\' in name or '\x00' in name or '..' in name
+            or (os.altsep and os.altsep in name)):
+        raise UserFacingError(f"配置文件名 {config_name!r} 不合法：只能是文件名（不含目录、'..'、'~'）；"
+                              "配置目录由 FINHACK_CONFIG_DIR 或当前项目决定")
+    path = os.path.join(config_dir(), name + '.conf')
     parser = configparser.ConfigParser()
     if path and os.path.isfile(path):
         # 【2026-12-12 开箱即用修复】不带 encoding 时按系统区域设置解码：配置文件是 UTF-8（含中文注释），

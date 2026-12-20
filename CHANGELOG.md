@@ -11,6 +11,32 @@
 
 ---
 
+## fulltest-coder-r2 — 2026-12-20（全面测试第二轮；快照于 `versions/fulltest-coder-r2-20261220/`；分支 `test/20261220-corelibrary-coder`，未合并）
+
+第二轮：第 0 步「线上部署核对」补出 MySQL 测试硬闸（`06e4e98`）；把上一班只登记、不需要裁决的 8 条逐条修掉，
+外加复核时发现的同类入口（`library/data.py` 里 18 处数字日期）。
+
+**改了什么:**
+1. `market_context.calculate_regulatory_fees`（D2）：费率 / 封顶 / 成交额统一 `_fee_number`——数字字符串按数字算，
+   不是数字或不是有限数 → `UserFacingError`（原来：float 金额 TypeError、int 金额先做字符串重复再崩、NaN 静默返回 NaN）。
+2. `library/data.py`（D3b）：18 处 `pd.to_datetime(start_date / end_date)` 前加 `_reject_numeric_date`——数字日期会被当纳秒纪元
+   （`20200101` → 1970 年）静默读全量 / 读空，现在明确报错（与上一班 D3 同类同口径）。
+3. `library/kline.inspectKline`（D4）：market / freq 只认字母数字下划线连字符（1~32），否则返回带 `error` 的结果；
+   内部异常也写进 `error`，不再和「没数据」长得一样。
+4. `datasource_schema.make_daily_time`（D6）：认不出的日期（`20230230` / `None` / `nan` / `null`）统一 `UserFacingError`
+   并给出前几个原值（原来：一部分是 pandas 原始 ValueError、`nan` 静默出 NaT）。
+5. `datasource_schema.normalize_kline_units`（D7）：`'1,200'` / `'--'` 这类非数值被置空时写进 notes（原来静默变 NaN）。
+6. `core/classes/dictobj.DictObj`（D8）：构造传非字典 → `UserFacingError`；`to_json` 自引用 → `UserFacingError`、
+   不可序列化的值按字符串写出（原来 AttributeError / RecursionError / TypeError）。
+7. `library/config._read`（D9）：配置名为空或带目录 / `..` / `~` → `UserFacingError`（原来 None 名 TypeError，且能读到配置目录之外的文件）。
+8. `project create`（CLI-2 / CLI-3）：`project_path=` / `-p ''` 空路径报「项目路径为空」而不是静默落到 `project_<时间戳>`；
+   失败信息原因在前、路径截断在后（4000 字符的路径原来把提示全挤出屏幕），目标 是文件写「同名文件」，`/proc` 这类位置按「不可写」解释。
+
+**判定规则:** `tests/test_fulltest_r2_20261220.py`（48 例）全绿；修前 42 红 / 6 绿。相关既有测试与全量见报告。效果不好按回滚流程恢复。
+
+**仍然只登记（要用户裁决）:** CLI-1 未知参数被静默忽略（是否收紧）、`get_fees` 未知市场静默回落 A 股默认费率（是否改成报错 / 告警）、
+`library/kline.py` 模块级依赖项目包 `runtime`（补测 / 迁出 / 删除）。
+
 ## fulltest-coder — 2026-12-20（快照于 `versions/fulltest-coder-20261220/`；分支 `test/20261220-corelibrary-coder`，未合并）
 
 全面测试班（代码负责会话自测）在 `finhack/core` + `finhack/library` 上做边界值 + 随机输入深测，修两处确定性缺陷；其余 8 条只登记不改。

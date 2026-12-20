@@ -26,6 +26,30 @@ def _cli_debug_enabled() -> bool:
     return v not in ('', '0', 'false', 'no', 'off')
 
 
+def _describe_create_failure(project_path, e):
+    """【全面测试第二轮 CLI-3】把建项目失败说清楚：原因在前、路径截断在后（4000 字符的路径原来把提示全挤出屏幕），
+    /proc 这类位置按「不可写」解释，而不是照抄 FileNotFoundError。"""
+    import errno as _errno
+    text = str(project_path)
+    shown = text if len(text) <= 120 else text[:80] + f"…（共 {len(text)} 字符）"
+    hints = {
+        _errno.ENOENT: "上级目录不存在，或位置不可写（例如 /proc、只读挂载）——finhack 不会自动创建上级目录，请先建好上级目录",
+        _errno.EACCES: "没有写权限",
+        _errno.EPERM: "没有写权限",
+        _errno.EROFS: "文件系统只读",
+        _errno.ENAMETOOLONG: "路径过长（文件系统上限通常是每段 255 字节、整条 4096 字节）",
+        _errno.ENOSPC: "磁盘空间不足",
+        _errno.EEXIST: "目标已存在",
+        _errno.EXDEV: "模板与目标不在同一个文件系统",
+    }
+    err = e.errno if isinstance(e, OSError) else None
+    if hints.get(err):
+        head = f"{hints[err]}（{type(e).__name__}，errno={err}）。"
+    else:
+        head = f"{type(e).__name__}: {str(e)[:300]}"
+    return head + f"\n目标路径：{shown}\n"
+
+
 def split_bare_kv(argv):
     """拆出裸 key=value 写法（不含 '--' 前缀）。
 
@@ -345,7 +369,11 @@ class Core:
         if module=="project":
             project_path=args.project_path
             # 裸 project_path=x 写法同样生效（与 --project_path=x / -p x 一致）
-            project_path=split_bare_kv(sys.argv[1:])[0].get('project_path') or project_path
+            # 【全面测试第二轮 CLI-2】裸 project_path= （空值）以前被当成「没写」，静默落到 project_<时间戳>；
+            # 现在显式写了就用它（哪怕是空串），空串在下面按「路径为空」报错。
+            _bare_project_path = split_bare_kv(sys.argv[1:])[0].get('project_path')
+            if _bare_project_path is not None:
+                project_path = _bare_project_path
             # 【2026-12-12 开箱即用修复】原来：没给 -p 就先把 self.project_path 改成
             # <当前目录>/project_<时间戳>，然后才看 action——action 不是 create（list / 拼错 /
             # 没写 / 尚未实现的 renew）时一路落到 refresh_runtime，对新用户就是一段
@@ -364,12 +392,20 @@ class Core:
             if project_path==None:
                 project_path=os.getcwd()+"/project_"+str(int(time.time()))
                 self.project_path=project_path
+            elif not str(project_path).strip():
+                print("创建失败！项目路径为空：请用 -p <项目路径>、--project_path=<路径> 或 project_path=<路径> 给一个非空路径"
+                      "（不写路径才会建在当前目录下的 project_<时间戳>）。")
+                sys.exit(1)
 
             template_path=Utils.get_template_path()
             if action=="create":
                 project_path=project_path.replace('//','/')
                 # 【2026-12-09 开箱即用修复】目录已存在时原来直接抛 FileExistsError（traceback）；
                 # 模板目录里的 __pycache__/*.pyc 原来会被原样复制进新项目。
+                if os.path.isfile(project_path):
+                    print(f"创建失败！已存在同名文件：{project_path}\n"
+                          "请换一个路径（-p /path/to/project），或先删除/改名这个文件。")
+                    sys.exit(1)
                 if os.path.exists(project_path):
                     print(f"创建失败！目录已存在：{project_path}\n"
                           "请换一个路径（-p /path/to/project），或先删除/改名已有目录。")
@@ -378,7 +414,7 @@ class Core:
                     shutil.copytree(template_path, project_path,
                                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
                 except Exception as e:
-                    print(f"创建失败！{type(e).__name__}: {e}")
+                    print("创建失败！" + _describe_create_failure(project_path, e))
                     sys.exit(1)
                 if not os.path.exists(project_path+"/.proj"):
                     print(f"创建失败！模板不完整：{template_path}（缺 .proj）")
