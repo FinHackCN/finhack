@@ -107,14 +107,20 @@ class KlineLoader():
         pass
     
     def run(self):
-        klass = self.klass
-        klass.args = self.args
-        klass.run()
-        
+        return self._dispatch('run')
+
     def cache(self):
+        return self._dispatch('cache')
+
+    def _dispatch(self, action):
         klass = self.klass
         klass.args = self.args
-        klass.cache()
+        rc = getattr(klass, action)()
+        # 【M3-14 2026-12-21】动作方法返回非 0 的 int → 进程以该码退出：调度脚本只看退出码。
+        # 原来 `finhack kline cache` 建失败也 rc=0，finhack-dc 每晚 21:30 的 parquet_1m 把失败记成 ✅。
+        if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+            sys.exit(rc)
+        return rc
         
     def stop(self):
         """【2026-12-12 开箱即用修复（走查 B47）】只停止「本项目」的该模块任务，且不会把 stop 命令自己杀掉。

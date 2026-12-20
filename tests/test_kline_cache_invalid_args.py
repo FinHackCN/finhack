@@ -68,6 +68,17 @@ def test_known_market_supports_only_listed_freqs(tmp_path, monkeypatch):
         k.cache()
 
 
+def test_registered_market_freq_dir_on_disk_is_allowed(tmp_path, monkeypatch):
+    """已登记市场的频率不在市场表 freq_support 里，但磁盘上有该频率的数据目录：不拦（M3-14 跟进 2026-12-24）。
+
+    us_stock / hk_stock 在市场表里只登记 1d，生产上却一直有 1m 数据，finhack-dc 每晚 21:30 显式 `--freq=1m`
+    重建当年 parquet——B11 合入后这一步被当成拼错拒掉（退出码 4），脚本先删后建，两个市场当年 1m 缓存自 12-21 起缺失。
+    修前：本例 UserFacingError；修后：按「磁盘上有什么」处理（这里年份目录里没有 CSV → 没事可做，返回 None）。"""
+    os.makedirs(tmp_path / 'market/kline/codebased/us_stock/1m/2026')
+    k = _kline(tmp_path, monkeypatch, market='us_stock', freq='1m')
+    assert k.cache() is None
+
+
 def test_cli_exit_code_and_message(tmp_path):
     """独立进程：finhack kline cache year=abcd → rc=4，stderr 有「【finhack】…year='abcd'…」，无 traceback。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(finhack.__file__)))

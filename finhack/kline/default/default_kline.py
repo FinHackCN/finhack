@@ -41,6 +41,8 @@ class DefaultKline:
         
         # 中断标志
         self.interrupted = False
+        # 【M3-14】有源文件却没建成 parquet 的 (market, freq, year)：cache() 据此返回 3
+        self._failed_years = []
         
         # 注册信号处理器
         self._setup_signal_handlers()
@@ -56,7 +58,7 @@ class DefaultKline:
         
     def run(self):
         """默认运行方法，执行缓存操作"""
-        self.cache()
+        return self.cache()
         
     def cache(self):
         """执行K线数据缓存操作"""
@@ -86,6 +88,7 @@ class DefaultKline:
         
         # 遍历每个市场
         total_processed = False
+        self._failed_years = []   # cache() 每次调用重新计
         for market in markets_to_process:
             self.logger.info(f"\n{'=' * 80}")
             self.logger.info(f"处理市场: {market}")
@@ -130,29 +133,41 @@ class DefaultKline:
         self.logger.info("=" * 80)
         self.logger.info(f"K线数据缓存完成，总耗时: {elapsed:.2f}秒")
         self.logger.info("=" * 80)
+        # 【M3-14 2026-12-21】有源文件却没建成 parquet（写入失败 / 校验不一致 / 中断）→ 返回 3，由加载器转成退出码：
+        # 调度脚本只看退出码，原来「文件没生成但 rc=0」，finhack-dc 的日志把它记成 ✅。
+        # 「没事可做」（年份目录不存在 / 没有 CSV / 缓存已是最新）不算失败：仍返回 None、rc=0（B11 裁决 A 的口径不变）。
+        if self._failed_years:
+            self.logger.error(f"有源文件但没建成 parquet 的 (市场, 频率, 年份)：{self._failed_years}")
+            return 3
         
     def _validate_args(self, markets):
         """显式给出的 market / freq / year 必须是框架认识、该市场支持的值，否则 UserFacingError（CLI 退出码 4、不出 traceback）。
 
         只管「参数拼错」：market=freq=year 不给或 all = 按磁盘上有什么处理什么；已登记市场但磁盘上没数据、
         该年份没数据 → 仍是 WARNING（那是「没事可做」）。用户自定义市场（磁盘上有、市场表里没有）显式指定也不拦，
-        频率无从对照则跳过。（全面测试 2026-12-20 r2 B11）"""
+        频率无从对照则跳过。（全面测试 2026-12-20 r2 B11）
+
+        【M3-14 跟进 2026-12-24】市场表的 freq_support 只登记框架「保证支持」的频率，不是「磁盘上可以有什么」：
+        us_stock / hk_stock 只登记 1d，但生产上一直有 1m 数据、finhack-dc 每晚 21:30 显式 `--freq=1m` 重建当年 parquet。
+        B11 合入后这一步被当成拼错拒掉（退出码 4），而脚本先删后建 → 两个市场当年 1m parquet 自 12-21 起缺失。
+        现在：磁盘上有该市场该频率的目录 = 有数据可处理，不拦；目录也没有才按市场表判定。"""
         from finhack.library.market_context import MARKET_CONFIG, get_market_config
         from finhack.library.user_error import UserFacingError
         if self.year is not None and not re.fullmatch(r'[0-9]{4}', str(self.year).strip()):
             raise UserFacingError(f"kline cache 的 year={self.year!r} 不合法：须为 4 位数字年份（如 2026）；"
                                   f"不带 year 则处理磁盘上所有年份")
+        base = os.path.join(DATA_DIR, 'market/kline/codebased')
         if self.market != 'all':
-            base = os.path.join(DATA_DIR, 'market/kline/codebased')
             if self.market not in MARKET_CONFIG and not os.path.isdir(os.path.join(base, self.market)):
                 raise UserFacingError(f"kline cache 的 market={self.market!r} 不认识：不在框架市场表里，磁盘上也没有该市场的行情目录。"
                                       f"可用: {', '.join(sorted(MARKET_CONFIG))} 或 all")
         if self.freq != 'all':
             for m in markets:
                 supported = get_market_config(m).get('freq_support', []) if m in MARKET_CONFIG else None
-                if supported is not None and self.freq not in supported:
-                    raise UserFacingError(f"kline cache 的 freq={self.freq!r} 不是市场 {m} 支持的频率（支持: {', '.join(supported) or '无'}）；"
-                                          f"不带 freq 则处理该市场所有频率")
+                if supported is not None and self.freq not in supported \
+                        and not os.path.isdir(os.path.join(base, m, str(self.freq))):
+                    raise UserFacingError(f"kline cache 的 freq={self.freq!r} 不是市场 {m} 支持的频率（支持: {', '.join(supported) or '无'}；"
+                                          f"磁盘上也没有该频率的数据目录）；不带 freq 则处理该市场所有频率")
 
     def _codebased_dir(self, market, freq):
         return os.path.join(DATA_DIR, f"market/kline/codebased/{market}/{freq}")
@@ -294,6 +309,7 @@ class DefaultKline:
                 # 原实现不看返回值，照样走验证并 return True——「文件没生成但 rc=0」。
                 if not self._create_parquet(source_dir, target_file, csv_files_to_process):
                     self.logger.warning(f"{year} 年没有生成 parquet（原因见上方日志），原有文件保持不变")
+                    self._failed_years.append((market, freq, year))
                     return False # 表示未处理
                 
             # 处理成功后，删除恢复文件
@@ -313,11 +329,13 @@ class DefaultKline:
             # 用户中断：_create_parquet 已清理 .tmp 并删除 .recovery（S1 修复），
             # 下次运行将全量重建，不存在「断点续传写残缺缓存」的路径。
             self.logger.warning("处理被用户中断")
+            self._failed_years.append((market, freq, year))
             return False
             
         except Exception as e:
             # 其他错误，也保留恢复文件
             self.logger.error(f"处理失败: {e}")
+            self._failed_years.append((market, freq, year))
             return False
         
     def _should_process_year(self, source_dir, target_file):
@@ -429,6 +447,11 @@ class DefaultKline:
                     self.logger.info(f"本批 {len(batch_files)} 个文件没有一行 OHLC 完整，跳过（不完整行 {_rows_in}）")
                     processed_files.extend(batch_processed_files)
                     continue
+                # 【M3-14 2026-12-21】过滤丢过行的批次 index 会从 RangeIndex 变成 Int64Index，pa.Table.from_pandas 因此多带一列
+                # __index_level_0__；没丢过行的批次不带。两批 schema 不一致时 pyarrow 拒写，整个年份的 parquet 建不出来
+                # （finhack-dc 每晚 21:30 的 parquet_1m 自 12-20 起对 cn_stock / us_stock 就是这样失败的）。
+                # 统一重排成 RangeIndex：与历史 parquet 同一格式（不带 pandas 索引列）。
+                batch_df = batch_df.reset_index(drop=True)
                 
                 # 转换时间戳（utc=True：批内若跨冬夏令时切换日，字符串带不同偏移，
                 # 不加 utc 会解析成 object 列且抛 mixed time zones 警告）
