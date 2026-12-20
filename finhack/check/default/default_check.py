@@ -16,7 +16,9 @@ import json
 import time
 import pickle
 import hashlib
+import html as _html_mod
 import sqlite3
+import threading
 import datetime
 import traceback
 from pathlib import Path
@@ -42,6 +44,9 @@ def _is_ascii_digits(name: str) -> bool:
 
 class DefaultCheck:
     """数据质量检查器"""
+
+    # 【fulltest-m3 第二轮】同一进程同时只跑一次（原因见 run）
+    _run_lock = threading.Lock()
 
     # 市场配置 - 已知市场的名称映射
     MARKET_NAMES = {
@@ -293,11 +298,20 @@ class DefaultCheck:
 
     def run(self):
         """执行检查"""
+        targets = self._resolve_targets()
+        # 【fulltest-m3 第二轮】同一进程同时只跑一次：HTTP 入口 POST /check_report/refresh 没有幂等保护，
+        # 并发两次 = 两个线程同时 os.chdir(BASE_DIR)、同时往同一份报告里写。
+        if not DefaultCheck._run_lock.acquire(blocking=False):
+            raise UserFacingError("体检正在进行中，请等它结束再试（报告写完会自动刷新）")
+        try:
+            self._run(targets)
+        finally:
+            DefaultCheck._run_lock.release()
+
+    def _run(self, targets: List[str]):
         print("\n" + "="*100)
         print("  FinHack 数据质量检查工具")
         print("="*100)
-
-        targets = self._resolve_targets()
 
         print(f"\n检查目标: {', '.join(targets)}")
         print(f"检查时间: {self.report['check_time']}")
@@ -510,87 +524,6 @@ class DefaultCheck:
             stats['files']['pkl']['total']['size_mb'] = round(
                 stats['files']['pkl']['1d']['size_mb'] + stats['files']['pkl']['1m']['size_mb'], 2
             )
-
-    def _infer_market_from_path(self, path: str) -> str:
-        """从路径推断市场"""
-        path_lower = path.lower()
-        market_keywords = {
-            'cn_stock': ['cn_stock', 'astock', 'a股'],
-            'cn_fund': ['cn_fund', 'fund', '基金'],
-            'cn_future': ['cn_future', 'futures', '期货'],
-            'cn_index': ['cn_index', 'index', '指数'],
-            'cn_cb': ['cn_cb', 'cb', '可转债'],
-            'hk_stock': ['hk_stock', 'hstock', '港股'],
-            'global_fx': ['global_fx', 'fx', '外汇'],
-            'global_cryptospot': ['crypto', '币'],
-        }
-        for market, keywords in market_keywords.items():
-            for kw in keywords:
-                if kw in path_lower:
-                    return market
-        return 'other'
-
-    def _infer_freq_from_path(self, path: str) -> str:
-        """从路径推断频率"""
-        path_lower = path.lower()
-        if '/1m/' in path_lower or '\\1m\\' in path_lower or 'minute' in path_lower:
-            return '1m'
-        elif '/1d/' in path_lower or '\\1d\\' in path_lower or 'daily' in path_lower:
-            return '1d'
-        return 'unknown'
-
-    def _update_market_file_stats(self, market: str, ext: str, freq: str, file_info: dict):
-        """更新市场文件统计"""
-        stats = self.market_stats[market]
-
-        # 根据扩展名和路径特征分类
-        if ext == '.csv':
-            # 判断是时间序列还是代码序列
-            if 'date' in file_info['path'].lower() or freq != 'unknown':
-                category = 'csv_timebased'
-                freq_key = freq if freq in ['1d', '1m'] else '1d'
-                stats['files'][category][freq_key]['files'] += 1
-                stats['files'][category][freq_key]['size_mb'] += file_info['size_mb']
-                if len(stats['files'][category][freq_key]['details']) < 100:
-                    stats['files'][category][freq_key]['details'].append(file_info)
-            else:
-                category = 'csv_codebased'
-                stats['files'][category]['total']['files'] += 1
-                stats['files'][category]['total']['size_mb'] += file_info['size_mb']
-                if len(stats['files'][category]['total']['details']) < 100:
-                    stats['files'][category]['total']['details'].append(file_info)
-
-        elif ext == '.pkl':
-            freq_key = freq if freq in ['1d', '1m'] else '1d'
-            stats['files']['pkl'][freq_key]['files'] += 1
-            stats['files']['pkl'][freq_key]['size_mb'] += file_info['size_mb']
-            if len(stats['files']['pkl'][freq_key]['details']) < 100:
-                stats['files']['pkl'][freq_key]['details'].append(file_info)
-
-        elif ext == '.parquet':
-            freq_key = freq if freq in ['1d', '1m'] else '1d'
-            stats['files']['parquet'][freq_key]['files'] += 1
-            stats['files']['parquet'][freq_key]['size_mb'] += file_info['size_mb']
-            if len(stats['files']['parquet'][freq_key]['details']) < 100:
-                stats['files']['parquet'][freq_key]['details'].append(file_info)
-
-        elif ext in ['.h5', '.hdf5']:
-            stats['files']['hdf5']['total']['files'] += 1
-            stats['files']['hdf5']['total']['size_mb'] += file_info['size_mb']
-            if len(stats['files']['hdf5']['total']['details']) < 100:
-                stats['files']['hdf5']['total']['details'].append(file_info)
-
-        elif ext == '.feather':
-            stats['files']['feather']['total']['files'] += 1
-            stats['files']['feather']['total']['size_mb'] += file_info['size_mb']
-            if len(stats['files']['feather']['total']['details']) < 100:
-                stats['files']['feather']['total']['details'].append(file_info)
-
-        else:
-            stats['files']['other']['total']['files'] += 1
-            stats['files']['other']['total']['size_mb'] += file_info['size_mb']
-            if len(stats['files']['other']['total']['details']) < 100:
-                stats['files']['other']['total']['details'].append(file_info)
 
     # ================================================================
     # 文件模式（【B144 2026-12-15】）：采集库不存在 / 没有表，但 data/market/kline/ 下有行情文件
@@ -1112,13 +1045,17 @@ class DefaultCheck:
         for filename in os.listdir(checkpoint_dir):
             if filename.endswith('_checkpoint.json'):
                 filepath = os.path.join(checkpoint_dir, filename)
+                try:
+                    update_time = datetime.datetime.fromtimestamp(
+                        os.path.getmtime(filepath)
+                    ).strftime('%Y-%m-%d %H:%M:%S')
+                except OSError:
+                    continue        # 【fulltest-m3 第二轮】listdir 之后被别的进程清掉的检查点：跳过，不让体检崩
                 cp_info = {
                     'filename': filename,
                     'table': 'unknown',
                     'last_date': 'unknown',
-                    'update_time': datetime.datetime.fromtimestamp(
-                        os.path.getmtime(filepath)
-                    ).strftime('%Y-%m-%d %H:%M:%S'),
+                    'update_time': update_time,
                     'days_behind': 0,
                     'status': 'unknown'
                 }
@@ -1173,9 +1110,13 @@ class DefaultCheck:
                         for f in os.listdir(freq_path):
                             if f.endswith('.pkl'):
                                 fp = os.path.join(freq_path, f)
+                                try:
+                                    one_size = os.path.getsize(fp)
+                                    mtime = os.path.getmtime(fp)
+                                except OSError:
+                                    continue        # 【fulltest-m3 第二轮】扫描途中被清掉的文件：跳过
                                 file_count += 1
-                                size_bytes += os.path.getsize(fp)
-                                mtime = os.path.getmtime(fp)
+                                size_bytes += one_size
                                 if last_update is None or mtime > last_update:
                                     last_update = mtime
 
@@ -1372,9 +1313,16 @@ class DefaultCheck:
         return group[freq]
 
     @staticmethod
+    def _e(value) -> str:
+        """进 HTML 报告的动态文本一律转义：市场名 / 频率 / 年份来自目录名，表名来自库，
+        检查点字段来自文件内容，异常消息里带着这些（fulltest-m3 第二轮）。"""
+        return _html_mod.escape(str(value), quote=True)
+
+    @staticmethod
     def _write_text_atomic(path: str, text: str) -> None:
         """先写同目录临时文件再 os.replace：读者要么看到旧文件、要么看到写完整的新文件。"""
-        tmp = f"{path}.tmp-{os.getpid()}"
+        # 临时文件名带随机后缀：只带 pid 时，同进程的两个体检线程写的是同一个 tmp，互相截断（第二轮实测）
+        tmp = f"{path}.tmp-{os.getpid()}-{os.urandom(4).hex()}"
         try:
             with open(tmp, 'w', encoding='utf-8') as f:
                 f.write(text)
@@ -1872,11 +1820,16 @@ class DefaultCheck:
             missing_dates = trading_days - existing_dates
 
             # 5. 获取当前有效代码数量（用于估算期望记录数）
-            code_count_result = DB.select_one(
-                f"SELECT COUNT(*) as cnt FROM {code_table} WHERE list_status = 'L'",
-                'tushare'
-            )
-            current_code_count = code_count_result.get('cnt', 5000) if code_count_result else 5000
+            try:
+                code_count_result = DB.select_one(
+                    f"SELECT COUNT(*) as cnt FROM {code_table} WHERE list_status = 'L'",
+                    'tushare'
+                )
+                current_code_count = code_count_result.get('cnt', 5000) if code_count_result else 5000
+            except Exception:
+                # 【fulltest-m3 第二轮】代码表没有 list_status 列（精简采集）或查询失败：按默认规模估算。
+                # 原来直接落到最外层 except，上面算好的缺日 / 覆盖率跟着一起丢，报告里这张表整段消失。
+                current_code_count = 5000
 
             # 6. 获取每天的记录数分布
             daily_counts_result = DB.select(
@@ -2640,7 +2593,7 @@ class DefaultCheck:
         market_name = self.MARKETS.get(market, {}).get('name', market)
         stats = self.market_stats.get(market, {})
 
-        html = f'<div class="detail-card"><div class="detail-card-header expanded"><h4>{market_name} - 详细信息</h4><span class="toggle">▼</span></div>'
+        html = f'<div class="detail-card"><div class="detail-card-header expanded"><h4>{self._e(market_name)} - 详细信息</h4><span class="toggle">▼</span></div>'
         html += '<div class="detail-card-body show">'
 
         if category == 'database':
@@ -2663,7 +2616,7 @@ class DefaultCheck:
                     status = t.get('status', 'unknown')
                     status_class = 'status-ok' if status == 'ok' else 'status-warning' if status == 'stale' else 'status-error'
                     date_range = f"{t.get('min_date', '-')} ~ {t.get('max_date', '-')}" if t.get('max_date') else '-'
-                    html += f'<tr><td>{t["name"]}</td><td>{t.get("records", 0):,}</td><td>{date_range}</td><td><span class="status {status_class}">{status}</span></td></tr>'
+                    html += f'<tr><td>{self._e(t)}</td><td>{t.get("records", 0):,}</td><td>{self._e(date_range)}</td><td><span class="status {status_class}">{status}</span></td></tr>'
                 html += '</tbody></table></div></div>'
 
         elif category == 'cache':
@@ -2874,7 +2827,7 @@ class DefaultCheck:
 """
             for a in self.anomalies:
                 icon = {'critical': '🔴', 'warning': '🟡', 'info': '🔵'}.get(a['level'], '⚪')
-                html += f"<div>{icon} [{a['category']}] {a['item']}: {a['message']}</div>"
+                html += f"<div>{icon} [{self._e(a)}] {self._e(a)}: {self._e(a)}</div>"
             html += "</div></div>"
 
         html += """
@@ -2887,7 +2840,7 @@ class DefaultCheck:
 
     def _html_data_integrity_detail(self) -> str:
         """生成数据完整性详情 - 显示缺失日期和记录数异常"""
-        db_path = DB_PATH if 'DB_PATH' in dir() else os.path.join(DATA_DIR, 'db', 'tushare.db')
+        db_path = (self.report.get('data') or {}).get('path') or os.path.join(DATA_DIR, 'db', 'tushare.db')   # 真实库路径优先（fulltest-m3 第二轮）
 
         html = f"""
         <div class="data-card collapsible-container">
@@ -2900,7 +2853,7 @@ class DefaultCheck:
                     <div class="data-source-title">📥 数据采集方式</div>
                     <div class="data-source-cmd">finhack collector run --vendor=tushare</div>
                     <div class="data-source-note">基于交易日历检查 SQLite 数据库中每个交易日是否都有数据，并使用近4周同星期对比检测异常。交易日历来自 astock_trade_cal 表。</div>
-                    <div class="data-source-path">检查对象: {db_path}</div>
+                    <div class="data-source-path">检查对象: {self._e(db_path)}</div>
                 </div>
 """
         data_integrity = self.report.get('data_integrity', {})
@@ -2934,7 +2887,7 @@ class DefaultCheck:
             html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{table}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(table)}</strong></span>
                         <span>覆盖率: <span style="color:{coverage_color};font-weight:bold;">{coverage:.1f}%</span> | 新鲜度: {freshness_str} | 缺失 {missing_count} 天</span>
                     </div>
                     <div class="collapsible-content show">
@@ -2969,7 +2922,7 @@ class DefaultCheck:
 
                 for year in sorted(year_groups.keys()):
                     dates = year_groups[year]
-                    html += f"<div style='margin:3px 0;'><b>{year}</b>: {', '.join(dates[:20])}"
+                    html += f"<div style='margin:3px 0;'><b>{self._e(year)}</b>: {self._e(', '.join(dates[:20]))}"
                     if len(dates) > 20:
                         html += f" <span style='color:#999;'>(共 {len(dates)} 天)</span>"
                     html += "</div>"
@@ -2984,7 +2937,7 @@ class DefaultCheck:
 """
                 for item in low_count_dates[:10]:
                     date, count, pct, avg, weeks = item
-                    html += f"<div style='margin:2px 0;'>{date}: {count:,} 条 (同星期均值 {avg:,} 条的 {pct}%, 对比 {weeks} 周)</div>"
+                    html += f"<div style='margin:2px 0;'>{self._e(date)}: {count:,} 条 (同星期均值 {avg:,} 条的 {pct}%, 对比 {self._e(weeks)} 周)</div>"
                 if len(low_count_dates) > 10:
                     html += f"<div style='color:#999;'>... 还有 {len(low_count_dates) - 10} 个异常日期</div>"
                 html += "</div>"
@@ -3013,7 +2966,7 @@ class DefaultCheck:
                     <div class="data-source-title">📥 数据来源</div>
                     <div class="data-source-cmd">外部数据源导入 / 自定义采集脚本</div>
                     <div class="data-source-note">按时间组织的CSV文件，每个交易日一个目录，包含当日所有标的的行情数据。通常来自外部数据源或自定义采集。</div>
-                    <div class="data-source-path">存储位置: {timebased_dir}/{{market}}/{{freq}}/{{year}}/{{month}}/{{day}}/*.csv</div>
+                    <div class="data-source-path">存储位置: {self._e(timebased_dir)}/{{market}}/{{freq}}/{{year}}/{{month}}/{{day}}/*.csv</div>
                 </div>
 """
         csv_integrity = self.report.get('csv_integrity', {})
@@ -3049,7 +3002,7 @@ class DefaultCheck:
             html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{market_name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(market_name)} - {self._e(freq)}</strong></span>
                         <span>覆盖率: <span style="color:{coverage_color};font-weight:bold;">{coverage:.1f}%</span> | 新鲜度: {freshness_str} | 缺失 {missing_count} 天</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3078,7 +3031,7 @@ class DefaultCheck:
 
                 for year in sorted(year_groups.keys()):
                     dates = year_groups[year]
-                    html += f"<div style='margin:3px 0;'><b>{year}</b>: {', '.join(dates[:20])}"
+                    html += f"<div style='margin:3px 0;'><b>{self._e(year)}</b>: {self._e(', '.join(dates[:20]))}"
                     if len(dates) > 20:
                         html += f" <span style='color:#999;'>(共 {len(dates)} 天)</span>"
                     html += "</div>"
@@ -3093,7 +3046,7 @@ class DefaultCheck:
 """
                 for item in low_count_dates[:10]:
                     date, count, pct, avg, weeks = item
-                    html += f"<div style='margin:2px 0;'>{date}: {count:,} 个文件 (同星期均值 {avg:,} 的 {pct}%)</div>"
+                    html += f"<div style='margin:2px 0;'>{self._e(date)}: {count:,} 个文件 (同星期均值 {avg:,} 的 {pct}%)</div>"
                 if len(low_count_dates) > 10:
                     html += f"<div style='color:#999;'>... 还有 {len(low_count_dates) - 10} 个异常日期</div>"
                 html += "</div>"
@@ -3108,7 +3061,7 @@ class DefaultCheck:
 
     def _html_sqlite_detail(self, markets: List[str], market_names: List[str]) -> str:
         """生成SQLite详情 - 可展开查看每个表的详细信息"""
-        db_path = DB_PATH if 'DB_PATH' in dir() else os.path.join(DATA_DIR, 'db', 'tushare.db')
+        db_path = (self.report.get('data') or {}).get('path') or os.path.join(DATA_DIR, 'db', 'tushare.db')   # 真实库路径优先（fulltest-m3 第二轮）
 
         html = f"""
         <div class="data-card collapsible-container">
@@ -3122,7 +3075,7 @@ class DefaultCheck:
                     <div class="data-source-cmd">finhack collector run --vendor=tushare</div>
                     <div class="data-source-cmd">finhack collector fix --vendor=tushare --auto=true</div>
                     <div class="data-source-note">从 Tushare Pro API 采集数据，存储到 SQLite 数据库。包含股票、基金、期货、指数等市场的基础信息和行情数据。</div>
-                    <div class="data-source-path">存储位置: {db_path}</div>
+                    <div class="data-source-path">存储位置: {self._e(db_path)}</div>
                 </div>
 """
         for market, name in zip(markets, market_names):
@@ -3140,7 +3093,7 @@ class DefaultCheck:
             html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)}</strong></span>
                         <span>{tables} 表 / {records:,} 条记录</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3156,7 +3109,7 @@ class DefaultCheck:
             # 生成年份网格
             for year, count in sorted(years.get('years', {}).items()):
                 css_class = 'year-complete' if count > 0 else 'year-empty'
-                html += f"<div class='year-cell {css_class}' title='{year}: {count} 个表'>{year}</div>"
+                html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个表'>{self._e(year)}</div>"
 
             html += "</div>"
             html += """
@@ -3170,7 +3123,7 @@ class DefaultCheck:
                 freshness = f"{t.get('freshness_days', '-')} 天" if t.get('freshness_days') else '-'
                 status = t.get('status', 'unknown')
                 status_icon = '✅' if status == 'ok' else '⚠️' if status == 'stale' else '❌'
-                html += f"<tr><td>{t['name']}</td><td>{t.get('records', 0):,}</td><td>{date_range}</td><td>{freshness}</td><td>{status_icon}</td></tr>"
+                html += f"<tr><td>{self._e(t)}</td><td>{t.get('records', 0):,}</td><td>{self._e(date_range)}</td><td>{self._e(freshness)}</td><td>{status_icon}</td></tr>"
             html += "</tbody></table></div></div></div>"
 
         html += "</div></div>"
@@ -3208,7 +3161,7 @@ class DefaultCheck:
                     <div class="data-source-title">📥 数据生成方式</div>
                     <div class="data-source-cmd">finhack kline cache --market={{market}} --freq={{freq}}</div>
                     <div class="data-source-note">从 timebased CSV 文件转换生成 Parquet 格式，按股票代码组织，每个文件包含单个标的的完整历史数据。Parquet 格式读取效率更高，适合回测使用。</div>
-                    <div class="data-source-path">存储位置: {codebased_dir}/{{market}}/{{freq}}/*.parquet</div>
+                    <div class="data-source-path">存储位置: {self._e(codebased_dir)}/{{market}}/{{freq}}/*.parquet</div>
                 </div>
 """
         for market, name in zip(markets, market_names):
@@ -3228,12 +3181,12 @@ class DefaultCheck:
                 html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)} - {self._e(freq)}</strong></span>
                         <span>{files:,} 个文件 / {size_str}</span>
                     </div>
                     <div class="collapsible-content show">
                         <div class="detail-panel">
-                            <div style="font-size:11px;color:#666;margin-bottom:8px;">📂 {market_path}</div>
+                            <div style="font-size:11px;color:#666;margin-bottom:8px;">📂 {self._e(market_path)}</div>
                             <div class="stat-row">
                                 <div class="stat-item"><div class="stat-label">文件数量</div><div class="stat-value">{files:,}</div></div>
                                 <div class="stat-item"><div class="stat-label">数据大小</div><div class="stat-value">{size_str}</div></div>
@@ -3245,7 +3198,7 @@ class DefaultCheck:
                 # 生成年份网格
                 for year, count in sorted(years.get('years', {}).items()):
                     css_class = 'year-complete' if count > 0 else 'year-empty'
-                    html += f"<div class='year-cell {css_class}' title='{year}: {count} 个文件'>{year}</div>"
+                    html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
                 html += "</div></div></div></div>"
 
@@ -3293,7 +3246,7 @@ class DefaultCheck:
                     <div class="data-source-cmd">Time-Based: 外部数据源导入 / 自定义采集脚本</div>
                     <div class="data-source-cmd">Code-Based: 从 SQLite 导出或外部导入</div>
                     <div class="data-source-note">Time-Based: 按日期组织的CSV文件，每天一个目录，适合增量更新；Code-Based: 按股票代码组织的CSV文件，适合单标的查询。</div>
-                    <div class="data-source-path">存储位置: {timebased_dir}/ 和 {codebased_dir}/</div>
+                    <div class="data-source-path">存储位置: {self._e(timebased_dir)}/ 和 {self._e(codebased_dir)}/</div>
                 </div>
 """
 
@@ -3317,7 +3270,7 @@ class DefaultCheck:
                 html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)} - {self._e(freq)}</strong></span>
                         <span>{files:,} 个文件 / {size_str}</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3334,14 +3287,14 @@ class DefaultCheck:
                 # 生成年份网格
                 for year, count in sorted(years.items()):
                     css_class = 'year-complete' if count > 0 else 'year-empty'
-                    html += f"<div class='year-cell {css_class}' title='{year}: {count} 个文件'>{year}</div>"
+                    html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
                 html += """
                             </div>
                             <div style="margin-top:8px;">
                                 <strong>健康度:</strong>
-                                <div class="health-bar"><div class="fill health-{health}" style="width:{pct}%"></div></div>
-                                <span style="font-size:11px;color:#666;">{msg}</span>
+                                <div class="health-bar"><div class="fill health-{self._e(health)}" style="width:{pct}%"></div></div>
+                                <span style="font-size:11px;color:#666;">{self._e(msg)}</span>
                             </div>
                         </div>
                     </div>
@@ -3366,7 +3319,7 @@ class DefaultCheck:
                     html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)} - {self._e(freq)}</strong></span>
                         <span>{files:,} 个文件 / {size_str}</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3382,7 +3335,7 @@ class DefaultCheck:
                     # 生成年份网格
                     for year, count in sorted(years.get('years', {}).items()):
                         css_class = 'year-complete' if count > 0 else 'year-empty'
-                        html += f"<div class='year-cell {css_class}' title='{year}: {count} 个文件'>{year}</div>"
+                        html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
                     html += "</div></div></div></div>"
 
@@ -3505,7 +3458,7 @@ class DefaultCheck:
                     <div class="data-source-title">📥 数据生成方式</div>
                     <div class="data-source-cmd">finhack factor run --market={{market}} --freq={{freq}}</div>
                     <div class="data-source-note">因子计算时自动生成的缓存文件。首次计算因子时生成，后续回测直接读取缓存加速计算。删除后会在下次因子计算时自动重新生成。</div>
-                    <div class="data-source-path">存储位置: {factors_cache_dir}/{{market}}/{{freq}}/*.pkl</div>
+                    <div class="data-source-path">存储位置: {self._e(factors_cache_dir)}/{{market}}/{{freq}}/*.pkl</div>
                 </div>
 """
         has_pkl = False
@@ -3534,7 +3487,7 @@ class DefaultCheck:
                     html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)} - {self._e(freq)}</strong></span>
                         <span>{files:,} 个文件 / {size_str}</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3550,7 +3503,7 @@ class DefaultCheck:
                     # 生成年份网格
                     for year, count in sorted(years.get('years', {}).items()):
                         css_class = 'year-complete' if count > 0 else 'year-empty'
-                        html += f"<div class='year-cell {css_class}' title='{year}: {count} 个文件'>{year}</div>"
+                        html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
                     html += "</div></div></div></div>"
                 except Exception as e:
@@ -3604,7 +3557,7 @@ class DefaultCheck:
                     <div class="data-source-cmd">因子缓存: finhack factor run (自动生成)</div>
                     <div class="data-source-cmd">回测缓存: finhack trader run --vendor=backtest (自动生成)</div>
                     <div class="data-source-note">回测和因子计算过程中自动生成的缓存文件，加速重复回测。删除后会在下次运行时自动重新生成。</div>
-                    <div class="data-source-path">存储位置: {cache_dir_base}/</div>
+                    <div class="data-source-path">存储位置: {self._e(cache_dir_base)}/</div>
                 </div>
 """
         has_cache = False
@@ -3638,7 +3591,7 @@ class DefaultCheck:
                     html += f"""
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
-                        <span><span class="arrow expanded">▶</span><strong>{name} - {freq}</strong></span>
+                        <span><span class="arrow expanded">▶</span><strong>{self._e(name)} - {self._e(freq)}</strong></span>
                         <span>{files:,} 个文件 / {size_str}</span>
                     </div>
                     <div class="collapsible-content show">
@@ -3646,7 +3599,7 @@ class DefaultCheck:
                             <div class="stat-row">
                                 <div class="stat-item"><div class="stat-label">缓存文件数</div><div class="stat-value">{files:,}</div></div>
                                 <div class="stat-item"><div class="stat-label">缓存大小</div><div class="stat-value">{size_str}</div></div>
-                                <div class="stat-item"><div class="stat-label">最后更新</div><div class="stat-value">{last_update}</div></div>
+                                <div class="stat-item"><div class="stat-label">最后更新</div><div class="stat-value">{self._e(last_update)}</div></div>
                             </div>
                             <div style="margin-top:10px;"><strong>年份分布:</strong></div>
                             <div class="year-grid">
@@ -3654,7 +3607,7 @@ class DefaultCheck:
                     # 生成年份网格
                     for year, count in sorted(years.get('years', {}).items()):
                         css_class = 'year-complete' if count > 0 else 'year-empty'
-                        html += f"<div class='year-cell {css_class}' title='{year}: {count} 个文件'>{year}</div>"
+                        html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
                     html += "</div></div></div></div>"
 
@@ -3715,7 +3668,7 @@ class DefaultCheck:
                 health = f'<div class="health-bar"><div class="fill health-error" style="width:{max(10, 100-days)}%"></div></div>'
 
             status = '⚠️ 过期' if cp['status'] == 'outdated' else '✅ 正常'
-            html += f"<tr><td>{cp['table']}</td><td>{cp['last_date']}</td><td>{days} 天</td><td>{health}</td><td>{status}</td></tr>"
+            html += f"<tr><td>{self._e(cp)}</td><td>{self._e(cp)}</td><td>{days} 天</td><td>{self._e(health)}</td><td>{status}</td></tr>"
 
         html += "</tbody></table></div></div>"
         return html

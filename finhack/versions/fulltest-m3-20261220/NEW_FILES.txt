@@ -1,3 +1,5 @@
 tests/test_fulltest_m3_20261220.py
 tests/test_fulltest_m3_db_guard.py
 finhack/versions/fulltest-m3-20261220/ (本目录)
+tests/test_fulltest_m3_r2_20261220.py (第二轮新增)
+finhack/versions/fulltest-m3-20261220/*.r1 与 test_finhack_check_backends.py.before (第二轮改前)

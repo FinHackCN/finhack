@@ -9,8 +9,10 @@
 三种后端各建同样三张表、跑同一个检查，断言完全相同；MySQL 那份只在 127.0.0.1:3307 有测试容器时跑，否则 skip。
 不联网、不碰生产。"""
 import os
+import re
 import socket
 import sqlite3
+import uuid
 from types import SimpleNamespace
 
 import pandas as pd
@@ -20,7 +22,20 @@ from finhack.library.db import DB  # noqa: E402
 from finhack.library.db_adpter.adapter_factory import DbAdapterFactory  # noqa: E402
 
 HOST, PORT, USER, PASSWORD = '127.0.0.1', 3307, 'root', 'finhack'
-SCHEMA, OTHER = 'finhack_b105_check', 'finhack_b105_other'
+def _uniq(base: str) -> str:
+    """每个进程一个库名（后缀 8 位十六进制）：两个 pytest 进程并发时不再对同一个测试库 DROP DATABASE。
+
+    fulltest-m3 第二轮实测：全量与另一个测试进程同时跑，这里的固定库名被互相清掉，5 个 MySQL 用例假红。
+    """
+    return f'{base}_{uuid.uuid4().hex[:8]}'
+
+
+SCHEMA, OTHER = _uniq('finhack_b105_check'), _uniq('finhack_b105_other')
+
+
+def test_schema_names_are_unique_per_process():
+    assert re.fullmatch(r'finhack_b105_check_[0-9a-f]{8}', SCHEMA) and re.fullmatch(r'finhack_b105_other_[0-9a-f]{8}', OTHER)
+    assert SCHEMA != OTHER and _uniq('x') != _uniq('x')
 
 
 def _mysql_reachable():

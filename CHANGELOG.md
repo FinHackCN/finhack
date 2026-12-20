@@ -11,6 +11,29 @@
 
 ---
 
+## fulltest-m3-r2 — 2026-12-20（第二轮；快照于 `versions/fulltest-m3-20261220/`，`*.r1` 是本轮改前）
+
+全面测试第二轮：复核上一班的 10 条修复（9 条正确，1 条在并发下有洞），同类入口在 `demo_project/scripts/daily_check.py`
+查出同根缺陷（补丁在测试班目录；该文件不在本仓库，未改生产）。
+
+**改了什么:**
+1. `finhack/check/default/default_check.py`
+   - `_write_text_atomic` 的临时文件名加随机后缀；`run()` 用类级非阻塞锁，同进程第二次并发调用抛 `UserFacingError`。
+     **判定规则**：两线程各写 60 次，报告文件必须是某一方的完整内容；HTTP `POST /check_report/refresh` 并发两次不再互相截断。
+     **行为变化**：同进程里体检正在跑时再发起一次会被拒绝（命令行退出码 4）。
+   - `_check_table_data_integrity`：取代码数量失败（代码表没有 `list_status` 列）时按设计回退 5000，不再让整张表的报告消失。
+   - HTML 报告两处「存储位置」改用 `_check_database` 解析出的真实库路径（原来写死 `data/db/tushare.db`）。
+   - 检查点 / 因子缓存扫描途中文件被删：跳过该文件，不再让体检崩。
+   - HTML 报告里市场名 / 频率 / 年份 / 路径 / 表名 / 检查点字段 / 异常消息共 57 处插值统一转义（`_e()`）。
+     **行为变化**：这些文本含 `<` `>` `&` `"` 时在 HTML 源码里是转义形式，页面上显示不变。
+   - 删除三个没有调用点的推断方法（`_infer_market_from_path` / `_infer_freq_from_path` / `_update_market_file_stats`）。
+2. `tests/test_finhack_check_backends.py`：MySQL 夹具每个进程一个库名（原来固定库名，两个 pytest 进程并发互相 `DROP DATABASE`）。
+
+**没改的:** `CACHE_DIR` / `FACTORS_CACHE_DIR` 的 5 处 `in dir()`（待裁决；默认布局下回退值与模板值是同一路径）；
+`POST /check_report/refresh` 的 409 幂等保护与 `os.chdir` 副作用（server 范围）。
+
+**回滚:** `cp versions/fulltest-m3-20261220/*.r1 回原位 + 删除 tests/test_fulltest_m3_r2_20261220.py`。
+
 ## fulltest-m3 — 2026-12-20（快照于 `versions/fulltest-m3-20261220/`）
 
 全面测试班（M3 数据质量与体检）在 `finhack check` 里查出并修掉 10 条确定性缺陷；对赌测试先红后绿
