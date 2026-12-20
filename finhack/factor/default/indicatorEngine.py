@@ -29,25 +29,106 @@ class indicatorEngine():
     UNIT_SCALE = {('cn_stock', '1d'): (100.0, 1000.0), ('cn_fund', '1d'): (100.0, 1000.0)}
 
     @staticmethod
+    def _klines_frame(codes, market, freq, start_date, end_date, load_fields):
+        """get_klines 直读 → (time, code) 帧：去重排序、单位统一、按需派生 vwap/returns、只留 load_fields。
+
+        【F12 2026-12-20】从 _load_inputs 的回退路径抽出来，供「整窗回退」与「只补窗口前段」共用。"""
+        from finhack.library.data import get_data_interface
+        import numpy as _np
+        di = get_data_interface()
+        try:
+            kl = di.get_klines(codes=codes, market=market, freq=freq,
+                               start_date=start_date, end_date=end_date, use_cache=False)
+        except Exception as _e:
+            Log.logger.warning(f"_load_inputs get_klines 失败({market}/{freq}): {_e}")
+            return None
+        if kl is None or kl.empty:
+            return None
+        if not isinstance(kl.index, pd.MultiIndex):
+            kl = kl.reset_index().set_index(['time', 'code'])
+        kl = kl[~kl.index.duplicated(keep='last')].sort_index()
+        vs, ascale = indicatorEngine.UNIT_SCALE.get((market, freq), (1.0, 1.0))
+        if vs != 1.0 and 'volume' in kl.columns:
+            kl['volume'] = kl['volume'].astype(float) * vs
+        if ascale != 1.0 and 'amount' in kl.columns:
+            kl['amount'] = kl['amount'].astype(float) * ascale
+        # 【走查 B118 2026-12-14】vwap（零成交 bar → NaN）/ returns（每只首根 → NaN）自带缺失：调用方指定了
+        # load_fields 且不要它们时就别派生——这两根列原来总会进帧，再被下游的缺失率规则当成输入列（us_stock
+        # 12,784 只被误伤的直接来源）。load_fields 为空（函数自己决定要什么）时照旧派生。
+        def _wanted(col):
+            return (not load_fields) or (col in load_fields)
+        if _wanted('vwap') and 'amount' in kl.columns and 'volume' in kl.columns:
+            kl['vwap'] = kl['amount'] / kl['volume'].replace(0, _np.nan)
+        if _wanted('returns') and 'close' in kl.columns:
+            kl['returns'] = kl.groupby(level='code')['close'].pct_change()
+        if load_fields:
+            keep = [c for c in load_fields if c in kl.columns]
+            kl = kl[keep]
+        return None if kl.empty else kl
+
+    @staticmethod
+    def _leading_kline_fill(df, load_fields, market, freq, start_date, min_gap_days=10):
+        """因子库只覆盖了窗口的后半段时，用 K 线把窗口前段补上（库里有的时间段仍以库为准）。
+
+        【F12 2026-12-20】_load_inputs 原来是「库里只要有一条就不再回退 K 线」：us_stock 的因子库只入库了
+        2026 一年，指标窗口虽然从上一年起算（预热一年），库里却没有上一年 → 预热段静默丢失，默认周期 90 的
+        RSI/MA/ATR 等在 2026 开头约 90 根全是 NaN（13,060 只标的同病；对账用例 factorrsius_us_1d 自 12-13 起
+        零成交的直接原因——旧 pkl 是库里为空时走 K 线直算的，带 2025 预热）。
+        库最早的 bar 距窗口起点超过 min_gap_days（排除只是晚几个交易日的情况）就补 [start_date, 库最早日前一天]。
+        """
+        try:
+            if isinstance(df.index, pd.MultiIndex) and 'time' in df.index.names:
+                times = df.index.get_level_values('time')
+                codes = sorted(set(df.index.get_level_values('code')))
+            elif 'time' in df.columns:
+                times = pd.to_datetime(df['time'])
+                codes = sorted(set(df['code'])) if 'code' in df.columns else None
+            else:
+                return None
+            tmin = pd.Timestamp(pd.to_datetime(pd.Series(times).min()))
+            if tmin.tzinfo is not None:
+                tmin = tmin.tz_localize(None)
+            start_ts = pd.Timestamp(pd.to_datetime(str(start_date)[:10]))
+            if start_ts.tzinfo is not None:
+                start_ts = start_ts.tz_localize(None)
+        except Exception as _e:  # noqa: BLE001 —— 判不出就不补，保持原行为
+            Log.logger.debug(f"_leading_kline_fill 判定失败: {_e}")
+            return None
+        if (tmin.normalize() - start_ts.normalize()).days <= min_gap_days:
+            return None
+        end_excl = (tmin.normalize() - pd.Timedelta(days=1)).strftime('%Y%m%d')
+        lead = indicatorEngine._klines_frame(codes, market, freq, start_date, end_excl, load_fields)
+        if lead is None:
+            Log.logger.warning(f"[F12] 因子库最早只到 {tmin.date()}，窗口前段 {start_date}~{end_excl} 的 K 线也没有数据——预热段缺失")
+            return None
+        Log.logger.info(f"[F12] 因子库最早只到 {tmin.date()}，窗口前段 {start_date}~{end_excl} 用 K 线补预热：{len(lead):,} 行")
+        return lead
+
+    @staticmethod
     def _load_inputs(load_fields, module_type, code_list, market, freq, start_date, end_date):
         """指标输入统一数据源（生成器）。【市场/频率适配核心】
 
         ① 已入库频率（1d）：优先因子库 loadFactorsAuto（前复权口径、与 alpha 因子同源）；
         ② 因子库无数据（1m 按需 / 未入库市场）→ get_klines 直读 K线并现场构造
            vwap/returns，cn 系 1d 手/千元口径统一换算为 股/元——所有指标模块
-           拿到的 amount/volume/vwap 跨市场自洽，模块内无需再关心单位。"""
-        loaded_any = False
+           拿到的 amount/volume/vwap 跨市场自洽，模块内无需再关心单位。
+        ③ 【F12 2026-12-20】因子库只覆盖窗口后半段（上一年没入库）→ 窗口前段用 K 线补预热（见 _leading_kline_fill）。"""
+        first = None
         for df in factorManager.loadFactorsAuto(matrix_list=load_fields, vector_list=[],
                                                 code_list=code_list, market=market, freq=freq,
                                                 start_date=start_date, end_date=end_date):
-            if df is not None and not df.empty:
-                loaded_any = True
-                yield df
-        if loaded_any:
+            if df is None or df.empty:
+                continue
+            if first is None:
+                first = df
+                lead = indicatorEngine._leading_kline_fill(df, load_fields, market, freq, start_date)
+                if lead is not None:
+                    yield lead
+            yield df
+        if first is not None:
             return
         # 回退：get_klines 直读（1m 按需主路径；出口时区已归一）
         from finhack.library.data import get_data_interface
-        import numpy as _np
         di = get_data_interface()
         codes = code_list
         if not codes:
@@ -56,37 +137,10 @@ class indicatorEngine():
                          if isinstance(c, str) and c.strip()]
             except Exception:
                 codes = None
-        vs, ascale = indicatorEngine.UNIT_SCALE.get((market, freq), (1.0, 1.0))
         blocks = [codes[i:i + 200] for i in range(0, len(codes), 200)] if codes else [None]
         for blk in blocks:
-            try:
-                kl = di.get_klines(codes=blk, market=market, freq=freq,
-                                   start_date=start_date, end_date=end_date, use_cache=False)
-            except Exception as _e:
-                Log.logger.warning(f"_load_inputs get_klines 失败({market}/{freq}): {_e}")
-                continue
-            if kl is None or kl.empty:
-                continue
-            if not isinstance(kl.index, pd.MultiIndex):
-                kl = kl.reset_index().set_index(['time', 'code'])
-            kl = kl[~kl.index.duplicated(keep='last')].sort_index()
-            if vs != 1.0 and 'volume' in kl.columns:
-                kl['volume'] = kl['volume'].astype(float) * vs
-            if ascale != 1.0 and 'amount' in kl.columns:
-                kl['amount'] = kl['amount'].astype(float) * ascale
-            # 【走查 B118 2026-12-14】vwap（零成交 bar → NaN）/ returns（每只首根 → NaN）自带缺失：调用方指定了
-            # load_fields 且不要它们时就别派生——这两根列原来总会进帧，再被下游的缺失率规则当成输入列（us_stock
-            # 12,784 只被误伤的直接来源）。load_fields 为空（函数自己决定要什么）时照旧派生。
-            def _wanted(col):
-                return (not load_fields) or (col in load_fields)
-            if _wanted('vwap') and 'amount' in kl.columns and 'volume' in kl.columns:
-                kl['vwap'] = kl['amount'] / kl['volume'].replace(0, _np.nan)
-            if _wanted('returns') and 'close' in kl.columns:
-                kl['returns'] = kl.groupby(level='code')['close'].pct_change()
-            if load_fields:
-                keep = [c for c in load_fields if c in kl.columns]
-                kl = kl[keep]
-            if not kl.empty:
+            kl = indicatorEngine._klines_frame(blk, market, freq, start_date, end_date, load_fields)
+            if kl is not None:
                 yield kl
 
     # 项目可按需扩充的基础字段名（pe_ttm / dv_ratio 等）；_looks_like_base_field 会一并认
