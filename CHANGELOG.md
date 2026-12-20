@@ -86,6 +86,57 @@
 
 ---
 
+## m3-12-zero-ohlc — 2026-12-20（用户裁决：丢弃；快照于 `versions/m3-12-zero-ohlc-20261220/`）
+
+**改了什么:**
+1. 三处生产清洗从「OHLC 任一为空就丢」扩成「任一为空或 ≤ 0 就丢」：`collector/tushare/save.py::_process_dataframe_batch`
+   （导 CSV / timebased）、`demo_project/scripts/build_codebased_parquet.py::drop_incomplete_ohlc`（建 parquet）、
+   `kline/default/default_kline.py`（`_create_parquet` 批次过滤与 append 合并过滤）。`convert_timebased_to_codebased.py`
+   （tb2cb）本来就按 `> 0` 过滤，没动。
+2. 新增 `tests/test_zero_ohlc_rows.py`（4 例）+ `tests/test_kline_cache_dropna.py` 追加 3 例，共 7 例。
+
+**为什么:** 上游对当天没有成交的合约 / 可转债给的不是空值，而是 open=high=low=0、close=昨收、vol=0。这种行能过 dropna，
+原样进了三层：`futures_daily` 18,475 行（2026 年 18,434 行，占 cn_future 当年 parquet 的 7.9%）、`cb_daily` 11,732 行。
+`get_klines` 读出来开高低就是 0（如 ZC2708.ZCE 2026 年库里 88 天、有成交 0 天）；撮合层对 0 价订单是「价格无效跳过」，
+不会以 0 成交，但策略里用开/高/低的逻辑（止损、指标）会读到 0。
+
+**行为变化:**
+- 上述三条路径写出的 CSV / parquet / timebased 日文件不再含「任一价格 ≤ 0」的行（含负价格的价差合约，如 SCTASL.INE
+  2025-09-03，按规则一并丢）；volume=0 / amount=0 但价格正常的行照留。
+- 整年都是这种行的代码不再产生文件。夜链重导时这类代码的旧文件不会被重写、会留在目录里——需要人工移走（见下）。
+- `datasource_schema.validate_kline` 与 `baseCollector.write_kline` 的既有校验（close≤0 / OHLC 关系不成立即报错）未改。
+- `demo_project/scripts/convert_1m_to_1d.py`（夜链 conv_1d）仍只丢空值：当晚该文件正被别的会话改动，没碰；
+  它产出的 1d 由 build_codebased_parquet 的过滤兜住，timebased 1d 源文件不在本次范围。
+
+**验证:** 新测试 7 例先红后绿（改前 7 failed / 5 passed → 改后 12 passed）；全量 pytest `tests/` **1680 passed / 5 skipped**。
+**判定规则（回滚触发）:** `pytest tests/test_zero_ohlc_rows.py tests/test_kline_cache_dropna.py -q` 不全绿；或
+`python scripts/build_codebased_parquet.py --market cn_future --year 2026` 之后 parquet 里出现任一价格 ≤ 0 的行。
+
+**同批数据操作（纯数据；备份在任务工作区 `work/repair/backup_m3-12_20261220/`，约 590MB）:**
+- 影响面（改前扫描）：codebased 1d parquet 30,466 行（cn_cb 27 个年份共 11,732 / cn_future 18,475 / us_stock 259——
+  含 GMEX 2025 年全年负价格 248 行）；timebased 1d 日文件 35,667 行（cn_cb 16,737 / cn_future 18,563 / hk_stock 98 /
+  us_stock 259 / cn_index 10）；其余市场 0。DB 是上游镜像，未改。
+- parquet 重建 34 个 (市场, 年份)：cn_cb 822,583 → 810,851 行、cn_future 629,881 → 611,406、us_stock 9,076,610 → 9,076,351；
+  每个文件 = 原行数 − 坏行，且 = DB 好行键集合（tushare 市场）。
+- CSV 重生成（cn_cb 2000–2024、cn_future 2024–2025）：1,616,291 → 1,022,182 行。cn_cb 2000–2010 原有 2,769 行坏行；
+  cn_cb 2011–2024 原无坏行但每行重复两遍（tb2cb 产物），重生成后键集合不变、去掉重复（2013 / 2020 抽样逐值相同；
+  2024 年 19 个键的旧值是错值，换成 DB 值）。整份都是坏行的 3 个文件移入备份（cn_cb/2005 的 125302.SZ、
+  cn_future/2025 的 SCTASL.INE 与 SCTAS2510.INE）。
+- cn_cb/2025 的 CSV 没动：无坏行，但有 29,455 个重复键和 11 个 DB 里没有的键——用 DB 覆盖会丢键，留待单独决定。
+- timebased 1d：7,157 个日文件做外科过滤（只删坏行，其余行逐字节不变，原子替换，保留属主与权限）。
+  cn_option 的 326 个期权空壳文件不在裁决内，未动。
+- 2026 年份的 CSV / parquet：夜链（12-20 05:09 结束）后由后台脚本补做并回读对账——parquet cn_cb 77,379 → 76,350 行、
+  cn_future 249,247 → 213,594 行（含 M3-9 已去的空值行），均 = DB 好行键集合；CSV cn_cb 76,350 行 / 458 个文件、
+  cn_future 213,594 行 / 1,881 个文件，均 = DB 好行键集合；库里已没有的代码留下的 87 个旧文件（cn_cb 3 / cn_future 84）移入备份。
+  us_stock 2026 parquet 2,821,121 → 2,821,120 行。夜链的 conv_1d 当晚又写出 1 行（us_stock ANGHW 2026-12-18，开=0 低=0），
+  已外科删除。复扫：11 个市场日线 parquet 坏行 0、全部 timebased 日文件坏行 0；每日体检告警 0。
+- 全量 pytest 合并态复跑（12-20 11:30）：**1751 passed / 5 skipped**。
+- 没做的：1m 的 kline cache parquet 里还有 3,036,911 行同类坏行（cn_fund 1,057,291 / cn_stock 766,957 / cn_index 662,939 /
+  global_cryptoswap 527,128 / cn_cb 18,960 / cn_future 3,576 / us_stock 60），重建量数十 GB，待裁决。
+
+**ROLLBACK:** `cp versions/m3-12-zero-ohlc-20261220/*.before` 回原位（3 个源文件 + 1 个测试），删 `tests/test_zero_ohlc_rows.py`。
+数据回滚：`codebased_hist.tar.gz` 解包覆盖 `data/market/kline/codebased/`；`timebased_1d/`、`stale_csv/` 按相对路径 `mv` 回。
+
 ## m3-11-collector-fix — 2026-12-19（用户裁决 14:42Z；快照于 `versions/m3-11-collector-fix-20261219/`）
 
 **改了什么:**
