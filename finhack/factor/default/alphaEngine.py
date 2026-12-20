@@ -202,6 +202,8 @@ def coviance(x, y, window=10):
     return covariance(x, y, window)
 def covariance(x, y, window=10):
     window=int(window)
+    if window < 1:   # 【全面测试第二轮】窗口 0 原返回整列 NaN 而不报错，与其余滚动算子口径不一致
+        raise FormulaEvalError(f"covariance 的窗口必须 ≥1（收到 {window}）")
     if type(x)==type(()):
         x=x[0]
     if type(y)==type(()):
@@ -215,6 +217,8 @@ def corr(x, y, window=10):
     return correlation(x, y, window)
 def correlation(x, y, window=10):
     window=int(window)
+    if window < 1:   # 【全面测试第二轮】窗口 0 原返回整列 NaN 而不报错，与其余滚动算子口径不一致
+        raise FormulaEvalError(f"correlation 的窗口必须 ≥1（收到 {window}）")
     if type(x)==type(()):
         x=x[0]
     if type(y)==type(()):
@@ -778,6 +782,11 @@ def np_regbeta(arr,B,window=10):
 
 def regbeta(A,B,window=0):
     window=int(window)
+    # 【全面测试第二轮 2026-12-20】window=0 原表示「全样本」：对早期行做全样本回归 = 用到未来数据（前缀不变性
+    # 对拍实测截断前后最大差 0.93），而默认值恰是 0——两参写法 regbeta($close,$open) 就是一个前视因子，且不经任何
+    # 防泄漏守卫。生产 alphalist 零处使用 regbeta，直接拒绝；要长窗口语义请显式给窗口。
+    if window < 1:
+        raise FormulaEvalError(f"regbeta 的窗口必须 ≥1（收到 {window}）：0 = 全样本回归会用到未来数据 [M4-1 防泄漏]")
     grouped=A.groupby('code')
     ts_all=[]
     for name,group in grouped:
@@ -805,6 +814,14 @@ def regbeta(A,B,window=0):
 def smean(x,n,m):
     return sma(x,n,m)   
 def sma(x,n,m=2):
+    # 【全面测试第二轮 2026-12-20】N=0 原除零得 ±inf（实测 sma($close,0,2) 末值 -inf）、N<0 照算不误——
+    # 与其余滚动算子「窗口必须 ≥1」对齐；N 仍是原值，不取整（alpha101 有小数窗口写法）
+    try:
+        _n = float(n)
+    except (TypeError, ValueError):
+        _n = float('nan')
+    if not _n >= 1:
+        raise FormulaEvalError(f"sma/smean 的 N 必须 ≥1（收到 {n!r}）")
     x = x.fillna(0)
     sma_all=[]
     grouped=x.groupby('code')
@@ -831,6 +848,14 @@ def np_sma(arr, n,m):
 
 
 def sma(df,n,m=2):
+    # 【全面测试第二轮 2026-12-20】N<1 拒绝——模块里 sma 定义了两次，本定义覆盖了上面同名旧定义，以这里为准
+    # （原 N=0 除零得 ±inf、负 N 照算不误；N 仍是原值，不取整——alpha101 有小数窗口写法）
+    try:
+        _n = float(n)
+    except (TypeError, ValueError):
+        _n = float('nan')
+    if not _n >= 1:
+        raise FormulaEvalError(f"sma/smean 的 N 必须 ≥1（收到 {n!r}）")
     grouped=df.groupby('code')
     ts_all=[]
     for name,group in grouped:
