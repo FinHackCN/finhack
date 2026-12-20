@@ -83,12 +83,20 @@ def calibrate(paper_run_dir: str, real_fills_path: str,
     real = pd.read_parquet(real_fills_path) if ext == '.parquet' \
         else pd.read_csv(real_fills_path)
     for col in ('symbol', 'side', 'price', 'ts'):
-        assert col in real.columns, f'实盘成交缺列 {col}'
+        if col not in real.columns:
+            raise ValueError(f'实盘成交缺列 {col}')  # 【fulltest-r2 L-4】assert 在 -O 下失效、traceback 形态
     pairs = _pair(paper, real)
     if pairs.empty:
         return {'ok': False, 'reason': '无可配对成交（时间窗/标的/方向无交集）',
                 'n_pairs': 0}
     d = pairs['diff_bp'].dropna()
+    import math
+    if d.empty or not all(math.isfinite(float(x)) for x in d):
+        # 【fulltest 2026-12-20 M-7】价差为空/非有限时此前写出 "mean_bp": NaN（非法 JSON）；
+        # 改为明确失败返回（上游成交价非法，需先修数据再对拍）。
+        return {'ok': False,
+                'reason': '价差为空或含非有限值（paper/实盘成交价非法），无法判定',
+                'n_pairs': int(len(pairs)), 'n_valid': int(len(d))}
     stats = {
         'ok': True,
         'n_paper': len(paper), 'n_real': len(real), 'n_pairs': len(pairs),

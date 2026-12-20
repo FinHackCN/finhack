@@ -44,9 +44,13 @@ def _d(v) -> str:
 def _cash_delta(side: str, px: float, vol: float, comm: float, tax: float) -> float:
     """单笔成交对现金的影响（BUY 为负、SELL 为正）。"""
     amt = px * vol
-    if str(side).upper() == 'BUY':
+    # 【fulltest-r2 L-3】未知 side 此前静默当 SELL（现金方向算反）；枚举形态 Side.BUY 也识别
+    s = str(getattr(side, 'value', side)).upper().rsplit('.', 1)[-1]
+    if s in ('BUY', 'SHORT_CLOSE'):
         return -(amt + comm + tax)
-    return amt - comm - tax
+    if s in ('SELL', 'SHORT_OPEN'):
+        return amt - comm - tax
+    raise ValueError(f'未知 side: {side!r}（期望 BUY/SELL）')
 
 
 def _match_fills(paper: pd.DataFrame, bt: pd.DataFrame
@@ -406,20 +410,40 @@ def render_attribution(rep: Dict[str, Any], daily: pd.DataFrame,
     return '\n'.join(lines) + '\n'
 
 
+def _positive_float(s: str) -> float:
+    """argparse 类型：阈值须为有限正数（此前 0/负/NaN/inf 被静默接受）。"""
+    import argparse
+    import math
+    v = float(s)
+    if not (math.isfinite(v) and v > 0):
+        raise argparse.ArgumentTypeError(f'须为有限正数，得到 {s!r}')
+    return v
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description='paper vs 回测 NAV 对账（M8-2）')
     ap.add_argument('--project', default='.', help='demo_project 根目录')
     ap.add_argument('--run_id', required=True, help='paper run_id')
     ap.add_argument('--bt_prefix', required=True,
                     help='回测基线 VendorResult 落盘前缀（<dir>/<name>）')
-    ap.add_argument('--threshold_bp', type=float, default=DEFAULT_THRESHOLD_BP)
+    ap.add_argument('--threshold_bp', type=_positive_float, default=DEFAULT_THRESHOLD_BP)
     args = ap.parse_args(argv)
-    run_dir = os.path.join(paper_root(args.project), args.run_id)
+    from finhack.trader.unitrader.paper_ledger import resolve_run_dir
+    try:
+        run_dir = resolve_run_dir(args.project, args.run_id)
+    except ValueError as e:
+        ap.error(str(e))
     rep = reconcile(run_dir, args.bt_prefix, threshold_bp=args.threshold_bp)
     print(f"[RECON] 报告落盘: {rep['out_dir']}")
     print(f"[RECON] days={rep['days']} breaches={rep['breaches']} "
           f"matched={rep['fills_matched']} p_only={rep['paper_only']} "
           f"b_only={rep['bt_only']}")
+    if rep.get('days', 0) == 0:
+        # 【fulltest-r2】回测基线/paper 表缺失时此前静默 rc=0（0 天对账被当成功）
+        import sys
+        print(f"[RECON] 对账 0 天：paper 表或回测基线缺失/无交集（run={run_dir} bt={args.bt_prefix}）",
+              file=sys.stderr)
+        return 1
     return 0
 
 

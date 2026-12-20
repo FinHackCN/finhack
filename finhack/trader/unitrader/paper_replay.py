@@ -224,7 +224,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.run_id:
         ap.error('需要 --run_id（或 --list）')
-    run_dir = f"{paper_root(args.project)}/{args.run_id}"
+    if args.date:
+        # 【fulltest 2026-12-20 M-8】非法日期此前静默接受（rc=0 且输出与合法日期相同）
+        try:
+            args.date = pd.Timestamp(args.date).strftime('%Y-%m-%d')
+        except (ValueError, TypeError, OverflowError):
+            ap.error(f'--date 非法日期：{args.date!r}（须为 YYYY-MM-DD）')
+    from finhack.trader.unitrader.paper_ledger import resolve_run_dir
+    try:
+        run_dir = resolve_run_dir(args.project, args.run_id)
+    except ValueError as e:
+        ap.error(str(e))
     if args.validate:
         rep = validate_against_snapshots(run_dir)
         print(json.dumps(rep, ensure_ascii=False, indent=2)
