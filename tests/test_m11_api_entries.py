@@ -434,10 +434,10 @@ def test_41_native_property():
         dt = np.dtype(k)
         if dt.kind == 'b':
             v = np.bool_(rnd.choice([True, False]))
-        elif dt.kind == 'u':
-            v = dt.type(rnd.randrange(0, 256))
-        elif dt.kind == 'i':
-            v = dt.type(rnd.randrange(-10**6, 10**6))
+        elif dt.kind in 'iu':
+            # 合并整理修正：按 dtype 的真实范围取值——numpy 2 对越界整数抛 OverflowError（int8 抽到 ±10^6 必崩）
+            info = np.iinfo(dt)
+            v = dt.type(rnd.randrange(int(info.min), int(info.max)))
         else:
             v = dt.type(rnd.choice([0.5, -1.25, 3.0, rnd.random()]))
         obj = {'a': [v, {'b': np.array([v, v])}, (v,)], 'c': {1: v}}

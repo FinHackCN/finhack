@@ -3872,7 +3872,7 @@ def model_evaluate():
     if not _is_name(mid):
         return jsonify({'error': 'invalid model_id'}), 400
     try:
-        nq = int(request.args.get('n_quantiles', 10) or 10)   # int() 原在 try 外：非整数 → 未处理 500
+        nq = _int_arg('n_quantiles', 10)      # 非整数 → 400 且不回显 int() 原始异常（webui D2）；下面保留 m11 的 ≥ 2 校验
         if nq < 2:
             raise ValueError('n_quantiles 必须 ≥ 2')
         out = evaluate_model(mid, market=request.args.get('market', 'cn_stock'),
