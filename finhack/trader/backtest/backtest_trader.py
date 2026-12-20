@@ -835,6 +835,13 @@ class PriceRelatedSlippage:
         try:
             if hasattr(self.engine, 'trade_center') and order_id in self.engine.trade_center.orders:
                 order = self.engine.trade_center.orders[order_id]
+                # 【R2-04 全面测试第二轮 2026-12-20】终态订单不可撤：此前对已成交 / 已拒单的订单
+                # 调撤单会把状态改写成 CANCELLED（原因「用户撤单」），成交记录被标成撤单。
+                if order.status not in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED):
+                    bt_time = self.context.get('current_dt')
+                    time_str = bt_time.strftime('%Y-%m-%d %H:%M:%S') if bt_time else '--'
+                    Log.logger.warning(f"[{time_str}] 撤单被拒: {order_id} 已是终态 {order.status.value}，不可撤销")
+                    return False
                 # 解冻订单占用的资金（期货/永续合约保证金冻结）
                 frozen_amount = getattr(order, '_frozen_amount', 0)
                 if frozen_amount > 0:
