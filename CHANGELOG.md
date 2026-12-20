@@ -11,6 +11,27 @@
 
 ---
 
+## fulltest-coder — 2026-12-20（快照于 `versions/fulltest-coder-20261220/`；分支 `test/20261220-corelibrary-coder`，未合并）
+
+全面测试班（代码负责会话自测）在 `finhack/core` + `finhack/library` 上做边界值 + 随机输入深测，修两处确定性缺陷；其余 8 条只登记不改。
+
+**改了什么:**
+1. `finhack/library/return_alignment.py::to_date_key`：`float('inf')` / `-inf` 原来抛 OverflowError、`pd.NaT` 抛 ValueError——
+   与「认不出返回 None」的约定不符；上游 `align_daily_returns` 因此在基准日期列混进一个 NaT 时直接崩
+   （本应返回 None，由 `backtest_engine.py` 退回按位置对齐，见其 `pairs is None` 分支）。现在这两类都返回 None。
+2. `finhack/library/parquet_filter.py::time_scalar`：数字边界原来被 pandas 当纳秒纪元（`1678752000` → 1970-01-01
+   00:00:01.678、`20230101` → 1970 年），不报错、静默读空窗口或读全量；现在抛 `KlinePushdownError` 并说明用
+   'YYYYMMDD' / 'YYYY-MM-DD' 字符串或 datetime。**行为变化**只影响把数字当边界传的调用方（仓内调用方都传字符串 /
+   datetime，相关 9 个测试文件修后 218 passed / 23 skipped / 1 xfailed）。
+
+**判定规则:** `tests/test_fulltest_coder_20261220.py`（17 例）必须全绿；修前 12 红 / 24 绿。效果不好按回滚流程恢复。
+
+**只登记不改（全面测试报告 `fulltest/20261220-1502-finhack-dev/report.md`）:** `calculate_regulatory_fees` 对字符串费率 /
+None 金额抛 TypeError、NaN 金额静默返回 NaN（仓内调用方都已转 float，不可达）；`inspectKline` 的 market / freq 不校验且吞异常
+（仓内无调用方）；`library/kline.py` 模块级 `from runtime.constant import *`（项目外 import 即失败，421 行 0 测试）；
+`make_daily_time` 对 `nan` 静默出 NaT；`_to_num` 把 `'1,200'` 静默变 NaN；`DictObj.to_json` 自引用 RecursionError；
+`Config.get_config(None)` TypeError；`get_fees` 对未知市场名静默回落 A 股默认费率。
+
 ## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
 
 用户批准按 `artifacts/backtest-performance-optimization-plan.md`（tasks/08-11月04日-18-42）的 A→C→B 落地；
