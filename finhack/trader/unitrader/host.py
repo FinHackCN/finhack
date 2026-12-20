@@ -331,9 +331,13 @@ class UnitraderHost:
                 try:
                     sub = self._klines.xs(base, level='code')
                     if not sub.empty:
-                        asof = pd.Timestamp(time or self._current_dt)
-                        cutoff = asof.normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
-                        sub = sub[sub.index <= cutoff]
+                        asof = time if time is not None else self._current_dt
+                        if asof is None or pd.isna(asof):
+                            sub = sub.iloc[0:0]  # 【fulltest-r2】宿主时钟未初始化：不回退 K 线（此前 NaT.normalize() 崩溃）
+                        else:
+                            cutoff = pd.Timestamp(asof).normalize() + pd.Timedelta(
+                                hours=23, minutes=59, seconds=59)
+                            sub = sub[sub.index <= cutoff]
                         if not sub.empty:
                             acct_px = float(sub['close'].iloc[-1])
                 except KeyError:

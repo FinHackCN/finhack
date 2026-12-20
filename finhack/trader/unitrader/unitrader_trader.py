@@ -50,22 +50,9 @@ class UnitraderTrader:
                 PaperLedger, make_run_id, paper_root)
             run_id = getattr(self.args, 'run_id', None) or make_run_id(
                 ctx.market, ctx.strategy_name, ctx.freq, match_mode)
-            g = lambda k, d=None: getattr(self.args, k, d)
-            fees_switch = g('paper_fees', None)
-            chan_cfg = {
-                'cash': ctx.cash, 'match_mode': match_mode,
-                'slip_type': g('slip_type', 'pricerelated'),
-                'slip_value': float(g('slip_value', 0.001) or 0),
-                'vol_ratio': float(g('vol_ratio', 0.15) or 0.15),
-                'fees': {
-                    'enabled': (str(fees_switch).lower() == 'on'
-                                if fees_switch is not None
-                                else match_mode == 'bar_replay'),
-                    'commission': float(g('open_commission', 0.0003) or 0.0003),
-                    'min_commission': float(g('min_commission', 5.0) or 5.0),
-                    'stamp_tax': float(g('close_tax', 0.001) or 0.001),
-                },
-            }
+            # 【fulltest-r2 N-2】装配抽为纯函数：显式 0 不再被 `or 默认值` 吞掉
+            from finhack.trader.unitrader.channels import paper_chan_cfg
+            chan_cfg = paper_chan_cfg(self.args, ctx.cash, match_mode)
             channel.connect(chan_cfg)
             ledger = PaperLedger(paper_root(base_dir), run_id, meta={
                 'channel': 'paper', 'match_mode': match_mode,

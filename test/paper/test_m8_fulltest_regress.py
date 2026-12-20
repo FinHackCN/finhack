@@ -388,6 +388,141 @@ def _():
     return all(r[0] for r in res), ' | '.join(r[1] for r in res)
 
 
+# ---------------- 第二轮（2026-12-20 r2：复核同类入口 + 收尾）----------------
+@case('R2-1 connect fees 非法（负/NaN 印花税、≥1 佣金、负最低佣金）→ ValueError；合法 0 允许')
+def _():
+    bad = [raises(ValueError, lambda f=f: PaperChannel().connect(
+        {'match_mode': 'bar_replay', 'fees': dict({'enabled': True}, **f)}))
+        for f in ({'stamp_tax': -0.001}, {'stamp_tax': NAN}, {'commission': 2.0},
+                  {'min_commission': -100.0}, {'commission': NAN})]
+    try:
+        ch = PaperChannel()
+        ch.connect({'match_mode': 'bar_replay', 'fees': {
+            'enabled': True, 'commission': 0.0, 'stamp_tax': 0.0, 'min_commission': 0.0}})
+        ok0 = ch._fees_of(1000.0, 'SELL') == (0.0, 0.0)
+    except Exception as e:  # noqa: BLE001
+        return False, f'合法 0 被拒或未生效: {e}'
+    return ok0 and all(x[0] for x in bad), ' | '.join(x[1] for x in bad if not x[0])
+
+
+@case('R2-2 装配层 paper_chan_cfg：显式 0 原样传入，仅 None 取默认')
+def _():
+    from types import SimpleNamespace
+    from finhack.trader.unitrader.channels import paper_chan_cfg
+    c = paper_chan_cfg(SimpleNamespace(open_commission=0, min_commission=0, close_tax=0,
+                                       vol_ratio=0, slip_value=0), 1e6, 'bar_replay')
+    d = paper_chan_cfg(SimpleNamespace(), 1e6, 'bar_replay')
+    ok = (c['fees']['commission'] == 0.0 and c['fees']['min_commission'] == 0.0
+          and c['fees']['stamp_tax'] == 0.0 and c['vol_ratio'] == 0.0 and c['slip_value'] == 0.0
+          and d['fees']['commission'] == 0.0003 and d['vol_ratio'] == 0.15 and d['slip_value'] == 0.001)
+    return ok, f"显式0: fees={c['fees']} vr={c['vol_ratio']} | 默认: fees={d['fees']} slip={d['slip_value']}"
+
+
+@case('R2-2b 显式 vol_ratio=0 经装配 → connect 清晰报错（不再静默换 0.15）')
+def _():
+    from types import SimpleNamespace
+    from finhack.trader.unitrader.channels import paper_chan_cfg
+    cfg = paper_chan_cfg(SimpleNamespace(vol_ratio=0), 1e6, 'bar_replay')
+    return raises(ValueError, lambda: PaperChannel().connect(cfg))
+
+
+@case('R2-3 _cash_delta 未知 side → ValueError；枚举形态 Side.BUY 识别')
+def _():
+    from finhack.trader.unitrader import paper_reconcile as RC
+    r = raises(ValueError, lambda: RC._cash_delta(None, 10.0, 100, 0, 0))
+    ok = (r[0] and RC._cash_delta('Side.BUY', 10.0, 100, 0, 0) == -1000.0
+          and RC._cash_delta('SELL', 10.0, 100, 0, 0) == 1000.0 and RC._cash_delta('buy', 10.0, 100, 0, 0) < 0)
+    return ok, r[1]
+
+
+@case('R2-4 calibrate 实盘成交缺列 → ValueError（非 assert）')
+def _():
+    tmp = tempfile.mkdtemp(prefix='m8r2reg_')
+    d = _mkrun(tmp)
+    p = os.path.join(tmp, 'bad.csv')
+    pd.DataFrame([{'sym': SYM}]).to_csv(p, index=False)
+    return raises(ValueError, lambda: K.calibrate(d, p, out_dir=os.path.join(tmp, 'rep')))
+
+
+@case('R2-5 run_id 限长：300 字符不抛，截断 ≤120')
+def _():
+    root = tempfile.mkdtemp(prefix='m8r2l_')
+    led = L.PaperLedger(os.path.join(root, 'paper'), 'a' * 300, meta={})
+    return 0 < len(led.run_id) <= 120, f'len={len(led.run_id)}'
+
+
+def _rc(mod, argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = mod.main(argv)
+        except SystemExit as e:
+            rc = e.code
+        except Exception as e:  # noqa: BLE001
+            rc = f'EXC {type(e).__name__}: {e}'
+    return rc, out.getvalue(), err.getvalue()
+
+
+@case('R2-6 读侧 run_id 穿越（../evil、../../x）→ replay / reconcile 均 rc=2')
+def _():
+    from finhack.trader.unitrader import paper_reconcile as RC
+    tmp = tempfile.mkdtemp(prefix='m8r2p_')
+    _mkrun(tmp)
+    os.makedirs(os.path.join(tmp, 'data', 'evil'), exist_ok=True)   # paper 根之外
+    res = []
+    for rid in ('../evil', '../../x'):
+        rc, out, err = _rc(R, ['--project', tmp, '--run_id', rid, '--date', '2024-01-02'])
+        res.append(f'replay {rid}:{rc}')
+        if rc != 2:
+            return False, f'replay {rid} rc={rc} out={out.strip()[:90]!r}'
+        rc2, out2, err2 = _rc(RC, ['--project', tmp, '--run_id', rid, '--bt_prefix', '/nonexistent/bt'])
+        res.append(f'reconcile {rid}:{rc2}')
+        if rc2 != 2:
+            return False, f'reconcile {rid} rc={rc2}'
+    return True, ' '.join(res)
+
+
+@case('R2-6b 合法 run_id 不受影响（对照）')
+def _():
+    tmp = tempfile.mkdtemp(prefix='m8r2ok_')
+    _mkrun(tmp)
+    rc, out, err = _rc(R, ['--project', tmp, '--run_id', 'r1', '--date', '2024-01-02'])
+    return rc == 0 and 'vol=100.0' in out, f'rc={rc} out={out.strip()[-80:]!r}'
+
+
+@case('R2-7 reconcile --threshold_bp 0 / 负 / NaN / inf → rc=2')
+def _():
+    from finhack.trader.unitrader import paper_reconcile as RC
+    res = []
+    for v in ('0', '-5', 'nan', 'inf'):
+        rc, out, err = _rc(RC, ['--project', '/tmp', '--run_id', 'x', '--bt_prefix', '/nonexistent/bt',
+                                '--threshold_bp', v])
+        res.append(f'{v}:{rc}')
+    return all(r.endswith(':2') for r in res), ' '.join(res)
+
+
+@case('R2-8 reconcile 回测基线缺失（0 天）→ rc=1 且有提示')
+def _():
+    from finhack.trader.unitrader import paper_reconcile as RC
+    tmp = tempfile.mkdtemp(prefix='m8r2z_')
+    _mkrun(tmp)
+    rc, out, err = _rc(RC, ['--project', tmp, '--run_id', 'r1', '--bt_prefix', '/nonexistent/bt'])
+    return rc == 1 and '0 天' in (out + err), f'rc={rc} out={out.strip()[:70]!r} err={err.strip()[-110:]!r}'
+
+
+@case('R2-9 get_quotes 宿主时钟未初始化 → 不崩溃（返回空表）')
+def _():
+    from types import SimpleNamespace
+    from finhack.trader.unitrader.host import UnitraderHost
+    h = UnitraderHost.__new__(UnitraderHost)
+    h.channel = SimpleNamespace(positions={})
+    h._klines = pd.DataFrame({'close': [1.0, 2.0]}, index=pd.MultiIndex.from_product(
+        [[SYM], pd.to_datetime(['2024-01-02', '2024-01-03'])], names=['code', 'time']))
+    h._current_dt = None
+    q = h.get_quotes([SYM])
+    return len(q) == 0, f'rows={len(q)}'
+
+
 def main():
     fails = 0
     verbose = bool(os.environ.get('VERBOSE'))

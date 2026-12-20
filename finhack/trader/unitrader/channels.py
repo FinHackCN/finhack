@@ -179,6 +179,33 @@ class IbkrChannel(_StubChannel):
 # Paper 通道：接口的本地模拟实现（数据回放 + 当日收盘撮合）
 # ============================================================
 
+def paper_chan_cfg(args, cash, match_mode: str) -> dict:
+    """paper 通道 connect 配置（纯函数，可测）。
+
+    【fulltest-r2 N-2】原装配写法 float(g(k, d) or d) 把显式 0 静默换成默认：
+    open_commission=0 / min_commission=0 / close_tax=0 / vol_ratio=0 全部失效
+    （与上一班「cash=0 被换成默认百万」同类）。现在仅 None 取默认；显式值
+    （含 0）原样传入，合法性由 PaperChannel.connect 的硬闸判定并清晰报错。
+    """
+    def num(key, default):
+        v = getattr(args, key, None)
+        return default if v is None else float(v)
+    fees_switch = getattr(args, 'paper_fees', None)
+    return {
+        'cash': cash, 'match_mode': match_mode,
+        'slip_type': getattr(args, 'slip_type', None) or 'pricerelated',
+        'slip_value': num('slip_value', 0.001),
+        'vol_ratio': num('vol_ratio', 0.15),
+        'fees': {
+            'enabled': (str(fees_switch).lower() == 'on'
+                        if fees_switch is not None else match_mode == 'bar_replay'),
+            'commission': num('open_commission', 0.0003),
+            'min_commission': num('min_commission', 5.0),
+            'stamp_tax': num('close_tax', 0.001),
+        },
+    }
+
+
 class PaperChannel(ExecutionChannel):
     """paper 模拟通道——与实盘通道同接口，成交按回放行情模拟。
 
@@ -264,6 +291,12 @@ class PaperChannel(ExecutionChannel):
             fees_enabled = bool(fees.pop('enabled', False))
             self.fees.update(fees)
             self.fees['enabled'] = fees_enabled
+        # 【fulltest-r2 N-1】费用参数硬闸（上轮 M-1 的同类入口）：负印花税=卖出凭空生钱、NaN 污染账本
+        for k_, hi in (('commission', 1.0), ('stamp_tax', 1.0), ('min_commission', None)):
+            v_ = self.fees.get(k_)
+            v_ = float(v_) if v_ is not None else 0.0
+            if not (math.isfinite(v_) and v_ >= 0 and (hi is None or v_ < hi)):
+                raise ValueError(f'paper 费用参数非法：{k_}={v_!r}（须为有限非负数，费率另需 <1）')
 
     def attach_ledger(self, ledger) -> None:
         """挂载三张表账本（UnitraderTrader 装配；策略无感知）。"""

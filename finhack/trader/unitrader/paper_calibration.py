@@ -83,7 +83,8 @@ def calibrate(paper_run_dir: str, real_fills_path: str,
     real = pd.read_parquet(real_fills_path) if ext == '.parquet' \
         else pd.read_csv(real_fills_path)
     for col in ('symbol', 'side', 'price', 'ts'):
-        assert col in real.columns, f'实盘成交缺列 {col}'
+        if col not in real.columns:
+            raise ValueError(f'实盘成交缺列 {col}')  # 【fulltest-r2 L-4】assert 在 -O 下失效、traceback 形态
     pairs = _pair(paper, real)
     if pairs.empty:
         return {'ok': False, 'reason': '无可配对成交（时间窗/标的/方向无交集）',
