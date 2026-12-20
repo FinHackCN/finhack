@@ -1,0 +1,13 @@
+NEW_FILES（m3-12-zero-ohlc，2026-12-20）
+tests/test_zero_ohlc_rows.py
+tests/test_kline_cache_dropna.py（追加 3 例：M3-12 段）
+versions/m3-12-zero-ohlc-20261220/NEW_FILES.txt
+
+改动的 3 个文件（.before 在本目录，文件名里的 _ 对应 /）：
+  finhack/collector/tushare/save.py            _process_dataframe_batch：dropna 之后再丢「OHLC 任一 ≤ 0」
+  finhack/kline/default/default_kline.py        _create_parquet 批次过滤 + append 合并过滤
+  demo_project/scripts/build_codebased_parquet.py  drop_incomplete_ohlc + 模块说明（demo_project 不在本 git 仓库）
+
+回滚：cp 本目录 3 个 *.before 回原位（default_kline.py 回滚后 tests/test_kline_cache_dropna.py 的 M3-12 段 3 例会红，
+      需一并 cp tests_test_kline_cache_dropna.py.before 并删 tests/test_zero_ohlc_rows.py）；数据回滚见任务工作区
+      work/repair/backup_m3-12_20261220/（codebased_hist.tar.gz 解包覆盖；timebased_1d/ 按相对路径 mv 回；stale_csv/ 同）

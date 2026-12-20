@@ -842,8 +842,12 @@ class TushareSaver:
 
             # 丢弃无 OHLC 的行：tushare 对当日无成交的合约返回 NULL OHLC(仅有结算价),
             # 这些行对 OHLCV 回测无用且会产生 NaN。对每天都有成交的市场(如A股)无影响。
+            # 【M3-12 2026-12-20】空值之外，任一价格 ≤ 0 的行也丢：上游对无成交日给的是 open/high/low=0、close=昨收、
+            # vol=0（不是空值，能过 dropna；cb_daily 11,732 行 / futures_daily 18,475 行实测），进了三层就是「开盘价 0」
+            # 的 bar。与 build_codebased_parquet.drop_incomplete_ohlc、default_kline 同一口径。
             before = len(new_df)
             new_df = new_df.dropna(subset=['open', 'high', 'low', 'close'])
+            new_df = new_df[~(new_df[['open', 'high', 'low', 'close']] <= 0).any(axis=1)]
             dropped = before - len(new_df)
             if dropped > 0:
                 Log.logger.info(f"{dataname}: 丢弃 {dropped} 行无OHLC数据(无成交日, {before}→{len(new_df)})")

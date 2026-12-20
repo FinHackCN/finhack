@@ -4,6 +4,7 @@ import time
 import logging
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from datetime import datetime
 from pathlib import Path
@@ -390,6 +391,11 @@ class DefaultKline:
                 # 整批都是不完整行时直接跳过：writer 仍由第一个非空批次定 schema。
                 _rows_in = len(batch_df)
                 batch_df = batch_df.dropna(subset=list(self.OHLC_REQUIRED))
+                # 【M3-12 2026-12-20】任一价格 ≤ 0 的行同样不写：无成交日上游给的是 open/high/low=0、close=昨收、
+                # vol=0（不是空值，能过 dropna），口径同 collector save / build_codebased_parquet。按数值化后的值判定，
+                # 不改动落盘的数据本身。
+                _num = batch_df[list(self.OHLC_REQUIRED)].apply(pd.to_numeric, errors='coerce')
+                batch_df = batch_df[(_num.notna().all(axis=1) & ~(_num <= 0).any(axis=1)).values]
                 if len(batch_df) < _rows_in:
                     total_dropped += _rows_in - len(batch_df)
                 if batch_df.empty:
@@ -614,8 +620,13 @@ class DefaultKline:
             # 合并表
             merged_table = pa.concat_tables([existing_table, temp_table])
             # 【M3-9 2026-12-19】旧版本缓存里遗留的 OHLC 不完整行，合并时按同一口径一并清掉
+            # 【M3-12 2026-12-20】任一价格 ≤ 0 的遗留行（无成交日的 open/high/low=0）同样清掉
             _n0 = merged_table.num_rows
             merged_table = merged_table.drop_null(subset=list(self.OHLC_REQUIRED))
+            _gt = [pc.greater(merged_table.column(c), 0) for c in self.OHLC_REQUIRED
+                   if pa.types.is_numeric(merged_table.column(c).type)]
+            if _gt:
+                merged_table = merged_table.filter(pc.and_(*_gt) if len(_gt) > 1 else _gt[0])
             if _n0 - merged_table.num_rows:
                 self.logger.info(f"合并时清掉 OHLC 不完整的数据 {_n0 - merged_table.num_rows} 行")
             

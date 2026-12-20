@@ -125,3 +125,54 @@ def test_append_when_every_new_file_is_incomplete_keeps_old_file(tmp_path, monke
     after = _table(target)
     assert len(after) == len(before) == 2 and set(after['code']) == {'000001.SH'}
     assert not os.path.exists(target + '.tmp') and not os.path.exists(target + '.merge.tmp')
+
+
+# ---------------------------------------------------------------- M3-12（2026-12-20）：开高低任一 ≤ 0 的行同样不进
+# tushare 对无成交日给的是 open=high=low=0、close=昨收、vol=0（不是空值，能过 dropna）；用户裁决：丢弃。
+# 与 tests/test_zero_ohlc_rows.py（collector save / build_codebased_parquet）同一口径。
+
+ZERO_OHL = "2024-01-09 09:30:00+08:00,{c},0.0,0.0,0.0,1.2,0,0"          # 无成交日：开高低=0、收盘=昨收
+LOW_ZERO = "2024-01-10 09:30:00+08:00,{c},1.0,1.1,0.0,1.05,10,10.5"     # 只有 low = 0
+NEG_PRICE = "2024-01-11 09:30:00+08:00,{c},0.1,0.1,-0.1,-0.1,2,0.2"      # 负价格的价差合约（按规则一并丢）
+
+
+def test_create_drops_zero_and_negative_price_rows(tmp_path, monkeypatch):
+    """开高低=0 / low=0 / 负价格的行不写进 parquet；价格正常、只是 volume=0 的行照写。"""
+    _, k = _kline(tmp_path, monkeypatch, 'cn_future')
+    sd = _source(tmp_path, 'cn_future')
+    _write_csv(sd, 'ZC2708.ZCE', [GOOD, ZERO_OHL, LOW_ZERO, NEG_PRICE, NO_VOLUME])
+    assert k._process_year('cn_future', '1d', 2024) is True
+    t = _table(_target(tmp_path, 'cn_future'))
+    assert sorted(t.time.astype(str).str[:10]) == ['2024-01-02', '2024-01-08'], '只留 GOOD 与 volume 为空的 NO_VOLUME'
+    assert bool((t[['open', 'high', 'low', 'close']] > 0).all().all())
+    assert list(t.volume.astype(int)) == [100, 0]                # NO_VOLUME 留下来了（volume 空值落盘时按 0，既有行为，不在过滤列内）
+
+
+def test_create_when_every_row_is_zero_price_writes_no_parquet(tmp_path, monkeypatch):
+    _, k = _kline(tmp_path, monkeypatch, 'cn_future')
+    _write_csv(_source(tmp_path, 'cn_future'), 'ZC2708.ZCE', [ZERO_OHL, ZERO_OHL.replace('01-09', '01-10')])
+    assert k._process_year('cn_future', '1d', 2024) is False
+    assert not os.path.exists(_target(tmp_path, 'cn_future'))
+
+
+def test_append_drops_new_zero_rows_and_cleans_legacy_ones(tmp_path, monkeypatch):
+    """append：新文件里的 0 价行不追加；旧缓存里遗留的 0 价行合并时一并清掉。"""
+    dk_mod, k = _kline(tmp_path, monkeypatch, 'cn_future')
+    sd = _source(tmp_path, 'cn_future')
+    _write_csv(sd, 'ZC2708.ZCE', [GOOD])
+    assert k._process_year('cn_future', '1d', 2024) is True
+    target = _target(tmp_path, 'cn_future')
+    legacy = _table(target)
+    dirty = legacy.iloc[[0]].copy()                                  # 模拟旧版本留下的 0 价行
+    dirty['time'] = dirty['time'] + pd.Timedelta(days=20)
+    dirty[['open', 'high', 'low']] = 0.0
+    dirty['close'] = 801.4
+    pq.write_table(pa.Table.from_pandas(pd.concat([legacy, dirty], ignore_index=True), preserve_index=False), target)
+
+    _write_csv(sd, 'A2605.DCE', [GOOD2, ZERO_OHL])                  # 新 code：1 行正常 + 1 行 0 价
+    _, k2 = _kline(tmp_path, monkeypatch, 'cn_future', append=True)
+    k2._append_to_parquet(sd, target, ['ZC2708.ZCE.csv', 'A2605.DCE.csv'])
+
+    t = _table(target)
+    assert len(t) == 2 and set(t['code']) == {'ZC2708.ZCE', 'A2605.DCE'}
+    assert bool((t[['open', 'high', 'low', 'close']] > 0).all().all()), '旧缓存里的 0 价行与新文件里的 0 价行都不应留下'

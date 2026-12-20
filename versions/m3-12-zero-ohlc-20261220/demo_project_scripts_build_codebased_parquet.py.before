@@ -1,0 +1,220 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+build_codebased_parquet.py —— 直接生成 codebased/{market}/1d/{year}.parquet (flat, reader 批量查询用)
+
+为什么需要它: 原管线 collector save(增量) -> tb2cb -> cache(kline cache) 会把历史年份的 flat parquet
+覆盖坏(save 只导近期 -> timebased 老年份空 -> tb2cb 只产 1 只股票的 CSV -> cache 用残缺 CSV 覆盖好 parquet)。
+本脚本绕开那条断链, 直接从完整源生成:
+  - tushare 市场(cn_stock/cn_index/cn_cb/cn_fund/cn_future/global_fx): 读 DB 日线表
+  - crypto 市场(global_cryptospot/global_cryptoswap): 读 timebased 1d(由 convert_1m_to_1d 产出)
+
+增量: 默认只重建"当前年 + 行数残缺(<MIN_OK_ROWS)的年份"; 历史完整年份不动 -> 不会再被覆盖坏。
+      首次修复用 --full 全量重生所有年份。
+
+行口径(2026-12-19 起): 与 finhack collector save 导 CSV 的口径一致——open/high/low/close 任一为空的行不落盘
+(drop_incomplete_ohlc)。tushare 对一批指数、无成交的期货合约只返回 close; 此前本脚本直灌不丢,
+同一个市场 CSV 层干净而 parquet 层大面积 NaN(cn_index 1d 2026 实测 1,666,851 行里 1,283,477 行不完整)。
+
+用法:
+  python scripts/build_codebased_parquet.py                      # 增量: 当前年 + 残缺年, 所有市场
+  python scripts/build_codebased_parquet.py --market cn_stock    # 单市场
+  python scripts/build_codebased_parquet.py --full               # 全量重生(首次修复用)
+  python scripts/build_codebased_parquet.py --market cn_stock --year 2021  # 指定年
+"""
+import os, sys, glob, argparse
+import sqlite3
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(SCRIPT_DIR)
+KLINE = os.path.join(PROJECT, 'data', 'market', 'kline')
+DB = os.path.join(PROJECT, 'data', 'db', 'tushare.sqlite')
+
+# tushare 市场 -> DB 日线表(crypto 无 DB 日线, 走 timebased)
+MARKET_TABLE = {
+    'cn_stock':   'astock_price_daily',
+    'cn_index':   'astock_index_daily',
+    'cn_cb':      'cb_daily',
+    'cn_fund':    'fund_daily',
+    'cn_future':  'futures_daily',
+    'global_fx':  'fx_daily',
+}
+# crypto: 1d 由 convert_1m_to_1d 从 1m 重采样; us_stock: 同上(2026-09 起有双源 1m, 无 tushare 1d 表)
+TIMEBASED_MARKETS = ['global_cryptospot', 'global_cryptoswap', 'us_stock']
+ALL_MARKETS = list(MARKET_TABLE.keys()) + TIMEBASED_MARKETS
+MIN_OK_ROWS = 10000   # parquet 行数低于此视为残缺(如被覆盖坏的 ~242 行), 需重建
+STD_COLS = ['time', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount']
+# 与 finhack/finhack/collector/tushare/save.py::_process_dataframe_batch 末尾的 dropna 同一组列
+OHLC_COLS = ['open', 'high', 'low', 'close']
+
+
+def drop_incomplete_ohlc(d, label):
+    """丢弃 OHLC 不完整的行(口径同 collector save), 打印丢弃数量。"""
+    n0 = len(d)
+    d = d.dropna(subset=OHLC_COLS)
+    n = n0 - len(d)
+    if n:
+        print(f"    {label}: 丢弃 {n:,} 行无OHLC数据(只有 close / 无成交等), {n0:,}→{len(d):,}")
+    return d
+
+
+def out_path(market, year):
+    return os.path.join(KLINE, 'codebased', market, '1d', f'{year}.parquet')
+
+
+def is_ok(market, year):
+    """该年 parquet 是否完整(存在且行数>=MIN_OK_ROWS)"""
+    p = out_path(market, year)
+    if not os.path.exists(p):
+        return False
+    try:
+        return pq.read_table(p, columns=['code']).num_rows >= MIN_OK_ROWS
+    except Exception:
+        return False
+
+
+# 表 -> 源列映射(标准列: open/high/low/close/vol/amount)。不同表列名不同(fx 是 bid_*/tick_qty)
+COLMAP = {
+    'fx_daily': {'open': 'bid_open', 'high': 'bid_high', 'low': 'bid_low', 'close': 'bid_close', 'vol': 'tick_qty', 'amount': None},
+}
+_DEFAULT_COLS = {'open': 'open', 'high': 'high', 'low': 'low', 'close': 'close', 'vol': 'vol', 'amount': 'amount'}
+
+# 【P0-B1】各市场日线 parquet 时区表：与 finhack/finhack/library/market_context.py MARKET_CONFIG
+# 的 tz 字段保持一致。未列出的市场沿用 Asia/Shanghai(与存量 parquet 口径一致)。
+MARKET_TZ = {
+    'us_stock': 'America/New_York',
+}
+
+
+def from_db(table, year):
+    """从 DB 日线表读一年 -> 标准 DataFrame"""
+    cm = COLMAP.get(table, _DEFAULT_COLS)
+    src = ['ts_code', 'trade_date', cm['open'], cm['high'], cm['low'], cm['close'], cm['vol']]
+    if cm['amount']:
+        src.append(cm['amount'])
+    sql = f"SELECT {','.join(src)} FROM {table} WHERE trade_date LIKE '{year}%'"
+    con = sqlite3.connect(f'file:{DB}?mode=ro', uri=True)
+    try:
+        rows = con.execute(sql).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        return None
+    d = pd.DataFrame(rows, columns=src)
+    d['code'] = d['ts_code'].astype(str)
+    d['time'] = pd.to_datetime(d['trade_date'], format='%Y%m%d', errors='coerce') + pd.Timedelta(hours=9, minutes=30)
+    d = d.dropna(subset=['time'])
+    d['time'] = d['time'].dt.tz_localize('Asia/Shanghai')
+    d['volume'] = pd.to_numeric(d[cm['vol']], errors='coerce').fillna(0).astype('int64')
+    d['open'] = pd.to_numeric(d[cm['open']], errors='coerce')
+    d['high'] = pd.to_numeric(d[cm['high']], errors='coerce')
+    d['low'] = pd.to_numeric(d[cm['low']], errors='coerce')
+    d['close'] = pd.to_numeric(d[cm['close']], errors='coerce')
+    d['amount'] = pd.to_numeric(d[cm['amount']], errors='coerce') if cm['amount'] else 0.0
+    d = drop_incomplete_ohlc(d, f'{table} {year}')
+    return d[STD_COLS]
+
+
+def from_timebased(market, year):
+    """从 timebased 1d 读一年 -> 标准 DataFrame(crypto 用)。文件名可能是 *merged.csv 或 {market}_kline_1d.csv"""
+    tb_dir = os.path.join(KLINE, 'timebased', market, '1d', str(year))
+    files = glob.glob(os.path.join(tb_dir, '**', '*.csv'), recursive=True)
+    if not files:
+        return None
+    dfs = []
+    for f in files:
+        try:
+            df = pd.read_csv(f, header=None, names=STD_COLS)
+            # 兼容个别带表头的文件
+            if df['open'].astype(str).str.contains('open').any():
+                df = pd.read_csv(f)
+                if not {'time', 'code'}.issubset(df.columns):
+                    continue
+                df = df[[c for c in STD_COLS if c in df.columns]]
+            dfs.append(df)
+        except Exception as e:
+            print(f"    跳过 {f}: {e}")
+    if not dfs:
+        return None
+    d = pd.concat(dfs, ignore_index=True)
+    # 【P0-B1】按市场本地时区落戳：原硬编码 Asia/Shanghai 会把 us_stock 的美东戳换算成
+    # 上海钟面，夏令时切换处同文件出现 21:30/22:30 双时间戳，横截面算子 groupby(time) 分裂。
+    # cn/hk/crypto 维持 Asia/Shanghai(与存量 parquet 一致)；us 用美东(钟面 09:30 恒定)。
+    d['time'] = pd.to_datetime(d['time'], errors='coerce', utc=True).dt.tz_convert(
+        MARKET_TZ.get(market, 'Asia/Shanghai'))
+    d = d.dropna(subset=['time'])
+    d['volume'] = pd.to_numeric(d['volume'], errors='coerce').fillna(0).astype('int64')
+    for c in ['open', 'high', 'low', 'close', 'amount']:
+        d[c] = pd.to_numeric(d[c], errors='coerce')
+    d['code'] = d['code'].astype(str)
+    d = drop_incomplete_ohlc(d, f'{market} {year}')
+    return d[STD_COLS]
+
+
+def write_parquet(market, year, df):
+    p = out_path(market, year)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tbl = pa.Table.from_pandas(df[STD_COLS], preserve_index=False)
+    pq.write_table(tbl, p)
+    return p
+
+
+def years_for(market):
+    """该市场有哪些年份有数据(DB 表里的年 / timebased 1d 的年目录)"""
+    if market in MARKET_TABLE:
+        con = sqlite3.connect(f'file:{DB}?mode=ro', uri=True)
+        try:
+            ys = [r[0] for r in con.execute(
+                f"SELECT DISTINCT substr(trade_date,1,4) FROM {MARKET_TABLE[market]} ORDER BY 1")]
+        finally:
+            con.close()
+        return [y for y in ys if y and y.isdigit()]
+    else:
+        tb = os.path.join(KLINE, 'timebased', market, '1d')
+        return sorted([d for d in os.listdir(tb) if d.isdigit()]) if os.path.isdir(tb) else []
+
+
+def process(market, force_full, only_year):
+    src = 'db' if market in MARKET_TABLE else 'timebased'
+    cur_year = str(pd.Timestamp.utcnow().tz_convert('Asia/Shanghai').year)
+    years = years_for(market)
+    if only_year:
+        years = [only_year] if only_year in years else ([only_year] if src == 'db' else [])
+    print(f"[{market}] 源={src}, 年份范围={years[0] if years else '-'}~{years[-1] if years else '-'} ({len(years)}年)")
+    built = skipped = 0
+    for y in years:
+        need = force_full or y == cur_year or not is_ok(market, y)
+        if not need:
+            skipped += 1
+            continue
+        df = from_db(MARKET_TABLE[market], y) if src == 'db' else from_timebased(market, y)
+        if df is None or df.empty:
+            print(f"  {y}: 无数据, 跳过")
+            continue
+        write_parquet(market, y, df)
+        print(f"  {y}: ✅ 写 {len(df):,} 行")
+        built += 1
+    print(f"[{market}] 完成: 重建 {built}, 跳过(已完整) {skipped}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--market', default='all', help='市场名或 all')
+    ap.add_argument('--full', action='store_true', help='全量重生(默认只重建当前年+残缺年)')
+    ap.add_argument('--year', default=None, help='只处理指定年')
+    args = ap.parse_args()
+    mkts = ALL_MARKETS if args.market == 'all' else [args.market]
+    for m in mkts:
+        if m not in ALL_MARKETS:
+            print(f"❗ 未知市场: {m}; 可选: {ALL_MARKETS}"); continue
+        try:
+            process(m, args.full, args.year)
+        except Exception as e:
+            import traceback; print(f"[{m}] 失败: {e}"); traceback.print_exc()
+
+
+if __name__ == '__main__':
+    main()
