@@ -25,6 +25,8 @@ import types
 import pandas as pd
 import pytest
 
+from conftest import TimeProxy
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TPL_CONF = os.path.join(ROOT, 'finhack', 'widgets', 'templates', 'empty_project', 'data', 'config')
 
@@ -436,7 +438,7 @@ class TestMysqlConnectHint:
         import pymysql
         import finhack.library.db_adpter.mysql_adapter as ma
         import finhack.library.monitor as mon
-        monkeypatch.setattr(mon.time, 'sleep', lambda s: None)          # 重试不等待
+        monkeypatch.setattr(mon, 'time', TimeProxy())                    # 重试不等待；不动全局 time.sleep
         calls, logged = [], []
         monkeypatch.setattr(ma.Log, 'logger', types.SimpleNamespace(
             error=lambda msg: logged.append(msg), warning=lambda *a: None, info=lambda *a: None))

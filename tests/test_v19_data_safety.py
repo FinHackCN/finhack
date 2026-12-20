@@ -28,10 +28,11 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from conftest import FakeDataInterface, make_daily_bars
+from conftest import FakeDataInterface, make_daily_bars, TimeProxy, patch_tushare_collector_no_sleep
 
 A, B = '000001.SZ', '600036.SH'
 TOKEN_ERR = '您的token不对，请确认。'
+_REAL_TIME_SLEEP = time.sleep      # 模块导入时的真函数：下面有对赌用例盯着它不被夹具换掉
 
 
 # ===========================================================================
@@ -277,10 +278,20 @@ def collector_db(tmp_path, monkeypatch):
     monkeypatch.setenv('FINHACK_CONFIG_DIR', str(cfg) + os.sep)
     monkeypatch.setattr(ap.tsAStockPrice, 'CHECKPOINT_DIR', str(tmp_path / 'ckpt'))
     os.makedirs(str(tmp_path / 'ckpt'), exist_ok=True)
-    monkeypatch.setattr(ap.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(ap, 'time', TimeProxy())       # 不等待重试；不动全局 time.sleep（见 test_collector_db_fixture_keeps_global_time_sleep）
     DbAdapterFactory._adapters.clear()
     DB._adapters.clear()
     return DB, ap
+
+
+def test_collector_db_fixture_keeps_global_time_sleep(collector_db):
+    """夹具只能让采集器「不等待」，不能动全局 time.sleep。
+
+    【全面测试第三轮 2026-12-21】原写法 monkeypatch.setattr(ap.time, 'sleep', …) 改的是 time 模块本身：打桩期间
+    同进程里所有靠 time.sleep 计时的后台线程（DataInterface 每个实例一条缓存清理线程，整份全量跑到这里已有 80 多条）
+    集体变成死循环，本用例所在的 TestCollectorGaps 慢到像卡死。现在只替换采集器模块手里的 time 引用。
+    """
+    assert time.sleep is _REAL_TIME_SLEEP
 
 
 def _d(days):
@@ -411,7 +422,7 @@ def tushare_env(tmp_path, monkeypatch):
     (cfg / 'db.conf').write_text(f'[tushare]\ntype=sqlite\ndb=tushare\npath={dbp}\n', encoding='utf-8')
     (cfg / 'alert.conf').write_text('[default]\nkey=test\nenable=False\ndingtalk_webhook=\nfeishu_webhook=\n', encoding='utf-8')
     monkeypatch.setenv('FINHACK_CONFIG_DIR', str(cfg) + os.sep)
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
+    patch_tushare_collector_no_sleep(monkeypatch)      # 不等待重试；不动全局 time.sleep：只换采集器各模块手里的 time
     from finhack.library.db import DB
     from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
     DbAdapterFactory._adapters.clear()
