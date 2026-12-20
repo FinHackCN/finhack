@@ -2615,7 +2615,7 @@ def sched_task_op(sub):
     """单任务操作: <name>/run | <name>/log | <name>(PUT改/DELETE删)"""
     import requests as _rq
     # r2 D9：sub 未校验即拼代理 URL——只放行 <name> 或 <name>/<action>（防 ../ 越出 /api/tasks/ 前缀）
-    if not _is_id(sub, r'^[\w.-]+(/[\w.-]+)?$'):
+    if len(sub) > 120 or '..' in sub or not _is_id(sub, r'^[\w.-]+(/[\w-]+)?$'):   # 长度/点序列/action 段三重收紧
         return jsonify({'ok': False, 'error': 'invalid task op（须为 <name> 或 <name>/<action>）'}), 400
     hdr = {'X-Token': _sched_token()}
     url = f'{_SCHED_URL}/api/tasks/{sub}'
