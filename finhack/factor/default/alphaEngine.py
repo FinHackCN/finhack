@@ -69,6 +69,11 @@ def _domain_scope(domain='factor'):
         _DOMAIN_TLS.domain = old
 
 
+# 【全面测试 2026-12-20 M4】calc 的「不支持字段」跳过名单按整词匹配：原来用子串 `in`，
+# $capex / $market_cap / $capacity / $escape_ratio 这类正常字段被当成 cap 静默算成空 Series
+# （/factor/trial 返回空，而批量链 computeAlpha 没有这份名单、能算出来——两条链口径不一）。
+_SKIP_FIELD_RE = re.compile(r'(?<![A-Za-z0-9_])(indneutralize|cap|filter|self|banchmarkindex)(?![A-Za-z0-9_])')
+
 _FUTURE_REF_MSG = ("防泄漏语法隔离[M4-1]: 负向引用（shift/delay 负数期、fwd()）仅 label 域合法，"
                    "因子表达式绝不能引用未来数据。标签 DSL 见 finhack/factor/default/labelEngine.py")
 
@@ -455,10 +460,13 @@ def delay(df, period=1):
     try:
         _p = int(period)
     except (TypeError, ValueError):
-        _p = 1
+        # 【全面测试 2026-12-20 M4】原来兜底成 _p=1 只影响守卫，真正 shift 仍用原始 period，报的是 pandas 的错
+        raise FormulaEvalError(f"delay/shift 的期数必须是整数，收到 {period!r}") from None
     if _p < 0 and _current_domain() != 'label':
         raise FormulaEvalError(_FUTURE_REF_MSG + f" [delay 运行期负期 {period}]")
-    df=df.groupby('code').shift(period)
+    # 【全面测试 2026-12-20 M4】用解析出的整数期：delay(x, 3.0) / shift(x, 3e0) 这类「浮点写法的整数期」
+    # 原来守卫放行后在 pandas 里报错，而 delta(x, 3.0) 能算——两个算子口径对齐
+    df=df.groupby('code').shift(_p)
     if len(df.index.names)==3:
         df=df.droplevel(1)
     return df
@@ -927,6 +935,14 @@ def _preflight_formula(formula):
         tree = ast.parse(src.strip(), mode='eval')      # 与 eval() 同口径：eval 模式、先去掉首尾空白
     except SyntaxError as e:
         return f"SyntaxError: {e.msg}（公式第 {e.lineno} 行第 {e.offset} 列附近）"
+    # 【全面测试 2026-12-20 M4】属性访问一律拒绝：eval 的沙箱只是「空内建 + 算子表」，
+    # `df.__init__.__globals__['__builtins__']['__import__']('os')` 这类属性链能直接取回真内建
+    # （公式入口未鉴权、server 默认绑 0.0.0.0，等于任意代码执行）。公式取列只走 df['列名']，
+    # 正常公式不需要任何属性访问；这一条对含 lambda 的公式同样生效（原来含 lambda 就整体跳过检查）。
+    _attrs = sorted({n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)})[:8]
+    if _attrs:
+        return ("FormulaEvalError: 公式里不允许属性访问（.name / .__globals__ 等），只支持算子与 $字段："
+                + ', '.join(_attrs))
     if re.search(r'\b(lambda|for)\b', src):
         return None          # 含 lambda / 推导式：其中的名字是局部绑定的，名字检查不做（保守放行）
     unknown = sorted({n.id for n in ast.walk(tree)
@@ -1504,11 +1520,23 @@ class alphaEngine():
         - 缺字段 / 公式求值异常 / 单参 sum 等非法算子用法 / 负向引用 → Log.error + 抛 FormulaEvalError
           （raise ... from 原始异常），调用方可捕获感知。"""
         # 跳过当前引擎不支持的公式（依赖行业/市值/基准等外部数据）
-        for todo in ['indneutralize', 'cap', 'filter', 'self', 'banchmarkindex']:
-            if todo in formula:
-                Log.logger.warning(f"calc 跳过不支持的公式字段 [{todo}]: {str(formula)[:80]}")
-                return pd.Series()
-        formula = alphaEngine._prep_formula(formula, _domain=_domain)
+        # 【全面测试 2026-12-20 M4】公式必须是字符串：None / 数字 / 列表进来时原来在 `todo in formula` 与
+        # .replace 上冒裸 TypeError / AttributeError，违反本函数「只抛 FormulaEvalError」的契约
+        if not isinstance(formula, str):
+            raise FormulaEvalError(f"公式必须是字符串，收到 {type(formula).__name__}: {str(formula)[:80]}")
+        # 跳过当前引擎不支持的公式（依赖行业/市值/基准等外部数据）；整词匹配见 _SKIP_FIELD_RE
+        _skip = _SKIP_FIELD_RE.search(formula)
+        if _skip:
+            Log.logger.warning(f"calc 跳过不支持的公式字段 [{_skip.group(0)}]: {str(formula)[:80]}")
+            return pd.Series()
+        try:
+            formula = alphaEngine._prep_formula(formula, _domain=_domain)
+        except FormulaEvalError:
+            raise
+        except Exception as e:   # noqa: BLE001 —— 语法预处理只做文本 / AST 变换，这里炸了就是公式本身坏
+            # 含 ? 的坏语法（三元转换）、十万项长链的 AST 递归等，原来以裸 SyntaxError / RecursionError 冒出
+            raise FormulaEvalError(
+                f"公式语法错误/无法解析 [{name}] {type(e).__name__}: {e} | 公式: {str(formula)[:200]}") from e
         col_list = alphaEngine.get_col_list(formula)
         # 【B132】加载数据之前先做静态预检（label 域有自己的算子命名空间，不在这里判名字）
         if _domain == 'factor':
@@ -1540,7 +1568,16 @@ class alphaEngine():
         if isinstance(res, pd.DataFrame):
             res = res.iloc[:, 0]
         if not isinstance(res, pd.Series):
-            res = pd.Series(res, index=df.index)
+            # 【全面测试 2026-12-20 M4】公式只写了个算子名（结果是函数对象）/ 字符串字面量时，
+            # 原来在 pd.Series(...) 里冒裸 TypeError / ValueError——结果不是数值的按求值失败报
+            if callable(res) or isinstance(res, (str, bytes, bytearray, dict, list, tuple, set)):
+                raise FormulaEvalError(
+                    f"公式结果不是数值 [{name}]: 得到 {type(res).__name__} | 公式: {str(formula)[:120]}")
+            try:
+                res = pd.Series(res, index=df.index)
+            except Exception as e:   # noqa: BLE001
+                raise FormulaEvalError(
+                    f"公式结果不是数值 [{name}] {type(e).__name__}: {e} | 公式: {str(formula)[:120]}") from e
         if save and not res.empty:
             res.name = name
             factorManager.saveFactors(res.to_frame(name=name), [name], market, freq)
