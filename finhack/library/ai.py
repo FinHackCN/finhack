@@ -1,5 +1,9 @@
 from finhack.library.config import Config
-from runtime.constant import *
+try:
+    from runtime.constant import *          # noqa: F401,F403 —— 项目内正常路径（项目自己的运行期常量）
+except ImportError:                         # 【全面测试 D5】项目外 import（装好包直接 import / 单测 / Notebook）不该在这里就崩
+    from finhack.library.runtime_paths import LazyProjectValue
+    BASE_DIR = LazyProjectValue('BASE_DIR')  # 第一次被当路径用时才解析；没有项目 → 清晰报错，不落到 'None/…'
 from openai import OpenAI
 import os
 

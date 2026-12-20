@@ -11,6 +11,17 @@
 
 ---
 
+## library-runtime-lazy — 2026-12-21（用户裁决「4 要」；快照于 `versions/library-runtime-lazy-20261221/`）
+
+**改了什么:** `finhack/library/kline.py`、`data.py`、`ai.py` 原来在模块级 `from runtime.constant import *`——`runtime` 是项目里的包，
+装好 finhack 后在项目外（`import finhack.library.data`、单测、Notebook）一 import 就 `ModuleNotFoundError: No module named 'runtime'`
+（全面测试第一轮登记的 D5；`kline.py` 421 行 0 测试引用也有这个原因）。现在项目内照旧；项目外用 `runtime_paths.LazyProjectValue` 占位：
+第一次被当路径用（str / os.fspath / f-string / 拼接）时才去 `runtime.constant` 取，没有项目就报 `UserFacingError`（说清去项目目录运行或设
+`FINHACK_PROJECT_PATH`），绝不落到 `'None/…'` 这种路径上。`core/loader/*` 的同类写法没动——loader 只在项目内由命令行加载。
+
+**判定规则:** `tests/test_library_importable_outside_project.py`（5 例：三个模块项目外可 import、项目外用路径是清晰报错、有项目时惰性值解析成真值）全绿；
+修前 5 红。效果不好按回滚流程恢复。
+
 ## fulltest-integration-decisions — 2026-12-20（合并整理班：用户裁决落地；快照于 `versions/fulltest-integration-decisions-20261220/`；分支 `test/20261220-fulltest-integration`）
 
 用户对合并整理班列出的 5 条行为分歧「全部按建议来」：

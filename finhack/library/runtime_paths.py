@@ -131,3 +131,54 @@ def vendor_python(env_name='finhack', vendor=None):
 
 def dc_tasks_yaml():
     return os.environ.get(DC_TASKS_YAML_ENV) or _DC_TASKS_YAML_DEFAULT
+
+
+class LazyProjectValue:
+    """项目运行期常量（runtime.constant.X）的惰性占位。
+
+    【全面测试 D5 / 用户裁决 2026-12-21】finhack/library 的 kline.py、data.py、ai.py 原来在模块级
+    `from runtime.constant import *`——项目外（装好包直接 import、单测、Notebook）一 import 就崩。
+    现在项目内照旧走那条 import；项目外用本类占位：第一次被当成路径用（str / os.fspath / f-string / 拼接）时
+    才去 runtime.constant 取，取不到就抛 UserFacingError，绝不落到 'None/…' 这种路径上。
+    好处是「先 import、后进项目」也能拿到真值（旧写法在 import 时刻就定死了）。"""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name):
+        self._name = name
+
+    def _resolve(self):
+        v = runtime_value(self._name)
+        if not v:
+            from finhack.library.user_error import UserFacingError
+            raise UserFacingError(
+                f"不在 finhack 项目内（或没有经 finhack 命令行启动）：取不到 runtime.constant.{self._name}。"
+                f"请在项目目录下运行 finhack 命令，或设置 {PROJECT_PATH_ENV}=<项目路径>。")
+        return str(v)
+
+    def __str__(self):
+        return self._resolve()
+
+    def __fspath__(self):
+        return self._resolve()
+
+    def __format__(self, format_spec):
+        return format(self._resolve(), format_spec)
+
+    def __add__(self, other):
+        return self._resolve() + other
+
+    def __radd__(self, other):
+        return other + self._resolve()
+
+    def __eq__(self, other):
+        return self._resolve() == other
+
+    def __hash__(self):
+        return hash(self._resolve())
+
+    def __bool__(self):
+        return bool(runtime_value(self._name))      # 没有项目：按「没有这个路径」处理，不在这里抛
+
+    def __repr__(self):
+        return f"<runtime.constant.{self._name}（惰性，未在项目内解析）>"

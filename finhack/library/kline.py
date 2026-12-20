@@ -4,7 +4,12 @@ import re
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
-from runtime.constant import *
+try:
+    from runtime.constant import *          # noqa: F401,F403 —— 项目内正常路径（项目自己的运行期常量）
+except ImportError:                         # 【全面测试 D5】项目外 import 不该在这里就崩
+    from finhack.library.runtime_paths import LazyProjectValue
+    DATA_DIR = LazyProjectValue('DATA_DIR')
+    FACTORS_CACHE_DIR = LazyProjectValue('FACTORS_CACHE_DIR')
 from tqdm import tqdm
 import logging
 import concurrent.futures
