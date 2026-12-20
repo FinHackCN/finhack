@@ -3829,7 +3829,13 @@ def _cli_task(argv, cwd, label):
 def run_collector():
     """tushare 数据采集/修复。body: {action:'run'|'fix', start_date?, end_date?, auto?}"""
     from runtime.constant import BASE_DIR
-    data = _json_object()
+    # 【合并整理修正】run 入口的非对象 JSON 请求体：按 m1 的对赌用「返回 400」而不是 abort——
+    # m1 的测试直接调用视图函数（绕过 before_request 守卫），要求视图不得抛异常。
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'error': '请求体须为 JSON 对象'}), 400
     action = str(data.get('action', '') or '')
     if not action:
         return jsonify({'error': '缺少必填参数: action（run/fix/stop/count）'}), 400
@@ -3880,7 +3886,13 @@ def run_collector():
 def run_kline_cache():
     """K线缓存重建。body: {market?, freq?, year?, force?}（缺省=全市场全频率）。"""
     from runtime.constant import BASE_DIR
-    data = _json_object()
+    # 【合并整理修正】run 入口的非对象 JSON 请求体：按 m1 的对赌用「返回 400」而不是 abort——
+    # m1 的测试直接调用视图函数（绕过 before_request 守卫），要求视图不得抛异常。
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'error': '请求体须为 JSON 对象'}), 400
     argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'kline', 'cache',
             f'--project_path={BASE_DIR}']
     for k in ('market', 'freq', 'year'):
