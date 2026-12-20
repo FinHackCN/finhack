@@ -185,8 +185,18 @@ _DEFAULT = {
 
 
 def get_market_config(market: str) -> dict:
-    """返回指定市场的完整配置；未知市场返回安全默认。"""
-    return dict(MARKET_CONFIG.get(market, _DEFAULT))
+    """返回指定市场的完整配置；未知市场返回安全默认。
+
+    【M7-06 全面测试 2026-12-20】返回值与全局表彻底独立：fees / funding 子字典一并拷贝——
+    此前是浅拷贝，调用方改返回值的 cfg['fees'][...] 会直接污染 MARKET_CONFIG（单一来源被改写）。
+    """
+    cfg = MARKET_CONFIG.get(market, _DEFAULT)
+    out = dict(cfg)
+    if isinstance(out.get('fees'), dict):
+        out['fees'] = dict(out['fees'])
+    if isinstance(out.get('funding'), dict):
+        out['funding'] = dict(out['funding'])
+    return out
 
 
 def list_markets() -> List[str]:
@@ -303,7 +313,9 @@ def get_account_type(market: str) -> str:
 
 
 def get_funding_config(market: str) -> Optional[dict]:
-    return get_market_config(market).get('funding', None)
+    """资金费率配置；返回独立副本（【R2-05】与 get_market_config 同口径，改返回值不污染全局表）。"""
+    cfg = MARKET_CONFIG.get(market, _DEFAULT).get('funding', None)
+    return dict(cfg) if isinstance(cfg, dict) else cfg
 
 
 def benchmark_code(market: str):

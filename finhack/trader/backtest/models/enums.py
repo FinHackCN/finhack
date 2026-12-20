@@ -525,36 +525,39 @@ class OrderStatus(BaseEnum):
     OTHER = "OTHER"
 
     # 常用状态集合（避免代码中重复创建列表）
-    PENDING_STATUSES = frozenset({PENDING_NEW, NEW})
-    ACTIVE_STATUSES = frozenset({NEW, PARTIALLY_FILLED})
-    FILLED_STATUSES = frozenset({PARTIALLY_FILLED, FILLED})
-    TERMINAL_STATUSES = frozenset({FILLED, CANCELLED, REJECTED, EXPIRED})
-    CANCELLABLE_STATUSES = frozenset({PENDING_NEW, NEW, PARTIALLY_FILLED})
-
-    # 兼容旧版本的小写值
-    _COMPAT_MAP = {
-        "pending": PENDING_NEW,
-        "submitted": NEW,
-        "filled": FILLED,
-        "partially_filled": PARTIALLY_FILLED,
-        "cancelled": CANCELLED,
-        "rejected": REJECTED,
-    }
+    # 常用状态集合 PENDING/ACTIVE/FILLED/TERMINAL/CANCELLABLE_STATUSES 与旧版小写别名表 _COMPAT_MAP
+    # 【R2-06 全面测试第二轮 2026-12-20】定义在本类之后（见下方「OrderStatus 状态集合与别名表」）：
+    #   - 放在类体里会被 Enum 当成成员（曾多出 6 个伪成员，cls._COMPAT_MAP[key] 变成给字符串
+    #     做下标 → from_value('FILLED') 抛 TypeError，断点恢复含终态订单的上下文必崩）；
+    #   - 类体执行期 FILLED 等名字还是裸字符串值而非成员，装进 dict / frozenset 的不是成员本身。
 
     @classmethod
     def from_value(cls, value: Any, default: Optional['OrderStatus'] = None) -> Optional['OrderStatus']:
-        """从值获取订单状态，支持旧版本小写值的兼容"""
+        """从值获取订单状态。
+
+        依次按：已是成员 → 规范名（不区分大小写）→ 旧版小写别名 → 值（不区分大小写）；
+        都找不到时回 default，default 为 None 则抛 ValueError（与基类文档契约一致）。
+        【R2-06】原实现先查 _COMPAT_MAP——它被 Enum 当成成员后是个字符串，'FILLED'.lower()
+        命中别名表就抛 TypeError，规范名 'NEW' 则落到基类后返回 None（恢复后订单状态丢失）。
+        """
         if value is None:
             return default
-
-        value_str = str(value).lower()
-
-        # 检查兼容映射
-        if value_str in cls._COMPAT_MAP:
-            return cls._COMPAT_MAP[value_str]
-
-        # 使用父类方法
-        return super().from_value(value, default)
+        if isinstance(value, cls):
+            return value
+        name = str(value).strip()
+        member = cls.__members__.get(name)
+        if member is not None:
+            return member
+        low = name.lower()
+        compat = cls._COMPAT_MAP
+        if isinstance(compat, dict) and low in compat:
+            return compat[low]
+        for m in cls:
+            if str(m.value).lower() == low:
+                return m
+        if default is not None:
+            return default
+        raise ValueError(f"OrderStatus 中没有找到与 '{value}' 匹配的订单状态")
 
     def can_transition_to(self, new_status: 'OrderStatus') -> bool:
         """
@@ -614,6 +617,24 @@ class OrderStatus(BaseEnum):
     def is_cancellable(self) -> bool:
         """是否可以撤销"""
         return self in self.CANCELLABLE_STATUSES
+
+
+# OrderStatus 状态集合与别名表（必须是成员本身，且在类定义之后赋值；理由见类体内注释）
+OrderStatus.PENDING_STATUSES = frozenset({OrderStatus.PENDING_NEW, OrderStatus.NEW})
+OrderStatus.ACTIVE_STATUSES = frozenset({OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED})
+OrderStatus.FILLED_STATUSES = frozenset({OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED})
+OrderStatus.TERMINAL_STATUSES = frozenset({OrderStatus.FILLED, OrderStatus.CANCELLED,
+                                           OrderStatus.REJECTED, OrderStatus.EXPIRED})
+OrderStatus.CANCELLABLE_STATUSES = frozenset({OrderStatus.PENDING_NEW, OrderStatus.NEW,
+                                              OrderStatus.PARTIALLY_FILLED})
+OrderStatus._COMPAT_MAP = {
+    "pending": OrderStatus.PENDING_NEW,
+    "submitted": OrderStatus.NEW,
+    "filled": OrderStatus.FILLED,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "cancelled": OrderStatus.CANCELLED,
+    "rejected": OrderStatus.REJECTED,
+}
 
 
 class TimeInForceEnum(BaseEnum):
