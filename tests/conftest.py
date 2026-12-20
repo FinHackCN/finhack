@@ -223,3 +223,28 @@ def dc_factory(monkeypatch):
     yield _make
     for dc in created:
         dc.close()
+
+
+# ---------------------------------------------------------------------------
+# 【全面测试第二轮 2026-12-20】MySQL 测试硬闸：仓内所有真 MySQL 测试都写死连 127.0.0.1:3307 的测试容器，
+# 但一直没有闸门——3307 一旦被转发到生产实例（3306）、或有人在 3307 起了真库，夹具里的 DROP DATABASE 照样执行。
+# 这里在收集前把 pymysql.connect 换成带闸的版本：连上后查 @@port，不是 3307 就断开并抛错；
+# 每次连接把 host / port / user / 库名 / 对方 @@port 记到 FINHACK_TEST_DB_PROBE_LOG（不记密码）。
+# 闸门装不上就 fail-closed：把 FINHACK_TEST_MYSQL 置 0，真 MySQL 测试整段跳过，而不是无闸运行。
+# ---------------------------------------------------------------------------
+_tests_dir = os.path.dirname(os.path.abspath(__file__))
+if _tests_dir not in sys.path:
+    sys.path.insert(0, _tests_dir)
+try:
+    import pymysql as _pymysql
+except ImportError:                      # 没装 pymysql：没有真 MySQL 测试，不需要闸门
+    _pymysql = None
+if _pymysql is not None:
+    try:
+        from mysql_test_gate import install_mysql_test_gate
+        install_mysql_test_gate(_pymysql, log_path=os.environ.get('FINHACK_TEST_DB_PROBE_LOG') or None)
+    except Exception as _gate_error:     # noqa: BLE001
+        os.environ['FINHACK_TEST_MYSQL'] = '0'
+        import warnings as _warnings
+        _warnings.warn(f'MySQL 测试硬闸未装上（{_gate_error!r}）：已置 FINHACK_TEST_MYSQL=0，真 MySQL 测试本轮跳过',
+                       RuntimeWarning)
