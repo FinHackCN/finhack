@@ -15,6 +15,7 @@ adapter 规则表的 0.0 从未进过扣费路径。
      套 5 元最低佣金；cn 系（券商惯例 5 元）不受影响；CLI 显式传参仍最高优先。
 """
 from argparse import Namespace
+from datetime import date, datetime
 
 import pytest
 
@@ -226,3 +227,41 @@ def test_markets_without_regulatory_fees_are_unchanged(market):
                                            'sec_fee', 'trading_activity_fee'))
     assert tc._calculate_regulatory_fees(12345.6, Side.SELL) == 0.0
     assert tc._calculate_tax(12345.6, Side.SELL) == 12345.6 * settings['close_tax']
+
+
+# ---------------------------------------------------------------------------
+# 港股印花税：规则表 vs 引擎 versioned 模式（2026-12-20 用户裁决：规则表 v2000 基线不动）
+#   v20210801 增量的值本来就是 2021-08-01 起的真实税率 0.001（== 引擎硬编码的 0.0010），无需改；
+#   唯一的不一致是基线 v2000 写 0.001（2021-08-01 之前真实为 0.0013）——以 strict xfail 登记，修表那天会以 XPASS 报出来。
+# ---------------------------------------------------------------------------
+
+def _hk_engine_versioned_stamp_rate(d):
+    """引擎 versioned 模式下、日期 d 的港股卖出印花税率（扣掉监管费后的税费 / 成交额）。"""
+    from finhack.trader.backtest.engine.trade_center import TradeCenter
+    from finhack.trader.backtest.models.enums import Side
+    ctx = _make_context('hk_stock', '1d', 100000)
+    ctx['settings']['rule_mode'] = 'versioned'
+    tc = TradeCenter(ctx)
+    tc.context['current_dt'] = datetime(d.year, d.month, d.day, 10, 0)
+    amount = 1_000_000.0
+    return (tc._calculate_tax(amount, Side.SELL) - tc._calculate_regulatory_fees(amount, Side.SELL)) / amount
+
+
+def _hk_rule_table_stamp_rate(d):
+    import importlib
+    calc = getattr(importlib.import_module(_ADAPTER_CALCULATORS['hk_stock'][0]), 'HKStockCommissionCalculator')
+    return calc.get_commission_info('00005.HK', d)['stamp_tax_sell']
+
+
+@pytest.mark.parametrize('d', [date(2021, 8, 2), date(2024, 2, 1)])
+def test_hk_stamp_tax_rule_table_equals_engine_from_2021_08(d):
+    """对赌：2021-08-01 起，规则表给的港股卖出印花税率 == 引擎 versioned 模式的税率（都是 0.001）。"""
+    assert _hk_rule_table_stamp_rate(d) == 0.001
+    assert _hk_engine_versioned_stamp_rate(d) == pytest.approx(0.001)
+
+
+@pytest.mark.xfail(strict=True, reason='规则表 v2000 基线写 0.001，与 2021-08-01 之前的真实税率 0.0013'
+                                       '（引擎硬编码）不一致；用户裁决基线暂不动（2026-12-20）——修表后本例 XPASS 即去掉标记')
+def test_hk_stamp_tax_rule_table_equals_engine_before_2021_08():
+    """登记：2021-08-01 之前规则表（0.001）≠ 引擎（0.0013）。"""
+    assert _hk_rule_table_stamp_rate(date(2021, 7, 31)) == _hk_engine_versioned_stamp_rate(date(2021, 7, 31))
