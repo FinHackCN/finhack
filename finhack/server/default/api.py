@@ -528,7 +528,7 @@ def backtest_download(instance_id):
     """A7(产物归档)：回测 pkl 原始文件下载（attachment）。定位逻辑与 quantstats 一致。"""
     import re as _re
     from runtime.constant import DATA_DIR
-    if not __is_id(instance_id, r'^[\w-]+$'):
+    if not _is_id(instance_id, r'^[\w-]+$'):
         return jsonify({'error': 'invalid instance_id'}), 400
     bt_dir = os.path.join(DATA_DIR, 'backtest')
     files = glob.glob(os.path.join(bt_dir, f'*{instance_id}*.pkl'))
@@ -786,7 +786,7 @@ def run_backtest():
     if vendor not in VENDOR_ENV:
         return jsonify({'error': f'未知 vendor: {vendor}（可选: {",".join(VENDOR_ENV)}）'}), 400
     import re as _re
-    if not __is_id(vendor, r'^\w+$'):
+    if not _is_id(vendor, r'^\w+$'):
         return jsonify({'error': 'invalid vendor'}), 400
     if vendor == 'unitrader':
         # 实盘通道（qmt/ctp/binance/ibkr）接口已定型但未授权——误选直接 400，不裸跑
@@ -970,11 +970,11 @@ def factor_corr():
     懒加载，首次 ~30-60s，10min TTL 缓存。top_n 硬上限 12。"""
     import re as _re
     name = request.args.get('name')
-    if not name or not __is_id(name, r'^\w+$'):
+    if not name or not _is_id(name, r'^\w+$'):
         return jsonify({'error': 'invalid name'}), 400
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
-    if not __is_id(market, r'^\w+$') or not __is_id(freq, r'^\w+$'):
+    if not _is_id(market, r'^\w+$') or not _is_id(freq, r'^\w+$'):
         return jsonify({'error': 'invalid market/freq'}), 400
     if freq == '1m':
         # 同 /factor_detail：分析引擎为日频口径，1m 降采样后等同 1d，拒绝以免误导。
@@ -1927,7 +1927,7 @@ def strategy_file_delete():
         return jsonify({'error': 'name 必填'}), 400
     if confirm != name:
         return jsonify({'error': 'confirm 须回显策略名（防误删）'}), 400
-    if not __is_id(name, r'^\w+$') or not __is_id(market, r'^\w+$'):
+    if not _is_id(name, r'^\w+$') or not _is_id(market, r'^\w+$'):
         return jsonify({'error': 'invalid name/market'}), 400
     base = os.path.realpath(_strategies_dir(market))
     path = os.path.realpath(os.path.join(base, name + '.py'))
@@ -3436,7 +3436,7 @@ def sched_history():
     import glob as _g
     task = request.args.get('task', '')
     limit = _int_arg('limit', 20, lo=1, hi=100)
-    if not task or not __is_id(task, r'^[\w.-]+$'):
+    if not task or not _is_id(task, r'^[\w.-]+$'):
         return jsonify({'error': 'task 必填（名称仅允许字母数字._-）'}), 400
     # 调度日志目录：logs/sched/{task}/*.log（按调度器约定）
     from runtime.constant import BASE_DIR as _BD
