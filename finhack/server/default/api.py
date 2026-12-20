@@ -10,7 +10,7 @@ import time
 import pickle
 import glob
 
-from flask import Blueprint, jsonify, request, send_from_directory
+from flask import Blueprint, jsonify, request, send_from_directory, abort, make_response
 
 def _native(obj):
     """递归转 numpy 类型为 python 原生（JSON 可序列化）。
@@ -22,6 +22,8 @@ def _native(obj):
         return [_native(v) for v in obj]
     if isinstance(obj, np.floating):
         return float(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
     if isinstance(obj, np.integer):
         return int(obj)
     if isinstance(obj, np.ndarray):
@@ -31,6 +33,40 @@ def _native(obj):
 def nj(obj):
     """jsonify 但先把 numpy 类型转原生。"""
     return jsonify(_native(obj))
+
+def _int_arg(name, default, lo=None, hi=None):
+    """查询参数取整数：缺失/空串取默认值；不是整数直接 400。
+
+    【fulltest M11-04 2026-12-20】此前 10 处分页/限额参数直接 int(request.args.get(...))，非数字入参
+    （page=abc / NaN / 1e3）抛 ValueError → 未处理 → 500；/api/backtests 这类未认证的列表入口一打就中。"""
+    raw = request.args.get(name)
+    if raw is None or str(raw).strip() == '':
+        val = int(default)
+    else:
+        try:
+            val = int(str(raw).strip(), 10)
+        except ValueError:
+            abort(make_response(jsonify({'error': f'参数 {name} 须为整数'}), 400))
+    if lo is not None:
+        val = max(lo, val)
+    if hi is not None:
+        val = min(hi, val)
+    return val
+
+
+def _float_arg(name, default):
+    """查询参数取有限浮点数：缺失/空串取默认值；不是数、或非有限（NaN/Inf）直接 400。"""
+    raw = request.args.get(name)
+    if raw is None or str(raw).strip() == '':
+        return float(default)
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        val = float('nan')
+    if val != val or val == float('inf') or val == float('-inf'):
+        abort(make_response(jsonify({'error': f'参数 {name} 须为有限数值'}), 400))
+    return val
+
 
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
@@ -119,6 +155,8 @@ def factors():
     from finhack.factor.default.factorManager import factorManager
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid market/freq'}), 400
     return jsonify(factorManager.list_factors(market=market, freq=freq))
 
 
@@ -134,6 +172,20 @@ def factor_data():
     start = request.args.get('start')
     end = request.args.get('end')
     code = request.args.get('code')
+    # 【fulltest M11-03 2026-12-20】name/market/freq 进路径拼接、start/end 进日期解析、code 进代码清单：
+    # 此前完全不校验（同文件其余 40 余处同类参数都有 ^\w+$ 校验）——未认证 GET 可把路径拼到数据根之外。
+    if not name or not re.match(r'^\w+$', name):
+        return jsonify({'error': 'invalid name'}), 400
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid market/freq'}), 400
+    if code:
+        _codes = [c.strip() for c in code.split(',') if c.strip()]
+        if not _codes or not all(re.match(r'^[\w.-]+$', c) for c in _codes):
+            return jsonify({'error': 'invalid code'}), 400
+    for _label, _val in (('start', start), ('end', end)):
+        if _val is not None and str(_val).strip() != '':
+            if not re.match(r'^\d{4}-\d{2}-\d{2}$|^\d{8}$', str(_val).strip()):
+                return jsonify({'error': f'invalid {_label}（须为 YYYY-MM-DD 或 YYYYMMDD）'}), 400
     di = get_data_interface()
     df = di.get_factors(factor_names=[name], codes=code.split(',') if code else None,
                         market=market, freq=freq, start_date=start, end_date=end)
@@ -325,8 +377,8 @@ def backtests():
         pass  # 见下方 sel 循环后过滤
 
     has_page = bool(request.args.get('page') or request.args.get('size') or fq_strategy or fq_market or fq_vendor)
-    page = max(1, int(request.args.get('page', 1) or 1))
-    size = min(200, max(1, int(request.args.get('size', 50) or 50)))
+    page = _int_arg('page', 1, lo=1)
+    size = _int_arg('size', 50, lo=1, hi=200)
     total = len(files)
     sel = files[(page - 1) * size: page * size] if has_page else files[:50]
     result = []
@@ -440,8 +492,8 @@ def backtest_detail(instance_id):
 
     # 交易分页
     all_trades = r.get('trades', []) or []
-    page = max(1, int(request.args.get('page', 1)))
-    size = min(500, max(1, int(request.args.get('size', 50))))
+    page = _int_arg('page', 1, lo=1)
+    size = _int_arg('size', 50, lo=1, hi=500)
     trades_page = all_trades[(page - 1) * size: page * size]
 
     return nj({
@@ -828,7 +880,7 @@ def factor_detail():
         except Exception:
             pass
     try:
-        os_ratio = float(request.args.get('os_ratio', 0.20))
+        os_ratio = _float_arg('os_ratio', 0.20)
     except (TypeError, ValueError):
         os_ratio = 0.20
     os_ratio = max(0.0, min(1.0, os_ratio))               # clamp [0,1]
@@ -950,7 +1002,7 @@ def factor_corr():
     start = request.args.get('start', '20200101')
     end = request.args.get('end', '20210101')
     try:
-        top_n = min(max(int(request.args.get('top_n', 10)), 1), 12)
+        top_n = _int_arg('top_n', 10, lo=1, hi=12)
     except ValueError:
         top_n = 10
     force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
@@ -1241,6 +1293,8 @@ def factor_inspect():
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
     force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid market/freq'}), 400
     out, hit, building = _cached_factor_inspect(market, freq, force=force)
     entry = _FACTOR_INSPECT_CACHE.get((market, freq)) or {}
     return jsonify({
@@ -1717,6 +1771,9 @@ def strategies():
     import glob as _g
     import re
     market = request.args.get('market', 'cn_stock')
+    # 【fulltest M11-03 2026-12-20】market 直接拼进 strategies/<market> 目录并列目录读文件头，此前不校验
+    if market != 'all' and not re.match(r'^\w+$', market):
+        return jsonify({'error': 'invalid market'}), 400
 
     def _scan_one(mk):
         d = _strategies_dir(mk)
@@ -2699,6 +2756,8 @@ def vendor_result():
     import numpy as np
     prefix = request.args.get('prefix', '')
     base = os.path.realpath(_vnd_dir())
+    if not isinstance(prefix, str) or '\x00' in prefix:   # 【fulltest M11-07】非字符串 / 空字节会让 realpath 抛异常 → 500
+        return jsonify({'error': 'invalid prefix'}), 400
     rp = os.path.realpath(prefix)
     if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
         return jsonify({'error': 'invalid prefix'}), 400
@@ -2719,8 +2778,8 @@ def vendor_result():
             peak = np.maximum.accumulate(equity)
             drawdown = (equity / peak - 1).tolist()
     all_trades = [] if (res.trades_df is None or res.trades_df.empty) else res.trades_df.to_dict('records')
-    page = max(1, int(request.args.get('page', 1)))
-    size = min(500, max(1, int(request.args.get('size', 50))))
+    page = _int_arg('page', 1, lo=1)
+    size = _int_arg('size', 50, lo=1, hi=500)
     return nj({
         'prefix': rp, 'vendor': (meta_raw.get('meta') or {}).get('ctx', {}).get('vendor'),
         'summary': res.summary or {}, 'meta': meta_raw.get('meta', {}),
@@ -2742,6 +2801,8 @@ def vendor_download():
                      'trades_df.json', 'trades_df.parquet', 'orders_df.json', 'orders_df.parquet'):
         return jsonify({'error': 'invalid file（仅允许 result/equity_df/trades_df/orders_df 的 json/parquet 后缀段）'}), 400
     base = os.path.realpath(_vnd_dir())
+    if not isinstance(prefix, str) or '\x00' in prefix:   # 【fulltest M11-07】非字符串 / 空字节会让 realpath 抛异常 → 500
+        return jsonify({'error': 'invalid prefix'}), 400
     rp = os.path.realpath(prefix)
     if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
         return jsonify({'error': 'invalid prefix'}), 400
@@ -2762,6 +2823,8 @@ def vendor_result_delete():
     if not prefix:
         return jsonify({'error': 'prefix 必填'}), 400
     base = os.path.realpath(_vnd_dir())
+    if not isinstance(prefix, str) or '\x00' in prefix:   # 【fulltest M11-07】非字符串 / 空字节会让 realpath 抛异常 → 500
+        return jsonify({'error': 'invalid prefix'}), 400
     rp = os.path.realpath(prefix)
     if not rp.startswith(base + os.sep) or '__' in os.path.basename(rp):
         return jsonify({'error': 'invalid prefix'}), 400
@@ -2879,8 +2942,8 @@ def paper_table():
     import pandas as _pd
     df = df.where(_pd.notna(df), None)          # NaN → None（JSON null）
     total = int(len(df))
-    page = max(1, int(request.args.get('page', 1)))
-    size = min(500, max(1, int(request.args.get('size', 50))))
+    page = _int_arg('page', 1, lo=1)
+    size = _int_arg('size', 50, lo=1, hi=500)
     chunk = df.iloc[(page - 1) * size: page * size]
     rows = chunk.to_dict('records')
     for r in rows:                              # ts 列 iso 化（Timestamp 不可 JSON）
@@ -3403,7 +3466,7 @@ def sched_history():
     import re as _re
     import glob as _g
     task = request.args.get('task', '')
-    limit = min(100, max(1, int(request.args.get('limit', 20))))
+    limit = _int_arg('limit', 20, lo=1, hi=100)
     if not task or not _re.match(r'^[\w.-]+$', task):
         return jsonify({'error': 'task 必填（名称仅允许字母数字._-）'}), 400
     # 调度日志目录：logs/sched/{task}/*.log（按调度器约定）
@@ -3462,6 +3525,10 @@ def factor_health():
     from runtime.constant import BASE_DIR as _BD
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
+    # 【fulltest M11-03 2026-12-20】market/freq 直接拼进因子目录并逐目录读 pkl，此前不校验：未认证 GET 可把扫描
+    # （含 pickle 加载）指向任意目录，畸形值还会把 PermissionError 之类直接抛成 500。
+    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+        return jsonify({'error': 'invalid market/freq'}), 400
     fdir = os.path.join(_BD, 'data', 'factors', market, freq)
     if not os.path.isdir(fdir):
         return nj({'ok': True, 'items': [], 'note': f'无因子目录 {market}/{freq}'})
@@ -3734,7 +3801,7 @@ def model_evaluate():
     try:
         out = evaluate_model(mid, market=request.args.get('market', 'cn_stock'),
                              freq=request.args.get('freq', '1d'),
-                             n_quantiles=int(request.args.get('n_quantiles', 10) or 10))
+                             n_quantiles=_int_arg('n_quantiles', 10))
         return nj(out)
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
@@ -3749,7 +3816,7 @@ def model_compare():
     if order not in ('created_at', 'score_ic', 'rank_ic'):
         order = 'created_at'
     return nj(compare_runs(model_ids=ids or None,
-                           limit=int(request.args.get('limit', 30) or 30), order_by=order))
+                           limit=_int_arg('limit', 30), order_by=order))
 
 
 @api_bp.route('/model/daily_toggle', methods=['POST'])

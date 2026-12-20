@@ -223,3 +223,116 @@ def dc_factory(monkeypatch):
     yield _make
     for dc in created:
         dc.close()
+
+
+# ---------------------------------------------------------------------------
+# 【fulltest M11-01 2026-12-20】测试库强制隔离 + 硬闸
+# ---------------------------------------------------------------------------
+# 修之前：本文件只桩 runtime（配置目录落到 /tmp/dummy）——这是「碰巧找不到配置」，不是强制隔离：
+# library/config.py 让环境变量 FINHACK_CONFIG_DIR 优先于 runtime 桩（该变量自述用途就是「脚本/单测显式指定」）。
+# 环境里带着它跑 pytest，用例里的 DB.* 就会读那份 db.conf；线上 db.conf 的 [tushare] 是
+# type=sqlite path=data/db/tushare.sqlite（相对路径，按当前工作目录解析），[finhack] 是非回环 MySQL——
+# 含 DELETE FROM / DROP TABLE 的用例于是打到生产库（12-20 cuoci「夹具清空生产库」事故同型）。
+# 现在：
+#   1. FINHACK_CONFIG_DIR 被强制指向本会话专属的空临时目录（覆盖环境里带来的任何值，启动时回显原值）；
+#   2. 适配器工厂加硬闸：sqlite/duckdb 的目标必须是 :memory: 或临时目录之下，mysql 必须是回环地址，
+#      否则在建立任何连接、落任何盘之前直接抛 RuntimeError。缺键/类型未知的连接节不拦，交给工厂原有的
+#      报错路径（保持既有用例语义）。确有需要（如本机容器把库映射到非临时目录）时，在启动 pytest 的
+#      环境里显式给 FINHACK_TEST_DB_ALLOW=<目录1>:<目录2> 放行。
+# ---------------------------------------------------------------------------
+import atexit as _atexit
+import shutil as _shutil
+import tempfile as _tempfile
+
+_M11_ORIG_CFG_DIR = os.environ.get('FINHACK_CONFIG_DIR') or ''
+_M11_CFG_DIR = _tempfile.mkdtemp(prefix='finhack-test-config-')
+os.environ['FINHACK_CONFIG_DIR'] = _M11_CFG_DIR
+_atexit.register(_shutil.rmtree, _M11_CFG_DIR, True)
+
+_M11_GATE_PROBE = (
+    f"[db-gate] FINHACK_CONFIG_DIR forced -> {_M11_CFG_DIR}; incoming={_M11_ORIG_CFG_DIR or '<unset>'}; "
+    f"db_conf_present={os.path.exists(os.path.join(_M11_CFG_DIR, 'db.conf'))}; "
+    f"cwd={os.getcwd()}; package_root={_PKG_ROOT}"
+)
+print(_M11_GATE_PROBE, file=sys.stderr, flush=True)
+if os.environ.get('FINHACK_TEST_GATE_LOG'):
+    with open(os.environ['FINHACK_TEST_GATE_LOG'], 'a', encoding='utf-8') as _f:
+        _f.write(_M11_GATE_PROBE + '\n')
+
+class FinhackTestDbGateError(ValueError):
+    """测试进程拒绝连接非临时数据库（见本文件 M11-01）。
+
+    继承 ValueError 是有意的：DB.get_adapter 的 `except Exception` 会把其它异常吞成 None（只记一条 error 日志），
+    只有 ValueError 分支会原样向上抛——硬闸必须响亮地失败。"""
+
+
+_M11_GATE_MSG = (
+    "[finhack 测试库硬闸] 测试进程拒绝连接非临时数据库：连接节 '{conn}'（{kind}）的目标 {target!r} 不在放行范围"
+    "（sqlite/duckdb 须为 :memory: 或临时目录之下；mysql 须为回环地址）。"
+    "12-20 cuoci 事故同型：测试夹具带着生产连接串跑用例会清空生产库。"
+    "确属测试专用库时，在启动 pytest 的环境里显式设 FINHACK_TEST_DB_ALLOW=<目录>:<目录> 放行。"
+)
+
+
+def _m11_allowed_roots():
+    roots = [os.path.realpath(_tempfile.gettempdir())]
+    for extra in (os.environ.get('FINHACK_TEST_DB_ALLOW') or '').split(os.pathsep):
+        extra = extra.strip()
+        if extra:
+            roots.append(os.path.realpath(os.path.expanduser(extra)))
+    return roots
+
+
+def _m11_under_allowed_root(path):
+    ap = os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+    for r in _m11_allowed_roots():
+        if ap == r or ap.startswith(r.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _m11_forbidden_target(cfg):
+    """返回 (kind, target) 表示该连接节的目标不允许在测试进程里连接；允许或无法判定时返回 None。"""
+    kind = str(cfg.get('type') or '').strip().lower()
+    if kind in ('sqlite', 'duckdb'):
+        path = str(cfg.get('path') or '').strip()
+        if path in ('', ':memory:'):
+            return None
+        # 与适配器同口径：相对路径按当前工作目录解析
+        ap = path if os.path.isabs(path) else os.path.abspath(os.path.join(os.getcwd(), path))
+        return None if _m11_under_allowed_root(ap) else (kind, ap)
+    if kind == 'mysql':
+        host = str(cfg.get('host') or '').strip().lower()
+        if not host:
+            return None
+        return None if host in ('127.0.0.1', 'localhost', '::1') else (kind, f"{host}:{cfg.get('port', '')}/{cfg.get('db', '')}")
+    return None
+
+
+def install_db_gate():
+    """给 DbAdapterFactory.get_adapter 套硬闸（幂等）。工厂是 DB.get_adapter / DB._recover_sqlite 的唯一入口。"""
+    from finhack.library.db_adpter import adapter_factory as _af
+    orig = _af.DbAdapterFactory.__dict__.get('get_adapter')
+    orig_fn = getattr(orig, '__func__', orig)
+    if getattr(orig_fn, '_m11_gated', False):
+        return orig_fn
+    from finhack.library.config import Config
+
+    def _gated(connection='default'):
+        if isinstance(connection, str):
+            cfg = {str(k).lower(): v for k, v in (Config.get_config('db', connection) or {}).items()}
+            bad = _m11_forbidden_target(cfg)
+            if bad:
+                raise FinhackTestDbGateError(_M11_GATE_MSG.format(conn=connection, kind=bad[0], target=bad[1]))
+        return orig_fn(connection)
+
+    _gated._m11_gated = True
+    _gated._m11_orig = orig_fn
+    _af.DbAdapterFactory.get_adapter = staticmethod(_gated)
+    return _gated
+
+
+try:
+    install_db_gate()
+except Exception as _gate_err:  # 硬闸装不上 = 隔离失效，必须响亮地失败，不能静默放行
+    raise ImportError(f"[finhack 测试库硬闸] 安装失败，测试进程拒绝继续（隔离失效）: {_gate_err!r}")
