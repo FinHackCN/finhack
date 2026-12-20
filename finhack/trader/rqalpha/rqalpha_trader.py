@@ -238,12 +238,14 @@ def _make_fh_stock_decider(fees: dict):
             self.fees = dict(fee_table)
             self.env = None
 
-        def calc(self, args):
+        def calc(self, cost_args):
             from rqalpha.const import SIDE
             from rqalpha.interface import TransactionCost
             from finhack.library.market_context import split_trade_fee
-            amount = float(args.price) * float(args.quantity)
-            commission, tax = split_trade_fee(amount, args.side == SIDE.BUY, self.fees)
+            # 形参不叫 args：参数覆盖检查（tests/test_template_config_coverage.py）会把 args.price 等当成
+            # 框架在读的命令行参数键；这里的 price/quantity/side 是 rqalpha 的 TransactionCostArgs。
+            amount = float(cost_args.price) * float(cost_args.quantity)
+            commission, tax = split_trade_fee(amount, cost_args.side == SIDE.BUY, self.fees)
             return TransactionCost(commission=commission, tax=tax, other_fees=0.0)
 
         def batch_estimate(self, delta_quantities, prices):
