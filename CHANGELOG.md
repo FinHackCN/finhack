@@ -14,7 +14,9 @@
 ## fulltest-m3 — 2026-12-20（快照于 `versions/fulltest-m3-20261220/`）
 
 全面测试班（M3 数据质量与体检）在 `finhack check` 里查出并修掉 10 条确定性缺陷；对赌测试先红后绿
-（`tests/test_fulltest_m3_20261220.py` 16 例 + `tests/test_fulltest_m3_db_guard.py` 1 例；修前 11 红 / 6 绿 → 全绿）。
+（`tests/test_fulltest_m3_20261220.py` 19 例 + `tests/test_fulltest_m3_db_guard.py` 1 例；首批 17 例修前 11 红 / 6 绿，
+另 3 例是变异抽查的补测；全绿）。全量 pytest：修前 1739 passed / 1 failed / 37 skipped / 1 xfailed → 修后 1757 passed / 同 1 红 / 37 skipped / 1 xfailed
+（那个红例 `test_backtest_without_kline_exits_4` 是基线自带，不属本批范围）。
 
 **改了什么:**
 1. `finhack/check/default/default_check.py`
