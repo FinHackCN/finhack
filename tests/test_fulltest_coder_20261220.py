@@ -79,3 +79,10 @@ def test_build_kline_filter_string_window_unchanged(tmp_path):
     f = _write_parquet(str(tmp_path / "y.parquet"))
     flt = build_kline_filter(f, start="2023-03-11", end="2023-03-13", inclusive_end=False)
     assert pq.read_table(f, filters=flt).num_rows == 2       # 03-11、03-12（上界不含）
+
+
+def test_align_daily_returns_dup_bench_day_takes_last():
+    # 规格：基准同一天出现多次取最后一个（补这条是为了杀掉「改成取第一个」的变异——现有 59 例都抓不到）
+    pairs = align_daily_returns(["20240102", "20240103"], [0.1, 0.2],
+                                ["20240102", "20240102", "20240103"], [50.0, 100.0, 101.0])
+    assert pairs == [(1, pytest.approx(0.01))]
