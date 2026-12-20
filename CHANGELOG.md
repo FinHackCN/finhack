@@ -121,6 +121,23 @@ None 金额抛 TypeError、NaN 金额静默返回 NaN（仓内调用方都已转
 - 补回 2026-12-12 leak-guard-fix 的防泄漏对赌测试（当时只进了 versions/ 快照、没进 tests/；变异抽查：静态层 / delta 守卫 / 跳过名单三处变异既有测试各有 2–3 例失败，属性访问检查关闭则只有新增测试能抓到）。
 判定规则：`python -m pytest -q tests/test_m4_fulltest_20261220.py` 须 76 passed；全量 pytest 不得少于修前的 1739 passed。
 回滚：`git revert 2ebe419 c1b96f1`。未修待裁决：单条公式 `9**9**9` 让 worker 持续占 CPU（>20s，纯计算型 DoS）。
+## fulltest-m6 — 2026-12-20（快照于 `versions/fulltest-m6-20261220/`）
+
+全面测试（finhack-m6 班，由代码负责会话自测；测试分支 `test/20261220-fulltest-m6-coder`，未合并）找到并修复三条确定性缺陷。
+对赌 `tests/test_fulltest_m6_coder_20261220.py` 29 例：未修 16 failed / 13 passed → 修后连同相关 12 个测试文件 148 passed。
+
+- **parquet 下推的代码集合归一**（`finhack/library/parquet_filter.py`、`finhack/library/data.py`）：`build_kline_filter` 收到 ndarray / Index / Series 形式的代码集合时抛普通 `ValueError`，调用点只接 `KlinePushdownError`，于是被当成「年份文件读不出来」（默认策略报误导性错误，宽松策略静默返回空）；裸字符串被拆成一组单字符。属 12-20 下推（backtest-slow-paths）引入的回归。**判定规则**：同一份年份文件，codes 用 list / tuple / ndarray / Index / Series / 生成器读出的帧必须逐位相同。
+- **撮合行情价必须是有限正数**（`finhack/trader/backtest/engine/trade_center.py::try_match_orders_sync`）：原来只查 `<= 0`，NaN / inf 能通过并以该价格成交，账户现金被写成 NaN；None 直接 TypeError。**判定规则**：`close` 为 NaN / inf / None / ≤ 0 时订单继续挂着、不产生成交、账户不变。
+- **复权整表版保持价格列 dtype**（`finhack/library/data.py::_apply_adjustment_fast`）：float32 输入被提升成 float64，与逐标的版不等价。**判定规则**：≥30 只走整表版、<30 只走逐标的版，两版的帧必须逐位相同、dtype 相同。
+
+只登记未修：因子表同码同日重复时两版复权结果不同（规格未定）；预加载配置的浮点写法 / 命令行空值覆盖 / 无上限；pyarrow 23.0.1 把 ms / us 带时区 time 列读回 naive（生产文件是 ns，不受影响）。
+
+**第二轮（复核 + 收尾，同日）**——新增 2 处修复，对赌 `tests/test_fulltest_m6_r2_20261220.py` 28 例：未修时 15 failed / 11 passed（当时 26 例，另 2 例拒绝用例后补）→ 修后两轮测试文件 57 passed。
+
+- **A股涨跌停价取整改为四舍五入**（`finhack/trader/backtest/markets/cn_stock/cn_stock_calculator.py`，**行为变更**）：原实现「涨停向下取整、跌停向上取整」并注释为交易所口径，与沪深交易规则（计算结果按四舍五入取至最小变动单位）和真实行情都不符——2024 年主板 14,999 个涨停样本里取整有影响的 7,317 个，实际价 = 四舍五入 7,262 个（99.2%）、= floor 仅 32 个；跌停 2,609 个里四舍五入 2,528 个（96.9%）、ceil 仅 31 个。按原实现约一半交易日涨停价低一分、跌停价高一分，涨跌停校验会拒掉真实可成交的委托（000002.SZ 2024-05-17 前收 8.18，涨停 9.00 被算成 8.99）。乘法改在 Decimal 里做（先走 float 再取整会把恰好的 .xx5 带偏）。本仓 ETF / 美股 / 加密规则表的 `rounding_method` 默认本来就是 round。**判定规则**：涨跌停价 = 前收盘价 × (1 ± 涨跌幅)，按四舍五入取至 0.01；前收盘价为 NaN 按「无前收盘」处理。**影响面**：涨跌停校验与封板判定——回测里贴近涨跌停的委托结果会变，合并前需由维护者确认是否接受基线变化。
+- **`get_factors` / `get_adj_factors` 的代码集合归一**（`finhack/library/data.py`，上一班第 1 条的同类入口）：这两个公开入口对 codes 直接做真值判断，ndarray / Index / Series 形态抛「真值歧义」。**判定规则**：容器形态与 list 形态结果相同。
+- **复核更正**：上一班的 float32 对赌测试是空的——因子夹具对整表版传来的 `codes=None` 抛错，整表版内部回退成逐标的版，带不带修复都通过。第二轮变异抽查（去掉 `astype`）暴露后已修夹具并加「整表版不得回退」断言，该变异现在会被抓到。缺陷本身成立（直接探针：无 `astype` 时整表版出 float64、与逐标的版不相等）。
+- **收尾**：生产 `cn_stock_adj.csv` 1924 万行同码同日重复 = 0（上一班登记的重复因子项现网不触发）；仓内写入端不产出 ms / us 时区列（pyarrow 读回 naive 一项从仓内不可达）；夏令时缺口 / 歧义边界的拒绝路径已补确定性用例（含回拨日的两个 01:30）；公司行为处理器的 NaN 缺口从内置事件源不可达（上游按 `> 0` 过滤），登记不改。
 
 ## backtest-slow-paths — 2026-12-20（快照于 `versions/backtest-slow-paths-20261220/`）
 

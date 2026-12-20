@@ -1199,7 +1199,15 @@ class TradeCenter:
             market_volume = quote.get('volume', 0)  # 【修复】获取市场成交量
             Log.logger.debug(f"[{time_str}] 订单 {order_id} 当前价格: {current_price}, 市场成交量: {market_volume}")
 
-            if current_price <= 0:
+            # 【全面测试 2026-12-20】价格必须是有限正数：NaN / inf 与 0 的比较结果是 False，原来能通过这道检查并
+            # 以该价格成交，把成交额、手续费、账户现金全写成 NaN（之后整场回测的结果都是 NaN）；None / 非数值直接
+            # TypeError。不合法的行情价一律跳过（订单继续挂着），与价格 ≤ 0 同样处理。
+            try:
+                price_invalid = not (current_price > 0 and current_price == current_price
+                                     and current_price != float('inf'))
+            except TypeError:
+                price_invalid = True
+            if price_invalid:
                 Log.logger.debug(f"[{time_str}] 跳过订单 {order_id}: 价格无效 {current_price}")
                 continue
 

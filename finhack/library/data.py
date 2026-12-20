@@ -517,6 +517,11 @@ class DataInterface:
         # 参数标准化
         if isinstance(codes, str):
             codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            # 【全面测试 2026-12-20】ndarray / Index / Series / 生成器一律先物化成 list（本函数的约定就是 list）：
+            # 下游既有按真值判断的地方、也有多次迭代的地方（parquet 下推的代码子句、pandas 侧的 isin），
+            # 容器原样往下传会在那里出错，生成器更会被第一次迭代消费空。
+            codes = list(codes)
         
         if isinstance(start_date, datetime):
             # 如果是datetime对象，保留完整时间信息
@@ -1238,6 +1243,10 @@ class DataInterface:
             DataFrame: 加载的数据，如果失败则返回None
         """
         try:
+            # 【全面测试 2026-12-20】代码集合先物化：生成器只能迭代一次，而下面「下推的代码子句」与「pandas 侧的
+            # isin 兜底」各要用一次（公开入口 get_klines 已归一，这里兜住直接调用本方法的写法）。
+            if codes is not None and not isinstance(codes, list):
+                codes = list(codes)
             # 获取所有涉及的年份
             start_year = start_dt.year
             end_year = end_dt.year
@@ -1797,6 +1806,11 @@ class DataInterface:
         # 参数标准化
         if isinstance(codes, str):
             codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            # 【全面测试 2026-12-20】ndarray / Index / Series / 生成器一律先物化成 list（本函数的约定就是 list）：
+            # 下游既有按真值判断的地方、也有多次迭代的地方（parquet 下推的代码子句、pandas 侧的 isin），
+            # 容器原样往下传会在那里出错，生成器更会被第一次迭代消费空。
+            codes = list(codes)
         
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume']
@@ -2065,6 +2079,8 @@ class DataInterface:
         
         if isinstance(codes, str):
             codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            codes = list(codes)       # 【全面测试第二轮 2026-12-20】ndarray / Index / Series / 生成器先物化：下一行 `if codes` 对多元素容器是真值歧义
         codes = self.clean_codes(codes) if codes else codes      # 【B61】显式传入的代码里混着 None / NaN 时，下面 sorted() 就会炸
         
         # 生成缓存键
@@ -2491,6 +2507,10 @@ class DataInterface:
             logger.debug(f"市场 {market} 不支持复权")
             return pd.DataFrame()
         
+        if isinstance(codes, str):
+            codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            codes = list(codes)       # 【全面测试第二轮 2026-12-20】同上：下一行 `if codes` 对 ndarray / Index / Series 是真值歧义
         cache_key = self._generate_cache_key('adj_factors', market, tuple(sorted(codes)) if codes else None, start_date, end_date)
         
         if use_cache:
@@ -2941,7 +2961,10 @@ class DataInterface:
             for f in fields:
                 v = m[f].to_numpy()
                 # 与逐标的版一致（连运算顺序都一样）：它用 DataFrame.update 回写，update 不覆盖 NaN——对不上因子的行保持原价
-                out[f] = np.where(ok, v * factor / anchor, v)
+                # 【全面测试 2026-12-20】保持输入价格列的 dtype：逐标的版经 DataFrame.update 回写，float32 列仍是
+                # float32；这里直接赋值会把列提升成 float64（随机 150 例与逐标的版不等价）。float64 输入下 astype
+                # 是空操作，结果逐位不变。
+                out[f] = np.where(ok, v * factor / anchor, v).astype(df[f].dtype, copy=False)
             return out
         except Exception as e:
             logger.warning(f"应用复权（整表版）失败: {e}，改用逐标的版")

@@ -77,6 +77,15 @@ def build_kline_filter(parquet_file: str, start=None, end=None, codes: Optional[
             clauses.append(('time', '>=', time_scalar(time_type, start)))
         if end is not None:
             clauses.append(('time', '<=' if inclusive_end else '<', time_scalar(time_type, end)))
-    if codes:
-        clauses.append(('code', 'in', sorted({str(c) for c in codes})))    # 去重排序，便于比对与复用
+    # 【全面测试 2026-12-20】代码集合先归一。此前 `if codes:` 对 numpy 数组 / pandas Index / Series 直接抛
+    # ValueError（真值歧义），调用点只接 KlinePushdownError，于是被当成「这一年读不出来」（默认策略报错、
+    # 宽松策略静默返回空）；裸字符串被拆成一组单字符；不可迭代的东西抛 TypeError。12-20 下推之前 pandas 侧
+    # 的 isin 对这些容器都正常——等于下推引入的回归。
+    if codes is not None:
+        if isinstance(codes, str) or not hasattr(codes, '__iter__'):
+            codes = [codes]                         # 裸字符串 / 标量 = 「一个代码」
+        codes = list(codes)
+    code_set = sorted({str(c) for c in codes}) if codes else []
+    if code_set:
+        clauses.append(('code', 'in', code_set))    # 去重排序，便于比对与复用
     return [clauses] if clauses else None
