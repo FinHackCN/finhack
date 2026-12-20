@@ -248,24 +248,56 @@ class PaperChannel(ExecutionChannel):
         self._clock = None            # 宿主时钟（下单时间戳）
 
     # ---- 连接与订阅（paper：本地即连接）----
+    _MATCH_MODES = ('legacy', 'bar_replay')
+    _SLIP_TYPES = ('none', 'pricerelated', 'fixed')
+
     def connect(self, config: Dict[str, Any]) -> None:
-        if config.get('cash'):
-            self.cash = self.available = float(config['cash'])
-        self.match_mode = str(config.get('match_mode', 'legacy')).lower()
-        self.vol_ratio = float(config.get('vol_ratio', self.vol_ratio))
-        if self.match_mode == 'bar_replay':
+        cfg = config or {}
+        # ---- 配置校验：配置错必须当场报错，不能静默退化 ----
+        # 此前 match_mode 拼错（如 bar_repalys）静默落 legacy（零费用零滑点无 T+1）、
+        # slip_type 拼错静默不滑点、vol_ratio ≤0 永不成交、cash=NaN 让整本账变 NaN、
+        # cash=0 被 `if config.get('cash')` 当缺省忽略（沿用 100 万）。
+        raw_mode = cfg.get('match_mode', 'legacy')
+        mode = str(raw_mode or 'legacy').strip().lower()
+        if mode not in self._MATCH_MODES:
+            raise ValueError(f"[paper] 未知 match_mode={raw_mode!r}；可用: {list(self._MATCH_MODES)}")
+        raw_slip = cfg.get('slip_type', 'pricerelated')
+        slip_type = str(raw_slip or 'none').strip().lower()
+        if slip_type not in self._SLIP_TYPES:
+            raise ValueError(f"[paper] 未知 slip_type={raw_slip!r}；可用: {list(self._SLIP_TYPES)}")
+        vol_ratio = _finite_pos(cfg.get('vol_ratio', self.vol_ratio))
+        if vol_ratio is None:
+            raise ValueError(f"[paper] vol_ratio 须为有限正数: {cfg.get('vol_ratio')!r}")
+        slip_value = float(cfg.get('slip_value', 0.001))
+        if not (math.isfinite(slip_value) and slip_value >= 0):
+            raise ValueError(f"[paper] slip_value 须为有限非负数: {cfg.get('slip_value')!r}")
+        cash_f = None
+        if cfg.get('cash') is not None:
+            try:
+                cash_f = float(cfg.get('cash'))
+            except (TypeError, ValueError):
+                cash_f = None
+            if cash_f is None or not math.isfinite(cash_f) or cash_f < 0:
+                raise ValueError(f"[paper] cash 须为有限非负数: {cfg.get('cash')!r}")
+        # ---- 校验全过才落状态（不留半更新）----
+        if cash_f is not None:
+            self.cash = self.available = cash_f
+        self.match_mode = mode
+        self.vol_ratio = vol_ratio
+        if mode == 'bar_replay':
             # 滑点/费用与回测同参同源：默认 pricerelated 0.001
             # （= trade_center._apply_slippage 引擎默认），费用默认开启
             # （佣金万3最低5元 + 卖出印花税千1，与 trader.conf 同参）
-            self.slip_type = str(config.get('slip_type', 'pricerelated'))
-            self.slip_value = float(config.get('slip_value', 0.001))
-            fees = dict(config.get('fees') or {})
+            self.slip_type = slip_type
+            self.slip_value = slip_value
+            fees = dict(cfg.get('fees') or {})
             fees_enabled = bool(fees.pop('enabled', True))
             self.fees.update(fees)
             self.fees['enabled'] = fees_enabled
         else:
             # legacy 保持零摩擦语义（可显式开费用，供对账实验）
-            fees = dict(config.get('fees') or {})
+            self.slip_type, self.slip_value = 'none', 0.0
+            fees = dict(cfg.get('fees') or {})
             fees_enabled = bool(fees.pop('enabled', False))
             self.fees.update(fees)
             self.fees['enabled'] = fees_enabled
@@ -333,6 +365,8 @@ class PaperChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'  # 带价默认限价（与 unitrader 限价单必填 price 对齐）
+        if not isinstance(symbol, str) or not symbol.strip():
+            return None   # symbol 须为非空字符串（非字符串此前走到 .split 处才 AttributeError）
         vol = _abs_finite_pos(volume)
         if vol is None:
             return None   # 0 / NaN / inf / 非数值：不下单（NaN 此前会以 FILLED 入账把账本变 NaN）
@@ -634,6 +668,34 @@ class OrderTimeoutError(RuntimeError):
         self.last_error = last_error
 
 
+class ChannelProtocolError(RuntimeError):
+    """unitrader 服务响应不符合接口契约（非法 JSON / 缺键 / 非对象行）。
+
+    读路径遇到畸形响应抛它——而不是 AttributeError/TypeError，更不能退化成
+    NOT_FOUND（查单假阴性会让执行器「安全重发」→ 双单）。执行器按「状态不可知」处置。
+    """
+
+
+def _json_object(r) -> Any:
+    """响应体按 JSON 解析；非法 JSON 抛 ChannelProtocolError（带状态码与原文片段）。"""
+    try:
+        return r.json()
+    except ValueError as e:
+        raise ChannelProtocolError(
+            f"[ut-http] 响应体不是合法 JSON（HTTP {getattr(r, 'status_code', '?')}）："
+            f"{str(getattr(r, 'text', ''))[:120]!r}") from e
+
+
+def _dict_rows(payload: Any, key: str) -> tuple:
+    """从响应对象取 key 行列表 → (dict 行, 畸形行数)；形状不对抛 ChannelProtocolError。"""
+    rows = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ChannelProtocolError(
+            f"[ut-http] 响应缺 `{key}` 列表：{str(payload)[:120]!r}")
+    good = [row for row in rows if isinstance(row, dict)]
+    return good, len(rows) - len(good)
+
+
 class RiskLimitRejected(RuntimeError):
     """unitrader 事前风控拒单（422 + risk_code=RISK_*）—— finhack 侧按码分支处置。"""
 
@@ -693,16 +755,21 @@ class UnitraderHTTPChannel(ExecutionChannel):
         self._idem_seq = 0
         self._idem_day: Optional[str] = None
         self._last_price: Dict[str, float] = {}  # 回放参考价快照
+        self.last_orders_bad_rows = 0   # 最近一次订单列表里不可解析的行数（「查无此单」是否可信）
 
     # ---- 连接与订阅 ----
     def connect(self, config: Dict[str, Any]) -> None:
         cfg = config or {}
-        self.base_url = cfg.get('base_url', self.base_url).rstrip('/')
+        base_url = cfg.get('base_url', self.base_url)
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError(f'[ut-http] base_url 须为非空字符串: {base_url!r}')
+        self.base_url = base_url.rstrip('/')
         self.adapter_id = cfg.get('adapter_id', self.adapter_id)
         r = self._requests.get(f"{self.base_url}/api/v1/adapters",
                                timeout=self.timeout)
         r.raise_for_status()
-        adapters = {a['id']: a for a in r.json().get('adapters', [])}
+        good_rows, _n_bad = _dict_rows(_json_object(r), 'adapters')
+        adapters = {a['id']: a for a in good_rows if a.get('id') is not None}
         info = adapters.get(self.adapter_id)
         if info is None:
             raise ChannelNotAvailable(
@@ -772,6 +839,8 @@ class UnitraderHTTPChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(f'[ut-http] symbol 须为非空字符串: {symbol!r}')
         vol = _abs_finite_pos(volume)
         if vol is None:
             raise ValueError(f'[ut-http] 委托数量无效（须为有限正数）: {volume!r}')
@@ -791,7 +860,7 @@ class UnitraderHTTPChannel(ExecutionChannel):
         r = self._post_order(body)
         is_json = r.headers.get('content-type', '').startswith('application/json')
         data = None
-        if r.status_code == 200:
+        if 200 <= r.status_code < 300:   # 2xx 一律视为已受理（201/204 等同 200；此前只认 200）
             try:
                 parsed = r.json() if is_json else {}
                 data = parsed if isinstance(parsed, dict) else None
@@ -811,7 +880,7 @@ class UnitraderHTTPChannel(ExecutionChannel):
                 data = parsed if isinstance(parsed, dict) else {}
             except ValueError:
                 data = {}
-        if r.status_code != 200 or data.get('error_code'):
+        if not (200 <= r.status_code < 300) or data.get('error_code'):
             risk_code = data.get('risk_code')
             if r.status_code == 422 or risk_code:
                 # 事前风控拒单：结构化码透传（执行器按码分支处置）
@@ -837,7 +906,8 @@ class UnitraderHTTPChannel(ExecutionChannel):
                                 json={'adapter_id': self.adapter_id,
                                       'order_id': order_id},
                                 timeout=self.timeout)
-        return bool(r.json().get('success'))
+        payload = _json_object(r)
+        return bool(payload.get('success')) if isinstance(payload, dict) else False
 
     def get_order_status(self, order_id: str) -> Dict[str, Any]:
         """查单。注意：默认读 Redis 缓存（30s 刷新）——新挂单最长 30s 盲窗
@@ -848,12 +918,17 @@ class UnitraderHTTPChannel(ExecutionChannel):
             params={'refresh': 'true', 'limit': self.orders_limit},
             timeout=self.timeout)
         r.raise_for_status()
-        for o in r.json().get('orders', []):
+        good, n_bad = _dict_rows(_json_object(r), 'orders')
+        for o in good:
             if str(o.get('order_id')) == str(order_id):
                 return {'status': o.get('status'),
                         'volume': o.get('volume'),
                         'filled_volume': o.get('filled_volume'),
                         'avg_fill_price': o.get('avg_fill_price') or 0.0}
+        if n_bad:
+            # 目标单可能正是那条畸形行：不能报 NOT_FOUND（执行器会当「已拒」→ 残量 → 重复下单）
+            raise ChannelProtocolError(
+                f"[ut-http] 订单列表含 {n_bad} 条不可解析行，无法确认 order_id={order_id!r} 不存在")
         return {'status': 'NOT_FOUND'}
 
     # ---- 账户 ----
@@ -862,8 +937,13 @@ class UnitraderHTTPChannel(ExecutionChannel):
             f"{self.base_url}/api/v1/accounts/{self.adapter_id}/positions",
             timeout=self.timeout)
         r.raise_for_status()
+        good, n_bad = _dict_rows(_json_object(r), 'positions')
+        if n_bad:
+            # 持仓行畸形 = 持仓不可知：显式报错（执行器按持仓查询失败处置），不静默丢行
+            raise ChannelProtocolError(
+                f"[ut-http] 持仓列表含 {n_bad} 条不可解析行，持仓不可知")
         out = []
-        for p in r.json().get('positions', []):
+        for p in good:
             out.append({'symbol': p.get('symbol'), 'volume': p.get('volume'),
                         'available': p.get('available_volume'),
                         'cost_price': p.get('cost_price'),
@@ -876,7 +956,9 @@ class UnitraderHTTPChannel(ExecutionChannel):
             f"{self.base_url}/api/v1/accounts/{self.adapter_id}",
             timeout=self.timeout)
         r.raise_for_status()
-        a = r.json()
+        a = _json_object(r)
+        if not isinstance(a, dict):
+            raise ChannelProtocolError(f"[ut-http] 账户响应不是对象：{str(a)[:120]!r}")
         return {'cash': a.get('cash_available'),
                 'available': a.get('cash_available'),
                 'market_value': a.get('market_value'),
@@ -914,8 +996,9 @@ class UnitraderHTTPChannel(ExecutionChannel):
                     time.sleep(retry_wait * (i + 1))
         else:
             raise last_exc if last_exc else RuntimeError('refresh_orders 未知失败')
-        out = r.json().get('orders', [])
-        by_oid = {str(o.get('order_id')): o for o in out}
+        out, n_bad = _dict_rows(_json_object(r), 'orders')
+        self.last_orders_bad_rows = n_bad   # 调用方据此判断「查无此单」是否可信
+        by_oid = {str(o.get('order_id')): o for o in out if o.get('order_id') is not None}
         for rec in self.orders.values():
             srv = by_oid.get(str(rec.get('order_id')))
             if srv:
@@ -934,6 +1017,11 @@ class UnitraderHTTPChannel(ExecutionChannel):
         for o in self.refresh_orders(refresh=True):
             if str(o.get('client_order_id')) == str(client_order_id):
                 return o
+        if getattr(self, 'last_orders_bad_rows', 0):
+            # 有畸形行时「查无此单」不可信——绝不能让执行器据此安全重发（= 双单）
+            raise ChannelProtocolError(
+                f"[ut-http] 订单列表含 {self.last_orders_bad_rows} 条不可解析行，"
+                f"无法确认 client_order_id={client_order_id!r} 不存在（不重发，人工对账）")
         return None
 
     def get_trades(self, limit: int = 200) -> List[Dict[str, Any]]:
@@ -942,7 +1030,7 @@ class UnitraderHTTPChannel(ExecutionChannel):
             f"{self.base_url}/api/v1/accounts/{self.adapter_id}/trades",
             params={'limit': limit}, timeout=self.timeout)
         r.raise_for_status()
-        return r.json().get('trades', [])
+        return _dict_rows(_json_object(r), 'trades')[0]
 
     # 风控限额镜像（finhack 侧预校验双保险，M10-T3 配套）
     def get_risk_config(self) -> Optional[Dict[str, Any]]:

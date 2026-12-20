@@ -245,7 +245,17 @@ def compute_summary(equity_df: pd.DataFrame, trades_df: pd.DataFrame) -> Dict[st
         d0, d1 = equity_df['date'].iloc[0], equity_df['date'].iloc[-1]
         days = (pd.Timestamp(d1) - pd.Timestamp(d0)).days or 1
         yrs = max(days / 365.25, 1e-9)
-        out['annual_return'] = round(((last / first) ** (1 / yrs) - 1) * 100, 4) if first > 0 else None
+        # 年化：短跨度 × 大比值会溢出（1 日 10× → 10**365 OverflowError）；期末为负时负底数的
+        # 非整数次幂是复数（round 抛 TypeError）。两种情况年化本就无意义——给 None，
+        # 不能让 host.build_result 在回放全部跑完后崩溃、结果不落盘（全面测试第二轮实测）。
+        annual = None
+        if first > 0 and last >= 0:
+            try:
+                annual = ((last / first) ** (1 / yrs) - 1) * 100
+            except OverflowError:
+                annual = None
+        out['annual_return'] = (round(annual, 4)
+                                if annual is not None and math.isfinite(annual) else None)
         out['span_days'] = days
     rets = equity_df['returns'].astype(float) if 'returns' in equity_df else None
     if rets is not None and len(rets) > 2 and rets.std(ddof=1) > 0:

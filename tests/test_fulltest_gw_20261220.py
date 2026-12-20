@@ -102,7 +102,10 @@ def test_paper_malformed_close_snapshot_is_ignored(bad):
 @pytest.mark.parametrize('ratio', [0, -0.15, NAN])
 def test_paper_bad_vol_ratio_means_no_liquidity(ratio):
     """B3：vol_ratio=0 时零量成交进 _fill_one → 现金已扣 5 元后 ZeroDivisionError；负值反向成交。"""
-    ch = _paper('bar_replay', vol_ratio=ratio)
+    # 第二轮起 connect 对 vol_ratio ≤0/非有限直接 ValueError（r2 测试覆盖）；这里强制写入状态，
+    # 验证撮合层的防御仍成立（上游校验被绕过时，零量也不得进账本）。
+    ch = _paper('bar_replay')
+    ch.vol_ratio = ratio
     ch.positions['600000.SH'] = {'volume': 1000.0, 'available': 1000.0,
                                  'cost_price': 10.0, 'last_price': 10.0}
     ch.cash -= 10000.0

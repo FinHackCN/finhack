@@ -12,6 +12,28 @@
 ---
 
 
+## fulltest-gw-r2 — 2026-12-20（第二轮·复核 + 收尾；快照于 `versions/fulltest-gw-r2-20261220/`）
+
+全面测试第二轮（M9 实盘网关）：复核上一班 9 类修复（分支尖端 93 passed 复现、同类入口补漏）+ 收尾上轮登记未修的
+R7（http 读路径畸形响应）+ 新发现 6 类确定性缺陷；变异抽查补到 6 处（M4/M5/M6 既有测试 SURVIVED，已补杀手测试）。
+**仍在测试分支 test/20261220-unitrader-gateway-gw，未合并。**
+
+**改了什么:** `unitrader/channels.py` / `unitrader/host.py` / `vendor_common/base.py`（executor 本轮未改）
+1. host 策略 API 在非 paper 通道上崩溃：`get_quotes` 直取 `channel.positions`、`get_trades` 直取 `channel.fills`——http 通道没有这两个属性，实盘下策略每次取价 AttributeError（被回调兜住 → 0 委托、退出码 0）。改为 getattr 容错 / 从服务端拉成交。
+2. paper `connect` 配置校验（校验全过才落状态）：match_mode / slip_type 拼错此前静默接受（落零摩擦 legacy、滑点为 0）；vol_ratio ≤0/非有限、cash=NaN/负/非数值、负滑点一律 ValueError；cash=0 按字面生效（此前被当缺省沿用 100 万）。
+3. symbol 类型守卫：paper 非字符串/空 symbol 不下单；http 发单前 ValueError（此前走到 .split 才 AttributeError，或把垃圾发给服务端）。
+4. http：2xx 一律视为已受理（此前只认 200，201/204 被当失败 → 残量 → 下一轮重复下单）。
+5. http 读路径加固（上轮 R7）：非法 JSON / 缺键 / 非对象行 → `ChannelProtocolError`（不再逃逸 AttributeError/TypeError）；查单与超时对账在「订单列表含畸形行且目标不在可解析行里」时报协议错误而不是 NOT_FOUND/None（执行器据此「安全重发」= 双单）；持仓行畸形显式报错不静默丢行；`refresh_orders` 不再把缺 order_id 的行回填到本地单；base_url 须为非空字符串。
+6. host 回放泵：object 列里的 None/字符串/NaN/非正价 bar 不再炸整轮回放，跳过并计数（`_bad_frames`）。
+7. `vendor_common.compute_summary` 年化：短跨度 × 大比值 OverflowError、期末为负 TypeError → 年化给 None（此前 host.build_result 在回放全部跑完后崩溃、结果不落盘）。
+
+**为什么做:** 全面测试第二轮任务书与报告（`~/.helmopc-data/workspace/20261218_0247-5a3a/artifacts/fulltest/20261220-2003-finhack-m9-r2/report.md`）。
+**冒烟:** 第二轮对赌测试 `tests/test_fulltest_gw_r2_20261220.py` 未修 68 红 → 修后全绿（logs/10_red.log、11_green.log）；既有 + 上一班测试零回归；修后全量见 logs/30_full_final.log。
+**KEEP 判定（观察窗 ≥5 天）:** 实盘日志无 has no attribute positions/fills；paper 启动配置错即报错、无静默 legacy；ChannelProtocolError 条目均有对账记录；短周期模拟盘结果正常落盘。
+**ROLLBACK:** `cp versions/fulltest-gw-r2-20261220/*.before` 回原位（channels.py / host.py → unitrader/，vendor_common_base.py → vendor_common/base.py）。
+
+
+
 ## fulltest-gw — 2026-12-20（快照于 `versions/fulltest-gw-20261220/`）
 
 全面测试班 gw（M9 实盘网关：`finhack/trader/unitrader`）坐实的 9 类确定性缺陷修复 + 50 例对赌测试（含 2 条变异杀手测试）
