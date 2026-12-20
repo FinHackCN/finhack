@@ -116,3 +116,44 @@ def test_missing_leading_klines_degrades_to_library_only(monkeypatch):
 
     assert di.calls == [(CODES, '20250102', '20260101')]
     assert set(out.index.get_level_values('time').year) == {2026}
+
+
+def test_leading_fill_is_merged_with_library_into_one_frame(monkeypatch):
+    """对赌（F12b，2026-12-20 晚）：补段与库段必须是**同一帧**。
+
+    消费端（computeIndicator）对 `_load_inputs` 每个 yield 的帧独立算指标。F12 首版先 yield 补段、再 yield 库段
+    → 2025 段单独算一份，2026 段又单独算一份（默认周期 90 的滚动指标在 2026 开头 89 根仍 NaN，且后者落盘
+    覆盖前者）——us_stock 全市场强制重算后 AAPL RSI_0 的 2026-01~04 仍 81/81 NaN 的直接原因。
+    上面的 `_collect` 把所有帧 concat 后再断言，恰好把这个缺口盖住了。
+    """
+    days_2026 = pd.bdate_range('2026-01-02', '2026-06-30')
+    lib = pd.concat([_frame(days_2026, codes=CODES[:1]), _frame(days_2026, codes=CODES[1:])])   # 库分两块给
+    di = _FakeDI(_frame(pd.bdate_range('2025-01-02', '2026-06-30')))
+    eng = _engine(monkeypatch, [lib.iloc[:len(lib) // 2], lib.iloc[len(lib) // 2:]], di)
+
+    frames = list(eng._load_inputs(['close'], 'ts', None, 'us_stock', '1d',
+                                   start_date='20250102', end_date='20260630'))
+
+    assert len(frames) == 1, f'补段与库段被拆成 {len(frames)} 帧——指标会在库段开头丢预热'
+    df = frames[0]
+    assert set(df.index.get_level_values('code')) == set(CODES) and not df.index.duplicated().any()
+    assert df.index.equals(df.index.sort_values())
+    s = df.xs(CODES[0], level='code')['close']
+    ma90 = s.rolling(90).mean()                      # 任意「默认周期 90」的指标语义
+    first_lib_day = pd.Timestamp('2026-01-02')
+    assert pd.notna(ma90.loc[first_lib_day]), '库段第一天拿不到 2025 的预热'
+    assert not ma90.loc[first_lib_day:].isna().any()
+
+
+def test_without_leading_fill_frames_still_stream_per_chunk(monkeypatch):
+    """对照：库覆盖了窗口起点（不需要补段）→ 仍逐帧流式，不合并（1m 按需 / 大库内存行为不变）、不碰 K 线。"""
+    days = pd.bdate_range('2026-01-02', '2026-02-13')
+    di = _FakeDI(_frame(days))
+    chunks = [_frame(days, codes=CODES[:1]), _frame(days, codes=CODES[1:])]
+    eng = _engine(monkeypatch, chunks, di)
+
+    frames = list(eng._load_inputs(['close'], 'ts', None, 'us_stock', '1d',
+                                   start_date='20260102', end_date='20260213'))
+
+    assert len(frames) == 2 and all(len(f) == len(c) for f, c in zip(frames, chunks))
+    assert di.calls == []
