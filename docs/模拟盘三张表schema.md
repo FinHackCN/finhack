@@ -1,5 +1,7 @@
 # 模拟盘三张表 Schema
 
+> **适用读者**：运维与开发者 ｜ **前置**：用模拟盘对账，或读过模拟盘与实盘
+
 > 适用于 `channel=paper`（unitrader vendor）的 orders / fills / snapshots 三张表。
 > 落盘位置：`data/paper/{run_id}/`，每表双写 `parquet + csv`（原子写：先写临时文件再 `os.replace`）。
 > 设计原则：**与回测结构化输出（`finhack/trader/vendor_common/base.py` 的 `VendorResult` 五表）同构**——orders ⊇ VendorResult.orders_df，fills ⊇ trades_df + 撮合假设字段，snapshots ≈ equity_df（账户行）+ positions_df（持仓行）合一张长表。对账器（`paper_reconcile`）只按本 schema 消费。

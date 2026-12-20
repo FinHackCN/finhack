@@ -11,6 +11,30 @@
 
 ---
 
+## docs-standard — 2026-12-21（按《开源项目帮助文档编写规范》逐项对过；纯文档与检查，不改运行行为）
+
+用户 12-21 定时任务：参考一份开源项目文档规范完善项目文档。盘点后补的缺口：
+
+**新增 / 修改:**
+1. 根目录：`SUPPORT.md`（求助顺序、报问题要附什么）、`CODE_OF_CONDUCT.md`（Contributor Covenant 2.1）；`CONTRIBUTING.md` 链到这两份与文档规范。
+2. `.github/`：Issue 模板三分（问题报告 / 功能建议 / **文档问题**）、PR 模板（检查项里写明「改了行为就更新文档与 CHANGELOG」）。
+3. 新页：`docs/配置参考.md`（**由 `script/gen_config_reference.py` 从项目模板生成**，每个键的名称 / 类型 / 模板默认值 / 说明；
+   同名键按文件区分说明）、`docs/开发与测试.md`（开发环境、跑测试、先红后绿、分支与提交、CI 检查、文档怎么改、回滚、发布）、
+   `docs/文档规范.md`（文档体系、一页怎么写、代码示例、验收清单、维护）、`docs/术语表.md`（文档里同一概念只用一种叫法）、
+   `docs/贡献指南.md` / `docs/安全策略.md`（站内转页，正文在根目录）。
+4. 既有 17 页每页标题下加「**适用读者** ｜ **前置**」；`docs/常见问题.md` 顶部加「先看这里：怎么定位问题」（退出码、日志位置、
+   `--log_level=DEBUG`、`finhack check`、报问题附什么）；`mkdocs.yml` 导航与 `docs/README.md` 目录加新页；README「更新、回滚、参与开发」
+   节补 CONTRIBUTING / SUPPORT / CODE_OF_CONDUCT 入口。
+5. 检查固化：`tests/test_docs_standard.py`（10 例）——读者声明、唯一一级标题且不超过三级、代码块标语言、无占位符残留
+   （`SECURITY.md` 的「专用邮箱待定」是已知项，单列一条测试盯着）、页间链接与图片都在、根目录必备文件、Issue / PR 模板、
+   README 徽章 ≤ 5 且链接文档站 / 贡献 / 许可、**配置参考与模板一致**（模板改了文档没跟会红）。
+
+**判定规则:** `python -m pytest -q tests/test_docs_standard.py tests/test_pages_site.py` 全绿；`mkdocs build --strict` 通过且产物自检 0 问题（24 页）。
+效果不好按回滚流程恢复（纯文档：直接 revert 本提交）。
+
+**没动、留给维护者定的:** README 仍 415 行、含「TODO List」路线图（规范建议深入内容移到 docs）；CHANGELOG 仍是本仓的「改动 + 判定 + 回滚」格式，
+不是 Keep a Changelog；没有中英双语；文档站没有多版本切换（项目还没有正式 Release）；`SECURITY.md` 的私密报告渠道仍是待定。
+
 ## fulltest-m2-d567 — 2026-12-21（用户裁决：D5 路径穿越 / D6 吞异常 / D7 复权日期；快照于 `versions/fulltest-m2-d567-20261221/`；分支 `test/20261221-storage-cache-m2-d567`）
 
 全面测试 M2（存储与缓存）班留下三条待裁决，用户 12-21 裁决「都修」：

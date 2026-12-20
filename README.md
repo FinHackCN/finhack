@@ -406,6 +406,8 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 - 跑仓库自带测试：`pip install -e ".[dev]" && python -m pytest tests`（零网络，不需要 MySQL / Redis / 行情）。
 - 报问题请附：`finhack --version`、Python 版本、操作系统、完整命令与日志（`data/logs/`）。
 
+参与开发前请读 [CONTRIBUTING.md](CONTRIBUTING.md)（提 issue / PR、代码风格、提交信息）与文档站的[开发与测试](https://finhackcn.github.io/finhack/开发与测试/)、[文档规范](https://finhackcn.github.io/finhack/文档规范/)；求助顺序见 [SUPPORT.md](SUPPORT.md)，社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+
 ## TODO List
 
 - alpha101 中依赖 `indclass` / `cap` 的 18 个因子；`factor mining` 的 gplearn 路径（与 scikit-learn 1.6 的兼容）

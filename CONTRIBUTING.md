@@ -34,4 +34,4 @@ pip install -e ".[dev]"                  # 依赖按 requirements.txt 的精确�
 
 ## 联系
 
-GitHub Issue / Discussion；商业许可见 `README.md`。安全问题请走 [SECURITY.md](SECURITY.md)。
+GitHub Issue / Discussion；商业许可见 `README.md`。安全问题请走 [SECURITY.md](SECURITY.md)；求助顺序与报问题要附的信息见 [SUPPORT.md](SUPPORT.md)；参与社区前请读 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。写文档的规矩与合入前的验收清单见 [docs/文档规范.md](docs/文档规范.md)。

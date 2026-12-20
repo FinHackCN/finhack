@@ -1,5 +1,7 @@
 # FinHack 文档
 
+> **适用读者**：所有读者 ｜ **前置**：无
+
 从装到用，按顺序读这三篇就能把全流程跑通：
 
 | # | 文档 | 你会得到 |
@@ -19,7 +21,9 @@
 | 回测 | [回测与策略.md](回测与策略.md)——策略 API、规则参数、撮合时点、两个策略目录、结果与报告、多引擎对账 |
 | 模拟盘 / 实盘 | [模拟盘与实盘.md](模拟盘与实盘.md)、[模拟盘三张表schema.md](模拟盘三张表schema.md)、[模拟盘上线检查单.md](模拟盘上线检查单.md) |
 | 框架本身 | [架构与扩展.md](架构与扩展.md)——一条命令怎么走、怎么加模块 / 数据源 / 引擎 |
-| 疑难 | [常见问题.md](常见问题.md) |
+| 配置 | [配置参考.md](配置参考.md)——每个配置文件的键、类型、模板默认值、说明（从模板自动生成） |
+| 疑难 | [常见问题.md](常见问题.md)、[术语表.md](术语表.md) |
+| 贡献者 | [开发与测试.md](开发与测试.md)、[文档规范.md](文档规范.md) |
 
 其它：[CHANGELOG.md](https://github.com/FinHackCN/finhack/blob/main/CHANGELOG.md)（每次行为性改动与回滚方法）、[PRELOAD_CONFIG_GUIDE.md](https://github.com/FinHackCN/finhack/blob/main/PRELOAD_CONFIG_GUIDE.md)（回测预加载配置）。
 
