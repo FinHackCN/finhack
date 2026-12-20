@@ -359,3 +359,63 @@ def test_d1_nonobject_body_not_5xx(client, method, path, body):
 def test_d2_non_int_query_not_5xx(client, path):
     r = client.get(path)
     assert b'invalid literal for int()' not in r.data, f'GET {path} -> {r.status_code} {r.data[:160]!r}'
+
+
+# ======================= 第二轮（r2）对赌 =======================
+# D3：factor_corr 对不存在的因子不得返回「自相关 1.0」（原 peer 不足时硬编码 matrix=[[1.0]], n_loaded=1）
+def test_d3_factor_corr_nonexistent_factor_is_error(client):
+    import finhack.server.default.api as m
+    m._FACTOR_CORR_CACHE.clear()
+    r = client.get('/api/factor_corr?name=ft_nonexistent_factor&market=cn_stock&freq=1d&start=20210101&end=20220101')
+    body = r.get_json(silent=True) or {}
+    assert r.status_code in (400, 404), f'不存在的因子应报错，实际 {r.status_code} {r.data[:160]!r}'
+    assert body.get('error'), body
+    assert not (body.get('matrix') == [[1.0]] and body.get('n_loaded') == 1), f'仍是虚构自相关: {body}'
+
+
+def test_d3_factor_corr_sqlish_params_rejected(client):
+    for q in ['name=x&market=cn_stock%27%20OR%201%3D1--&freq=1d', 'name=x&market=cn_stock&freq=1d%27',
+              'name=x%27%20OR%201%3D1--&market=cn_stock&freq=1d']:
+        r = client.get('/api/factor_corr?' + q)
+        assert r.status_code == 400, (q, r.status_code)
+
+
+# D9：调度器代理 <path:sub> 未校验即拼 URL——含 .. / 空段 / 控制字符必须 400，不得转发
+@pytest.mark.parametrize('sub', ['x/../../health', '../../health', 'x/..', 'x/%2e%2e/%2e%2e/health',
+                                 'x//run', 'x/run?a=1', 'x/%00', '中文/run', 'x/' + 'a' * 3000])
+def test_d9_sched_task_op_sub_validated(client, sub):
+    import finhack.server.default.api as m
+    called = []
+    import requests as _rq
+    orig = _rq.request
+
+    def _spy(*a, **kw):
+        called.append(a[1] if len(a) > 1 else kw.get('url'))
+        class _R:
+            status_code = 200
+
+            def json(self):
+                return {'ok': True}
+        return _R()
+    _rq.request = _spy
+    try:
+        r = client.get('/api/sched/tasks/' + sub)
+    finally:
+        _rq.request = orig
+    assert r.status_code == 400, f'sub={sub[:40]!r} -> {r.status_code}（应 400）'
+    assert not called, f'非法 sub 被转发到调度器: {called}'
+
+
+# 单飞互斥分支：有任务在跑时任务类 POST 必须 409 且不得创建新任务
+def test_singleflight_409_blocks_new_task(client):
+    import finhack.server.default.tasks as tasks_mod
+    orig = tasks_mod.get_running
+    tasks_mod.get_running = lambda: ('ft_running_task', {'status': 'running'})
+    before = len(_CREATE_TASK_CALLS)
+    try:
+        r = client.post('/api/run/backtest', data=json.dumps({'strategy': 'ma_cross'}), content_type='application/json')
+    finally:
+        tasks_mod.get_running = orig
+    assert r.status_code == 409, (r.status_code, r.data[:160])
+    assert (r.get_json() or {}).get('busy') is True
+    assert len(_CREATE_TASK_CALLS) == before, '409 时不得创建任务'
