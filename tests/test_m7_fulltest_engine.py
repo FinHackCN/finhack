@@ -284,3 +284,35 @@ def test_m706_get_market_config_returns_independent_copy():
         assert MARKET_CONFIG[m]['fees'] == fees
         assert (dict(MARKET_CONFIG[m]['funding']) if MARKET_CONFIG[m].get('funding') else None) == funding
     assert MARKET_CONFIG['hk_stock']['t_plus'] == 0
+
+
+# ------------------------------------------------------------------ 变异抽查 M3 补测
+@pytest.mark.parametrize('market, when, want', [
+    ('cn_stock', datetime(2023, 8, 25, 15, 0), 0.001),       # 减半前最后一个交易日
+    ('cn_stock', datetime(2023, 8, 27, 23, 59, 59), 0.001),   # 切换日前一刻
+    ('cn_stock', datetime(2023, 8, 28, 0, 0, 0), 0.0005),     # 2023-08-28 起减半
+    ('cn_stock', datetime(2023, 8, 28, 15, 0), 0.0005),
+    ('hk_stock', datetime(2021, 7, 30, 16, 0), 0.0013),       # 港股 2021-08-01 前 0.13%
+    ('hk_stock', datetime(2021, 8, 1, 0, 0, 0), 0.0010),
+    ('hk_stock', datetime(2021, 8, 2, 16, 0), 0.0010),
+])
+def test_m709_versioned_stamp_tax_switch_dates(market, when, want):
+    """versioned 模式印花税切换日逐刻钉死。
+
+    变异抽查 M3（全面测试 2026-12-20）：把 A 股切换日 2023-08-28 挪到 08-29，既有测试全绿——
+    没有任何用例贴着边界取时刻。本例在切换日前一刻 / 当刻 / 后续各取一点。
+    """
+    from finhack.library.market_context import calculate_regulatory_fees, get_fees
+    tc = TradeCenter(_ctx(market))
+    tc.context['settings']['rule_mode'] = 'versioned'
+    tc.context['current_dt'] = when
+    amount = 1_000_000.0
+    tax = tc._calculate_tax(amount, Side.SELL) - calculate_regulatory_fees(amount, False, get_fees(market))
+    assert tax / amount == pytest.approx(want, abs=1e-12)
+    # 买入边永不收印花税（只有监管费）
+    assert tc._calculate_tax(amount, Side.BUY) == pytest.approx(
+        calculate_regulatory_fees(amount, True, get_fees(market)))
+    # anachronistic（默认模式）恒用 settings 里的 close_tax，不随日期变
+    tc.context['settings']['rule_mode'] = 'anachronistic'
+    tax_a = tc._calculate_tax(amount, Side.SELL) - calculate_regulatory_fees(amount, False, get_fees(market))
+    assert tax_a / amount == pytest.approx(get_fees(market)['close_tax'], abs=1e-12)
