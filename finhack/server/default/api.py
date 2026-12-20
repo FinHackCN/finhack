@@ -3688,8 +3688,13 @@ def run_collector():
     argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'collector', action,
             '--vendor=tushare', f'--project_path={BASE_DIR}']
     for k in ('start_date', 'end_date'):
-        if data.get(k):
-            argv.append(f'{k}={data[k]}')
+        v = data.get(k)
+        if v is None or v == '':
+            continue
+        # 【2026-12-20 全面测试】日期原样拼进 argv、无校验（列表/路径/超长串都能进来）→ 只收 YYYYMMDD
+        if not (isinstance(v, str) and re.fullmatch(r'[0-9]{8}', v)):
+            return jsonify({'error': f'invalid {k}（须为 YYYYMMDD）'}), 400
+        argv.append(f'{k}={v}')
     if data.get('auto'):
         argv.append('auto=true')
     task_id = _cli_task(argv, BASE_DIR, f'collector:{action}')

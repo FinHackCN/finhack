@@ -84,7 +84,8 @@ def _to_int_date(s: pd.Series) -> pd.Series:
     """'20240102' / '20240102.0' / 20240102 / '2024-01-02' → int 20240102（空值 → NaN）。"""
     txt = s.map(lambda v: '' if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v))
     txt = txt.str.replace(r'\.0$', '', regex=True).str.replace('-', '', regex=False).str.strip()
-    return pd.to_numeric(txt.where(txt != ''), errors='coerce')   # 空串 → NaN
+    out = pd.to_numeric(txt.where(txt != ''), errors='coerce')   # 空串 → NaN
+    return out.mask((out % 1) != 0)                                # 【2026-12-20 全面测试】非整数不是日期 → NaN
 
 
 class BaseCollector:
@@ -267,6 +268,10 @@ class BaseCollector:
             raise ValueError(f'write_kline 仅支持 1d / 1m，收到 {freq!r}')
         if bar_label not in ('start', 'end'):
             raise ValueError("bar_label 只能是 'start' 或 'end'")
+        # 【2026-12-20 全面测试】market/code 会拼进落盘路径：带 ../ 或 / 时原来直接 FileNotFoundError 整批炸掉，
+        # 目录存在时还能写到市场目录之外。只放行字母/数字/._-（覆盖 A 股 .SH/.SZ、US .BRK.B、crypto USDT 后缀）。
+        if not re.match(r'^[\w.\-]+$', str(market)):
+            raise ValueError(f'market 含非法字符: {market!r}')
         res = ValidationResult('kline_write')
         if df is None or len(df) == 0:
             res.err('K线为空')
@@ -280,6 +285,12 @@ class BaseCollector:
 
         work = df[KLINE_COLUMNS].copy()
         work['code'] = work['code'].astype(str).str.strip()
+        bad_code = ~work['code'].str.match(r'^[\w.\-]+$', na=False)
+        if bad_code.any():
+            res.err(f'code 含非法字符 {int(bad_code.sum())} 行（示例 {work.loc[bad_code, "code"].iloc[0]!r}）：'
+                    f'只能是字母/数字/._-，整批不写')
+            self._gate(res, f'write_kline({market},{freq})')
+            return res
 
         # 1) 单位：canonical(或 source_unit) → 目标文件口径
         work, notes = ds.normalize_kline_units(work, market, freq, source=source_unit)
