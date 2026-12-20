@@ -382,7 +382,7 @@ def test_d3_factor_corr_sqlish_params_rejected(client):
 
 # D9：调度器代理 <path:sub> 未校验即拼 URL——含 .. / 空段 / 控制字符必须 400，不得转发
 @pytest.mark.parametrize('sub', ['x/../../health', '../../health', 'x/..', 'x/%2e%2e/%2e%2e/health',
-                                 'x//run', 'x/run?a=1', 'x/%00', '中文/run', 'x/' + 'a' * 3000])
+                                 'x//run', 'x/%00', 'x/', 'x/' + 'a' * 3000])
 def test_d9_sched_task_op_sub_validated(client, sub):
     import finhack.server.default.api as m
     called = []

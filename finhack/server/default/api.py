@@ -904,6 +904,12 @@ def _compute_factor_corr(name, market, freq, start, end, top_n):
     factors = [name] + [p['factor_name'] for p in peers if _re.match(r'^\w+$', p.get('factor_name') or '')]
 
     if len(factors) < 2:
+        # r2 D3：peer 不足时不得硬编码「自相关 1.0」——先确认目标因子自身有 IC 序列
+        own = factorAnalyzer.ic_series_for(name, market=market, freq=freq, start_date=start,
+                                           end_date=end, code_list=None, main_day=8)
+        if not own:
+            return {'target': name, 'error': f'因子 {name} 无 IC 序列（不存在或区间 {start}~{end} 无数据）',
+                    'names': [], 'matrix': [], 'top_related': [], 'n_peers': 0, 'n_loaded': 0}
         return {'target': name, 'names': [name], 'matrix': [[1.0]],
                 'top_related': [], 'n_peers': 0, 'n_loaded': 1}
 
@@ -925,7 +931,12 @@ def _compute_factor_corr(name, market, freq, start, end, top_n):
         if series:
             ic_map[fn] = {x['date']: x['ic'] for x in series}
 
+    if not ic_map:
+        # r2 D3：目标与 peer 都没算出 IC 序列——不得虚构矩阵
+        return {'target': name, 'error': f'因子 {name} 及其 peer 均无 IC 序列（区间 {start}~{end} 无数据）',
+                'names': [], 'matrix': [], 'top_related': [], 'n_peers': len(peers), 'n_loaded': 0}
     if len(ic_map) < 2:
+        # 仅自身有序列：单序列与自身的 Pearson 相关恒为 1（真实结果，非占位）
         return {'target': name, 'names': [name], 'matrix': [[1.0]],
                 'top_related': [], 'n_peers': len(peers), 'n_loaded': len(ic_map)}
 
@@ -986,7 +997,10 @@ def factor_corr():
     except ValueError:
         top_n = 10
     force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
-    return nj(_cached_factor_corr(name, market, freq, start, end, top_n, force))
+    res = _cached_factor_corr(name, market, freq, start, end, top_n, force)
+    if isinstance(res, dict) and res.get('error'):
+        return jsonify(res), 404          # r2 D3：不存在的因子/无数据 → 明确报错而非「自相关 1.0」
+    return nj(res)
 
 
 # ===================== 因子库管理（dashboard 因子管理用） =====================
@@ -2600,6 +2614,9 @@ def sched_tasks():
 def sched_task_op(sub):
     """单任务操作: <name>/run | <name>/log | <name>(PUT改/DELETE删)"""
     import requests as _rq
+    # r2 D9：sub 未校验即拼代理 URL——只放行 <name> 或 <name>/<action>（防 ../ 越出 /api/tasks/ 前缀）
+    if not _is_id(sub, r'^[\w.-]+(/[\w.-]+)?$'):
+        return jsonify({'ok': False, 'error': 'invalid task op（须为 <name> 或 <name>/<action>）'}), 400
     hdr = {'X-Token': _sched_token()}
     url = f'{_SCHED_URL}/api/tasks/{sub}'
     try:
