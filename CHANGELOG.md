@@ -18,7 +18,7 @@
 - `calc()` 的跳过名单改整词匹配：原 `$capex` / `$market_cap` / `$capacity` 被当成 cap 静默算成空 Series，而批量链没有这份名单、能算出来。
 - `calc()` 对坏语法（含 ? 的三元）/ 非字符串入参 / 非数值结果统一抛 `FormulaEvalError`：原 1000 例随机畸形公式 112 例冒裸 SyntaxError / TypeError / RecursionError。
 - `delay()` / `shift()` 用守卫解析出的整数期：`delay(x, 3.0)` 原本报 pandas 的错，`delta(x, 3.0)` 能算。
-- 补回 2026-12-12 leak-guard-fix 的防泄漏对赌测试（当时只进了 versions/ 快照、没进 tests/；变异抽查证实静态层退回死代码时既有测试 0 失败）。
+- 补回 2026-12-12 leak-guard-fix 的防泄漏对赌测试（当时只进了 versions/ 快照、没进 tests/；变异抽查：静态层 / delta 守卫 / 跳过名单三处变异既有测试各有 2–3 例失败，属性访问检查关闭则只有新增测试能抓到）。
 判定规则：`python -m pytest -q tests/test_m4_fulltest_20261220.py` 须 76 passed；全量 pytest 不得少于修前的 1739 passed。
 回滚：`git revert 2ebe419 c1b96f1`。未修待裁决：单条公式 `9**9**9` 让 worker 持续占 CPU（>20s，纯计算型 DoS）。
 

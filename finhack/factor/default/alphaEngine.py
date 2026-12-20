@@ -935,6 +935,15 @@ def _preflight_formula(formula):
         tree = ast.parse(src.strip(), mode='eval')      # 与 eval() 同口径：eval 模式、先去掉首尾空白
     except SyntaxError as e:
         return f"SyntaxError: {e.msg}（公式第 {e.lineno} 行第 {e.offset} 列附近）"
+    unknown = sorted({n.id for n in ast.walk(tree)
+                      if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                      and n.id != 'df' and n.id not in _OPERATOR_NS})
+    if unknown:
+        return (f"NameError: name '{unknown[0]}' is not defined（未定义的名字：{', '.join(unknown)}"
+                f"——引擎没有这个算子，或字段没写成 $字段名）")
+    # 【全面测试 2026-12-20 M4·回归修正】顺序：先报未定义名字（alpha101 的 `indclass.sector` 这类公式保持
+    # 原有的 NameError 口径，test_v17 两例不回归），再拒属性访问；没有未知名字的属性链（df.__init__…）
+    # 照样在这里被拒，且仍先于下面的 lambda 放行。
     # 【全面测试 2026-12-20 M4】属性访问一律拒绝：eval 的沙箱只是「空内建 + 算子表」，
     # `df.__init__.__globals__['__builtins__']['__import__']('os')` 这类属性链能直接取回真内建
     # （公式入口未鉴权、server 默认绑 0.0.0.0，等于任意代码执行）。公式取列只走 df['列名']，
@@ -945,12 +954,6 @@ def _preflight_formula(formula):
                 + ', '.join(_attrs))
     if re.search(r'\b(lambda|for)\b', src):
         return None          # 含 lambda / 推导式：其中的名字是局部绑定的，名字检查不做（保守放行）
-    unknown = sorted({n.id for n in ast.walk(tree)
-                      if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
-                      and n.id != 'df' and n.id not in _OPERATOR_NS})
-    if unknown:
-        return (f"NameError: name '{unknown[0]}' is not defined（未定义的名字：{', '.join(unknown)}"
-                f"——引擎没有这个算子，或字段没写成 $字段名）")
     bad = []
     for n in ast.walk(tree):
         if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _OPERATOR_NS):
