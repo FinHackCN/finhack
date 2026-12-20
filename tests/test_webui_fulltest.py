@@ -27,6 +27,7 @@ _PKG_ROOT = os.path.dirname(os.path.dirname(_HERE))          # 仓库根（本�
 _TMP_ROOT = tempfile.mkdtemp(prefix='ft-webui-')
 _DB_BLOCKED = []            # socket 闸拦截记录（只读探针）
 _CREATE_TASK_CALLS = []     # 被打桩的 create_task 调用记录
+_ORIG = {}                  # 被打桩属性的原值（夹具 teardown 还原，r3 D14）
 
 
 # ---------------------------------------------------------------- 硬闸
@@ -77,6 +78,12 @@ def _client():
     def _fake_create_task(fn, *a, **kw):
         _CREATE_TASK_CALLS.append(f'{getattr(fn, "__name__", fn)} a={len(a)} kw={sorted(kw)}')
         return 'ft-fake-task'
+    # r3 D14：先记原值，模块结束时还原——此前是会话级夹具且从不还原：同一进程里后跑的测试文件
+    # （如 test_m11_api_entries::test_20 单飞对赌）会在它自己的夹具 setup 时把这个桩存成 real_create_task，
+    # 任务从不真跑 → 它的红是假红（pytest tests/test_webui_fulltest.py tests/test_m11_api_entries.py 可复现）。
+    _ORIG['create_task'] = tasks_mod.create_task
+    _ORIG['_cli_task'] = api_mod._cli_task
+    _ORIG['_SCHED_URL'] = api_mod._SCHED_URL
     tasks_mod.create_task = _fake_create_task
     api_mod._cli_task = lambda *a, **kw: 'ft-fake-cli-task'
     api_mod._SCHED_URL = 'http://127.0.0.1:1'       # 调度器代理切断（socket 闸兜底）
@@ -88,13 +95,19 @@ def _client():
     return app.test_client()
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope='module')     # r3 D14：会话级→模块级，teardown 在本文件结束时执行（会话级要到整个会话结束，拦不住跨文件污染）
 def client():
     _install_socket_guard()
     c = _client()
     yield c
     print('[ft] socket-guard blocked targets (unique):', sorted(set(_DB_BLOCKED)))
     print('[ft] create_task stub calls:', len(_CREATE_TASK_CALLS))
+    import finhack.server.default.tasks as tasks_mod
+    import finhack.server.default.api as api_mod
+    tasks_mod.create_task = _ORIG['create_task']    # r3 D14：还原会话期打桩，后续测试文件拿到真函数
+    api_mod._cli_task = _ORIG['_cli_task']
+    api_mod._SCHED_URL = _ORIG['_SCHED_URL']
+    print('[ft] stubs restored: tasks.create_task / api._cli_task / api._SCHED_URL')
 
 
 DB_500_ROUTES = {'/api/analysis', '/api/models', '/api/mining', '/api/model/evaluate', '/api/model/compare'}   # D4：依赖不可达→500+str(e)，stub 环境必现，单列不计失败
