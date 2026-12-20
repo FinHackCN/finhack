@@ -199,7 +199,11 @@ class ReconcileExecutor:
             oc.note = '回撤熔断 halt 生效中（停止开仓）'
             return oc
 
-        reason = self._precheck(symbol, side, volume, price)
+        try:
+            reason = self._precheck(symbol, side, volume, price)
+        except Exception as e:                 # 镜像脏数据：降级跳过，服务端仍会兜底校验
+            reason = None
+            self.log(f'[executor] 预校验不可用（降级，服务端兜底）: {type(e).__name__}: {e}')
         if reason:
             oc.outcome = 'RISK_REJECTED'
             oc.risk_code = reason
@@ -242,6 +246,11 @@ class ReconcileExecutor:
                 found = query(oc.client_order_id)
             except Exception as e:
                 oc.note = f'查单对账失败: {e}'
+        if found is not None and not isinstance(found, dict):
+            # 【2026-12-20 第二轮修复】回执不可解析 ≠ 查无此单：订单可能已在场，
+            # 不得据此重发（旧逻辑在此 .get 崩溃），交人工接管。
+            oc.note = f'查单回执不可解析（{type(found).__name__}），人工接管'
+            found = None
         if found is None and callable(query) and not oc.note:
             if not self.retry_on_timeout_notfound:
                 oc.outcome = 'TIMEOUT_SUSPECT'
@@ -279,9 +288,19 @@ class ReconcileExecutor:
 
     def _classify(self, oc: OrderOutcome, last: Dict[str, Any]) -> None:
         st = str(last.get('status') or '').upper()
-        oc.filled_volume = float(last.get('filled_volume') or 0.0)
-        px = last.get('avg_fill_price') or 0.0
-        oc.avg_price = float(px) if px else None
+        try:
+            fv = float(last.get('filled_volume') or 0.0)
+            px = float(last.get('avg_fill_price') or 0.0)
+            if not (math.isfinite(fv) and math.isfinite(px)):
+                raise ValueError('非有限值')
+        except (TypeError, ValueError) as e:
+            # 【2026-12-20 第二轮修复】回执不可解析时订单可能已在场：旧逻辑在此抛异常，
+            # 执行器带着在场订单崩溃且不撤单（悬空态）。归入人工接管点，残量保留。
+            oc.outcome = 'TIMEOUT_SUSPECT'
+            oc.note = f'订单状态回执不可解析（{type(e).__name__}: {e}），人工接管'
+            return
+        oc.filled_volume = fv
+        oc.avg_price = px or None
         if st == 'FILLED':
             oc.outcome = 'FILLED' if oc.outcome != 'TIMEOUT_FOUND' else oc.outcome
             oc.filled_volume = oc.volume
@@ -318,7 +337,10 @@ class ReconcileExecutor:
             oc.note = f'超时时状态不可知（status={st!r}），不撤单，人工接管'
             return
         else:
-            oc.outcome = oc.outcome if oc.outcome == 'TIMEOUT_FOUND' else st
+            # 【2026-12-20 第二轮修复】未识别的状态不得当作确定结局归档：订单可能仍在场
+            # （如 PENDING_CANCEL），旧逻辑把状态字符串原样当 outcome，all_settled 报 True。
+            oc.outcome = oc.outcome if oc.outcome == 'TIMEOUT_FOUND' else 'TIMEOUT_SUSPECT'
+            oc.note = f'未识别订单状态 {st!r}，不撤单，人工接管'
 
     # ------------------------------------------------------------------
     # 主入口：目标持仓 diff

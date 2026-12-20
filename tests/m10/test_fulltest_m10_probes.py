@@ -15,13 +15,15 @@
 """
 import json
 import math
+import os
 import random
 import types
 
 import pandas as pd
 import pytest
 
-from finhack.trader.unitrader.channels import PaperChannel, UnitraderHTTPChannel
+from finhack.trader.unitrader.channels import (OrderTimeoutError, PaperChannel,
+                                              RiskLimitRejected, UnitraderHTTPChannel)
 from finhack.trader.unitrader.executor import ReconcileExecutor, ReconcileReport
 from finhack.trader.unitrader.risk_monitor import DrawdownCircuitBreaker
 from finhack.trader.vendor_common import base as vbase
@@ -32,10 +34,16 @@ class FakeChannel:
     name = 'fake'
     adapter_id = 'demo_test'
 
-    def __init__(self, positions=None, status='FILLED', raise_positions=None):
+    def __init__(self, positions=None, status='FILLED', raise_positions=None,
+                 fail_on_call=None, filled=100.0, avg_price=10.0):
         self._positions = positions or []
         self.status = status
         self.raise_positions = raise_positions
+        self.fail_on_call = fail_on_call      # 第 N 次起持仓查询抛异常（None = 不启用）
+        self._pos_calls = 0
+        self.filled = filled
+        self.avg_price = avg_price
+        self.raise_account = False
         self.placed = []
         self.cancelled = []
         self.account = {'total': 0.0}
@@ -50,14 +58,20 @@ class FakeChannel:
         return True
 
     def get_order_status(self, order_id):
-        return {'status': self.status, 'filled_volume': 100.0, 'avg_fill_price': 10.0}
+        return {'status': self.status, 'filled_volume': self.filled,
+                'avg_fill_price': self.avg_price}
 
     def get_positions(self):
+        self._pos_calls += 1
         if self.raise_positions is not None:
             raise self.raise_positions
+        if self.fail_on_call is not None and self._pos_calls >= self.fail_on_call:
+            raise ConnectionError('positions read failed (injected)')
         return [dict(p) for p in self._positions]
 
     def get_account(self):
+        if self.raise_account:
+            raise ConnectionError('account read failed (injected)')
         return dict(self.account)
 
 
@@ -67,6 +81,15 @@ def _exec(ch, **kw):
     kw.setdefault('precheck', False)
     kw.setdefault('log', lambda s: None)
     return ReconcileExecutor(ch, **kw)
+
+
+def test_a0_imported_from_this_tree():
+    """可编辑安装陷阱硬闸：finhack 必须从本测试文件所在的源码树导入（线上树 / 别的 worktree 即失败）。"""
+    import finhack
+    src = os.path.abspath(finhack.__file__)
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    print('\nIMPORT_GATE finhack.__file__ =', src)
+    assert src.startswith(root + os.sep), f'finhack 不是从被测树导入：{src}（期望根 {root}）'
 
 
 # ============================================================
@@ -513,12 +536,148 @@ def test_d5_probe_strategy_context_with_dict_account():
 # ============================================================
 # E 跨模块观察（PaperChannel 属 M8 范围：只记录不判定、不改）
 # ============================================================
-def test_e1_probe_paper_channel_nan_volume_order():
-    """探针（只记录不判定）：PaperChannel 对 NaN 数量订单的前端校验结果与账户是否被污染。"""
+@pytest.mark.xfail(strict=True, reason='M8 班已在其分支修复（FIX-2 place_order NaN，提交 5f7c6d4）；'
+                   '与本分支合并后本例转绿，届时去掉本标记')
+def test_e1_paper_channel_nan_volume_order_rejected():
+    """PaperChannel（M8 范围）：NaN 数量订单须被前端校验拒掉，不得成交污染账户。"""
     ch = PaperChannel(cash=1_000_000.0)
     ch.on_bar_price('A', 10.0)
     oid = ch.place_order('A', 'BUY', float('nan'), price=10.0)
     st = ch.get_order_status(oid)
     total = ch.get_account()['total']
-    print('\nPROBE paper NaN volume -> status=%s account_total=%r finite=%s'
-          % (st['status'], total, math.isfinite(total)))
+    assert st['status'] == 'REJECTED', f'NaN 数量订单状态={st["status"]}'
+    assert math.isfinite(total), f'账户被污染 total={total!r}'
+
+
+# ============================================================
+# F 第二轮（20261220-2103）：复核上一班修复时找到的同类缺口
+# ============================================================
+def test_f1_reduce_failure_is_not_latched_and_retries():
+    """减仓失败（持仓读失败）不得锁存为「已减仓」：下一次 check 仍在 reduce 区间要重试。"""
+    ch = FakeChannel(positions=[_pos('A', 1000)],
+                     raise_positions=ConnectionError('boom'))
+    ex = RecExec()
+    ev = []
+    br = DrawdownCircuitBreaker(channel=ch, executor=ex,
+                                on_event=lambda l, i: ev.append(l), log=lambda s: None)
+    br.check(100.0)
+    assert br.check(91.0)['level'] == 'reduce'
+    assert 'reduce_error' in ev and 'reduce_done' not in ev
+    ch.raise_positions = None                      # 柜台恢复
+    br.check(91.0)
+    assert len(ex.targets) == 1, '恢复后必须补做减仓（失败被锁存成已完成）'
+    assert ev[-1] == 'reduce_done'
+
+
+def test_f2_reduce_aborted_by_executor_is_not_latched_and_retries():
+    """执行器因持仓读失败中止（上一班 F3 修复）时，熔断器不得报 reduce_done 并锁存。"""
+    ch = FakeChannel(positions=[_pos('A', 1000)], fail_on_call=2)   # 第 1 次建目标成功，第 2 次（执行器内）失败
+    ex = _exec(ch)
+    ev = []
+    br = DrawdownCircuitBreaker(channel=ch, executor=ex,
+                                on_event=lambda l, i: ev.append(l), log=lambda s: None)
+    br.check(100.0)
+    br.check(91.0)
+    assert 'reduce_done' not in ev and 'reduce_error' in ev, ev
+    assert br.last_level != 'reduce'
+    ch.fail_on_call = None
+    br.check(91.0)
+    assert 'reduce_done' in ev and [p[1] for p in ch.placed] == ['SELL']
+
+
+@pytest.mark.parametrize('st', ['PENDING_CANCEL', 'CANCELED', 'SUBMITTED'])
+def test_f3_unrecognised_live_status_is_not_settled(st):
+    """未识别的非终态订单状态不得当作确定结局归档（订单可能仍在场）→ TIMEOUT_SUSPECT 人工接管。"""
+    ch = FakeChannel(status=st, filled=0.0)      # 回执零成交：残量应为全额
+    rep = _exec(ch).reconcile({'B': 1000}, {})
+    assert [o.outcome for o in rep.orders] == ['TIMEOUT_SUSPECT']
+    assert rep.residual_target == {'B': 1000}
+    assert rep.every_order_got_outcome()
+
+
+@pytest.mark.parametrize('field,val', [('filled_volume', 'abc'), ('avg_fill_price', 'x'),
+                                       ('filled_volume', float('nan'))])
+def test_f4_unparseable_status_receipt_does_not_crash_after_order_placed(field, val):
+    """订单已下后状态回执不可解析：不得崩溃（在场订单无人管），归 TIMEOUT_SUSPECT、残量保留。"""
+    ch = FakeChannel()
+
+    def _status(order_id):
+        return {'status': 'FILLED', 'filled_volume': 100.0, 'avg_fill_price': 10.0,
+                field: val}
+
+    ch.get_order_status = _status
+    rep = _exec(ch).reconcile({'B': 1000}, {})
+    assert len(ch.placed) == 1
+    assert [o.outcome for o in rep.orders] == ['TIMEOUT_SUSPECT']
+    assert rep.residual_target == {'B': 1000}
+
+
+def test_f5_non_dict_timeout_query_receipt_does_not_crash_or_resend():
+    """读超时后查单回执不是 dict：订单可能已在场 → 不重发、不崩溃，TIMEOUT_SUSPECT。"""
+    ch = FakeChannel()
+    calls = {'place': 0}
+
+    def _place(symbol, side, volume, price=None, order_type='MARKET',
+               client_order_id=None, **kw):
+        calls['place'] += 1
+        ch.placed.append((symbol, side, volume))
+        raise OrderTimeoutError('read timeout', client_order_id=client_order_id)
+
+    ch.place_order = _place
+    ch.query_by_client_order_id = lambda coid: True
+    rep = _exec(ch).reconcile({'B': 1000}, {})
+    assert calls['place'] == 1
+    assert [o.outcome for o in rep.orders] == ['TIMEOUT_SUSPECT']
+
+
+def test_f6_garbled_risk_mirror_degrades_to_server_side_check():
+    """风控镜像含非数值限额：预校验降级（服务端兜底），不得让整轮 reconcile 崩溃。"""
+    ch = FakeChannel()
+    ch.get_risk_config = lambda: {'limits': {'enabled': True, 'max_order_volume': 'abc',
+                                             'adapters': {}}}
+    rep = ReconcileExecutor(ch, settle_timeout=0.01, poll_interval=0.0, precheck=True,
+                            log=lambda s: None).reconcile({'B': 1000}, {'B': 10.0})
+    assert [o.outcome for o in rep.orders] == ['FILLED']
+
+
+def test_f7_breaker_check_account_query_error_is_unknown():
+    """check() 拉权益抛异常 = 权益不可得 → unknown，状态不变，异常不冲出 check()。"""
+    ch = FakeChannel()
+    ex = RecExec()
+    br = DrawdownCircuitBreaker(channel=ch, executor=ex, log=lambda s: None)
+    br.check(100.0)
+    br.check(85.0)
+    ch.raise_account = True
+    st = br.check()
+    assert st['level'] == 'unknown'
+    assert br.halted and ex.halt_open and br.last_level == 'halt'
+
+
+def test_f8_compute_summary_negative_start_return_is_none():
+    """起始权益为负：总收益无意义 → None（与 annual_return 的 first > 0 口径一致）。"""
+    s = vbase.compute_summary(_eq([-100.0, 50.0]), pd.DataFrame())
+    assert s['total_return'] is None and s.get('annual_return') is None
+    assert math.isfinite(s['max_drawdown'])
+
+
+def test_f9_422_without_risk_code_is_not_risk_rejection():
+    """不带 risk_code 的 422（请求校验失败）不是风控拒单：抛普通 RuntimeError，不进 risk_rejected。"""
+    ch = UnitraderHTTPChannel(base_url='http://127.0.0.1:1', adapter_id='demo_test')
+    ch._post_order = lambda b: _Resp(
+        422, {'detail': [{'loc': ['body', 'volume'], 'msg': 'Input should be greater than 0'}]})
+    with pytest.raises(RuntimeError) as ei:
+        ch.place_order('600519.SH', 'BUY', 100)
+    assert not isinstance(ei.value, RiskLimitRejected)
+    assert 'HTTP 422' in str(ei.value)
+
+
+def test_f10_cancel_non_json_response_returns_false():
+    """撤单收到非 JSON 响应（网关错误页）：返回 False（未获确认），不抛 JSONDecodeError。"""
+    ch = UnitraderHTTPChannel(base_url='http://127.0.0.1:1', adapter_id='demo_test')
+
+    class _R:
+        def json(self):
+            raise ValueError('Expecting value')
+
+    ch._requests = types.SimpleNamespace(post=lambda *a, **kw: _R())
+    assert ch.cancel_order('O-1') is False

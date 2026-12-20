@@ -239,7 +239,8 @@ def compute_summary(equity_df: pd.DataFrame, trades_df: pd.DataFrame) -> Dict[st
     first, last = float(total.iloc[0]), float(total.iloc[-1])
     out['first_equity'] = round(first, 2)
     out['final_equity'] = round(last, 2)
-    out['total_return'] = round((last / first - 1) * 100, 4) if first else None
+    # 起始权益非正时总收益无意义：与下方 annual_return 的 first > 0 口径一致（修前符号失真）
+    out['total_return'] = round((last / first - 1) * 100, 4) if first > 0 else None
     # 年化：按交易日数折算（252 日历年），频率自适应（用 equity 行数与真实天数比）
     if 'date' in equity_df and len(equity_df) > 1:
         d0, d1 = equity_df['date'].iloc[0], equity_df['date'].iloc[-1]

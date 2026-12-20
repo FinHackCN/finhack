@@ -127,8 +127,14 @@ class DrawdownCircuitBreaker:
     def check(self, equity: Optional[float] = None) -> Dict[str, Any]:
         """主入口：拉权益（或显式传入）→ 分级 → 执行对应动作。"""
         if equity is None:
-            acct = self.channel.get_account() if self.channel else None
-            equity = float((acct or {}).get('total') or 0)
+            try:
+                acct = self.channel.get_account() if self.channel else None
+                equity = float((acct or {}).get('total') or 0)
+            except Exception as e:
+                # 【2026-12-20 第二轮修复】拉权益异常 = 权益不可得（同下方 ≤0 分支）：
+                # 状态不变、不落盘，异常不冲出 check()。
+                return {'level': 'unknown',
+                        'reason': f'权益不可得（{type(e).__name__}: {e}）'}
             if equity <= 0:
                 return {'level': 'unknown', 'reason': '权益不可得'}
 
@@ -143,7 +149,11 @@ class DrawdownCircuitBreaker:
             self._emit('warn', {**st, 'action': '告警（不动作）'})
         elif level == 'reduce' and prev not in ('reduce', 'halt'):
             self._emit('reduce', {**st, 'action': f'自动减仓 {self.reduce_ratio:.0%}'})
-            self._do_reduce()
+            if not self._do_reduce():
+                # 【2026-12-20 第二轮修复】减仓没真正执行（持仓读失败 / 执行器中止 / 异常）
+                # 不算完成：回滚锁存，下一次 check 仍在 reduce 区间就重试。旧逻辑把失败
+                # 也锁存成「已减仓」，本次回撤内不再减仓。
+                self.last_level = prev
         elif level == 'halt':
             if prev != 'halt':
                 self._emit('halt', {**st,
@@ -159,11 +169,15 @@ class DrawdownCircuitBreaker:
         return st
 
     # ------------------------------------------------------------------
-    def _do_reduce(self) -> None:
-        """自动减仓：目标 = 当前 × (1-reduce_ratio)，走执行器（过 T+1/限额）。"""
+    def _do_reduce(self) -> bool:
+        """自动减仓：目标 = 当前 × (1-reduce_ratio)，走执行器（过 T+1/限额）。
+
+        返回 True = 无需动作或已把目标交给执行器；False = 想减仓但没执行成
+        （持仓读失败 / 执行器中止 / 异常），调用方据此不锁存、下次 check 重试。
+        """
         if not (self.channel and self.executor):
             self._emit('reduce', {'error': 'channel/executor 未注入，跳过减仓'})
-            return
+            return True      # 告警模式（未注入执行通道）：没有可重试的动作
         try:
             positions = self.channel.get_positions() or []
             prices = getattr(self.channel, 'last_prices', None) or {}
@@ -177,10 +191,18 @@ class DrawdownCircuitBreaker:
                     # 会给出大于持仓的目标（执行器在回撤时加仓）；>1 时给出负目标。
                     target[sym] = min(int(vol), max(0, keep))   # 少于目标的部分被执行器卖出
             rep = self.executor.reconcile(target, prices)
-            self._emit('reduce_done', {'summary': rep.summary(),
-                                       'residual': rep.residual_target})
         except Exception as e:
             self._emit('reduce_error', {'error': f'{type(e).__name__}: {e}'})
+            return False
+        aborted = getattr(rep, 'aborted', None)
+        if isinstance(aborted, str) and aborted:
+            # 【2026-12-20 第二轮修复】执行器中止（如持仓读失败，本轮一单未下）≠ 减仓完成
+            self._emit('reduce_error', {'error': f'执行器中止: {aborted}',
+                                        'summary': rep.summary()})
+            return False
+        self._emit('reduce_done', {'summary': rep.summary(),
+                                   'residual': rep.residual_target})
+        return True
 
     def _do_halt(self) -> None:
         self.halted = True
