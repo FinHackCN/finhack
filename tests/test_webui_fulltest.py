@@ -585,3 +585,16 @@ def test_d5_vendor_results_beyond_200_reachable(client):
             assert isinstance(d, dict) and d['total'] == 205, d
             seen += [x['name'] for x in d['items']]
         assert len(seen) == 205 and len(set(seen)) == 205, (len(seen), len(set(seen)))   # 205 条全部可达、无重复
+
+
+# ======================= 第三轮（r3）D13：api.py 源码级 SyntaxWarning =======================
+# D13（低·r3 关联回归暴露）：非 raw 文档串里写了 \w → 每次 import api.py 都发 SyntaxWarning（Py3.12+ 警告，未来版本升级为 SyntaxError）。
+# 零行为变更的单点修复：文档串里的 \w 改为 \\w。
+def test_d13_api_source_compiles_without_syntax_warning():
+    import warnings
+    import finhack.server.default.api as m
+    with open(m.__file__, encoding='utf-8') as f:
+        src = f.read()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', SyntaxWarning)
+        compile(src, m.__file__, 'exec')      # 源码里有非法转义序列即抛 SyntaxWarning
