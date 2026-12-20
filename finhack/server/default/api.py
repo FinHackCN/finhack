@@ -54,6 +54,31 @@ def _int_arg(name, default, lo=None, hi=None):
     return val
 
 
+def _body():
+    """JSON 对象 body。非对象（字符串/数字/数组/坏 JSON/空）一律归一为 {}——
+    随后的必填校验给 400，而不是 `.get` → AttributeError 500 / `**data` → TypeError 500。
+    （全面测试 20261220 D1：before_request 钩子同模式，曾让全部 /api/run/* 在钩子层炸并绕过单飞互斥）"""
+    return _json_object()
+
+
+def _json_object():
+    """JSON 对象 body：空 / 坏 JSON → {}（随后的必填校验给 400）；数组 / 字符串 / 数字等非对象 → 400。
+    （合并整理班：m11 的「非对象 JSON 不得 data.get → 500、回 400」与 webui 的 _body() 统一到这一个函数）"""
+    d = request.get_json(silent=True)
+    if d is None:
+        return {}
+    if not isinstance(d, dict):
+        abort(make_response(jsonify({'error': '请求体须为 JSON 对象'}), 400))
+    return d
+
+
+def _is_id(v, pattern=r'^\w+$'):
+    """标识符校验：None / 非字符串一律 False（原 re.match(pattern, None) → TypeError 500）。（全面测试 20261220 D7）
+    【合并整理班】并入 m11 M11-07 的长度上限：UTF-8 编码后不超过 100 字节（20000 字符的标识符会带着去落盘 → ENAMETOOLONG 500）。"""
+    return isinstance(v, str) and len(v.encode('utf-8')) <= 100 and re.match(pattern, v) is not None
+
+
+
 def _float_arg(name, default):
     """查询参数取有限浮点数：缺失/空串取默认值；不是数、或非有限（NaN/Inf）直接 400。"""
     raw = request.args.get(name)
@@ -133,13 +158,7 @@ def _guard_tasks():
     # ② 必填参数校验
     req = _RUN_REQUIRED.get(p)
     if req:
-        data = request.get_json(silent=True)
-        # 【2026-12-20 全面测试 r2】数组/字符串/数字等非对象 JSON：原来 data.get → AttributeError 500（实测），应为 400
-        # （空 body / 非 JSON 仍是 None → 走下面的「缺少必填参数」400，语义不变）
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            return jsonify({'error': '请求体须为 JSON 对象'}), 400
+        data = _json_object()
         if '__any__' in req:
             if not any(data.get(k) for k in ('market', 'freq', 'year', 'force')):
                 return jsonify({'error': '全市场全频率重建开销大，请至少显式传 market/freq/year/force 之一'}), 400
@@ -290,7 +309,7 @@ def model_delete():
     body: {model_id}"""
     import re, os, glob
     from finhack.library.db import DB
-    data = request.get_json(silent=True) or {}
+    data = _body()
     model_id = data.get('model_id', '')
     if not _is_name(model_id):
         return jsonify({'error': 'invalid model_id'}), 400
@@ -448,7 +467,7 @@ def backtest_pkl_delete():
     body {ids:[instance_id,...]}（≤200）；定位与 /backtest/<id> 同构（glob contains）。
     1600+ pkl 全 load 不可接受——仅按文件名匹配（instance_id 默认=文件名 stem，L324 fallback 保证）。"""
     from runtime.constant import DATA_DIR
-    data = request.get_json(silent=True) or {}
+    data = _body()
     ids = data.get('ids') or []
     if not isinstance(ids, list) or not ids:
         return jsonify({'error': 'ids 必填（instance_id 列表）'}), 400
@@ -460,7 +479,7 @@ def backtest_pkl_delete():
     all_files = [os.path.basename(f) for f in glob.glob(os.path.join(bt_dir, '*.pkl'))]
     moved, missing = [], []
     for iid in ids:
-        if not isinstance(iid, str) or not re.match(r'^[\w-]+$', iid):
+        if not isinstance(iid, str) or not _is_id(iid, r'^[\w-]+$'):
             missing.append(str(iid)[:60]); continue
         hit = [fn for fn in all_files if iid in fn]
         if not hit:
@@ -484,7 +503,7 @@ def backtest_detail(instance_id):
     import re
     from runtime.constant import DATA_DIR
     import numpy as np
-    if not re.match(r'^[\w-]+$', instance_id):
+    if not _is_id(instance_id, r'^[\w-]+$'):
         return jsonify({'error': 'invalid instance_id'}), 400
     bt_dir = os.path.join(DATA_DIR, 'backtest')
     files = glob.glob(os.path.join(bt_dir, f'*{instance_id}*.pkl'))
@@ -577,7 +596,7 @@ def backtest_download(instance_id):
     """A7(产物归档)：回测 pkl 原始文件下载（attachment）。定位逻辑与 quantstats 一致。"""
     import re as _re
     from runtime.constant import DATA_DIR
-    if not _re.match(r'^[\w-]+$', instance_id):
+    if not _is_id(instance_id, r'^[\w-]+$'):
         return jsonify({'error': 'invalid instance_id'}), 400
     bt_dir = os.path.join(DATA_DIR, 'backtest')
     files = glob.glob(os.path.join(bt_dir, f'*{instance_id}*.pkl'))
@@ -785,7 +804,7 @@ def _pkl_lock_409(holder):
 def run_compute():
     from finhack.api.functional import compute_factors
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     # 写库重任务：先抢跨进程锁（P0-0.4），抢不到 409；锁在任务结束时释放
     fd, holder = _try_pkl_lock()
     if fd is None:
@@ -805,7 +824,7 @@ def run_compute():
 def run_analyze():
     from finhack.api.functional import analyze
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(analyze, **data)
     return jsonify({'task_id': task_id})
 
@@ -814,7 +833,7 @@ def run_analyze():
 def run_train():
     from finhack.api.functional import train
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(train, **data)
     return jsonify({'task_id': task_id})
 
@@ -826,7 +845,7 @@ def run_backtest():
     子进程隔离（见 functional.backtest_vendor_subprocess），日志逐行转发进任务抽屉。"""
     from finhack.api.functional import VENDOR_ENV
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     vendor = str(data.get('vendor', 'backtest') or 'backtest')
     if vendor == 'backtest':
         from finhack.api.functional import backtest
@@ -953,6 +972,12 @@ def _compute_factor_corr(name, market, freq, start, end, top_n):
     factors = [name] + [p['factor_name'] for p in peers if _is_name(p.get('factor_name') or '')]
 
     if len(factors) < 2:
+        # r2 D3：peer 不足时不得硬编码「自相关 1.0」——先确认目标因子自身有 IC 序列
+        own = factorAnalyzer.ic_series_for(name, market=market, freq=freq, start_date=start,
+                                           end_date=end, code_list=None, main_day=8)
+        if not own:
+            return {'target': name, 'error': f'因子 {name} 无 IC 序列（不存在或区间 {start}~{end} 无数据）',
+                    'names': [], 'matrix': [], 'top_related': [], 'n_peers': 0, 'n_loaded': 0}
         return {'target': name, 'names': [name], 'matrix': [[1.0]],
                 'top_related': [], 'n_peers': 0, 'n_loaded': 1}
 
@@ -974,7 +999,12 @@ def _compute_factor_corr(name, market, freq, start, end, top_n):
         if series:
             ic_map[fn] = {x['date']: x['ic'] for x in series}
 
+    if not ic_map:
+        # r2 D3：目标与 peer 都没算出 IC 序列——不得虚构矩阵
+        return {'target': name, 'error': f'因子 {name} 及其 peer 均无 IC 序列（区间 {start}~{end} 无数据）',
+                'names': [], 'matrix': [], 'top_related': [], 'n_peers': len(peers), 'n_loaded': 0}
     if len(ic_map) < 2:
+        # 仅自身有序列：单序列与自身的 Pearson 相关恒为 1（真实结果，非占位）
         return {'target': name, 'names': [name], 'matrix': [[1.0]],
                 'top_related': [], 'n_peers': len(peers), 'n_loaded': len(ic_map)}
 
@@ -1035,7 +1065,10 @@ def factor_corr():
     except ValueError:
         top_n = 10
     force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
-    return nj(_cached_factor_corr(name, market, freq, start, end, top_n, force))
+    res = _cached_factor_corr(name, market, freq, start, end, top_n, force)
+    if isinstance(res, dict) and res.get('error'):
+        return jsonify(res), 404          # r2 D3：不存在的因子/无数据 → 明确报错而非「自相关 1.0」
+    return nj(res)
 
 
 # ===================== 因子库管理（dashboard 因子管理用） =====================
@@ -1144,7 +1177,7 @@ def _trial_calc(formula, name, market, freq, with_stats=False):
 def factor_trial():
     """公式试算（不落盘不入库）：黑名单→_trial_calc(with_stats)→输出统计+样本预览。
     供「新建因子」弹窗的即时校验/调试：body {formula, market, freq}。"""
-    data = request.get_json(silent=True) or {}
+    data = _json_object()
     formula = _formula_of(data)
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
@@ -1342,7 +1375,7 @@ def factor_delete():
     import re
     from finhack.factor.default.factorManager import factorManager
     from finhack.library.db import DB
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     names = data.get('names', [])
@@ -1367,7 +1400,7 @@ def analysis_record_delete():
     """删除分析记录（factors_analysis 行，不动因子文件/pkl）——榜单废记录治理。
     body {factor_names:[...]}（≤200，\\w+ 校验）。"""
     from finhack.library.db import DB
-    data = request.get_json(silent=True) or {}
+    data = _body()
     names = data.get('factor_names') or []
     if not isinstance(names, list) or not names or len(names) > 200:
         return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
@@ -1434,7 +1467,7 @@ def factor_formula_save():
     """编辑保存 alpha 因子公式（仅 alpha 类）：黑名单检查→试算校验→快照→原子写回单行。
     只改行内容不增删行（保住 行号↔因子名 映射稳定）。"""
     import re, time as _t
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     name = data.get('name', '')
@@ -1516,7 +1549,7 @@ def run_recompute_factor():
     calc 不开进程池，daemon 线程安全；进度恒 0%（tasks 正则是回测专用）。"""
     import re
     from finhack.server.default.tasks import create_task
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     name = data.get('name', '')
@@ -1574,7 +1607,7 @@ def factor_create():
     body: {alphalist, formula, market, freq, start_date, end_date}"""
     import re, time as _t
     from runtime.constant import CONFIG_DIR
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     alphalist = data.get('alphalist', '')
@@ -1668,7 +1701,7 @@ def factor_indicator_save():
     getIndicatorList 的 lru_cache 后，下次计算即用新代码。body: {name, code, market, freq}"""
     import re, time as _t
     from runtime.constant import INDICATORS_DIR
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     name = data.get('name', '')
@@ -1752,7 +1785,7 @@ def mining():
 def mining_result_delete():
     """删除挖掘结果（factors_mining 只增不减治理）：body {factor_names:[...], market?}。"""
     from finhack.library.db import DB
-    data = request.get_json(silent=True) or {}
+    data = _body()
     names = data.get('factor_names') or []
     if not isinstance(names, list) or not names or len(names) > 200:
         return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
@@ -1772,7 +1805,7 @@ def mining_result_delete():
 def run_mine():
     from finhack.api.functional import mine
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(mine, **data)
     return jsonify({'task_id': task_id})
 
@@ -1782,7 +1815,7 @@ def run_pipeline():
     """一键全流程：steps=factor,analyze,train,trader（finhack.api.functional.run_pipeline）。"""
     from finhack.api.functional import run_pipeline
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(run_pipeline, **data)
     return jsonify({'task_id': task_id})
 
@@ -1881,7 +1914,7 @@ def strategy_file_save():
     """保存策略 .py（校验 name/market/路径不逃逸 strategies/）"""
     import re
     from finhack.library import market_context as m
-    data = request.json or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     name = data.get('name', '')
     content = data.get('content', '')
@@ -1955,7 +1988,7 @@ def strategy_version_get():
     market = request.args.get('market', 'cn_stock')
     name = request.args.get('name', '')
     ts = request.args.get('ts', '')
-    if not _is_name(name) or not re.match(r'^\d{8}_\d{6}$', ts):
+    if not _is_id(name, r'^\w+$') or not _is_id(ts, r'^\d{8}_\d{6}$'):
         return jsonify({'error': 'invalid name/ts'}), 400
     vd = _versions_dir(_strategies_dir(market))
     path = os.path.realpath(os.path.join(vd, f'{name}.{ts}.py'))
@@ -1973,7 +2006,7 @@ def strategy_file_delete():
     版本快照 .versions/ 保留（可反悔）；历史回测 pkl 不动。"""
     import re as _re
     import glob as _g
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = str(data.get('market', 'cn_stock'))
     name = str(data.get('name', ''))
     confirm = str(data.get('confirm', ''))
@@ -2017,11 +2050,11 @@ def strategy_restore():
     """恢复某历史版本：先快照当前（可逆），再把该版本覆盖回 live 文件。"""
     import re
     from finhack.library import market_context as m
-    data = request.json or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     name = data.get('name', '')
     ts = data.get('ts', '')
-    if market not in m.list_markets() or not _is_name(name) or not re.match(r'^\d{8}_\d{6}$', ts):
+    if market not in m.list_markets() or not _is_id(name, r'^\w+$') or not _is_id(ts, r'^\d{8}_\d{6}$'):
         return jsonify({'error': 'invalid market/name/ts'}), 400
     d = _strategies_dir(market)
     live = os.path.realpath(os.path.join(d, name + '.py'))
@@ -2644,7 +2677,7 @@ def sched_tasks():
             r = _rq.get(f'{_SCHED_URL}/api/tasks', headers=hdr, timeout=10)
         else:
             r = _rq.post(f'{_SCHED_URL}/api/tasks', headers=hdr, timeout=10,
-                         json=request.get_json(silent=True) or {})
+                         json=_body())
         return jsonify(r.json()), r.status_code
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:120]}), 502
@@ -2654,6 +2687,9 @@ def sched_tasks():
 def sched_task_op(sub):
     """单任务操作: <name>/run | <name>/log | <name>(PUT改/DELETE删)"""
     import requests as _rq
+    # r2 D9：sub 未校验即拼代理 URL——只放行 <name> 或 <name>/<action>（防 ../ 越出 /api/tasks/ 前缀）
+    if len(sub) > 120 or '..' in sub or not _is_id(sub, r'^[\w.-]+(/[\w-]+)?$'):   # 长度/点序列/action 段三重收紧
+        return jsonify({'ok': False, 'error': 'invalid task op（须为 <name> 或 <name>/<action>）'}), 400
     hdr = {'X-Token': _sched_token()}
     url = f'{_SCHED_URL}/api/tasks/{sub}'
     try:
@@ -2847,7 +2883,7 @@ def vendor_download():
 def vendor_result_delete():
     """删除 vendor 结果五件套（{prefix}__* 全部后缀；审计 N5：引擎结果零治理终结）。
     body {prefix}；realpath 限定 _vnd_dir 下防穿越。"""
-    data = request.get_json(silent=True) or {}
+    data = _body()
     prefix = data.get('prefix') or ''
     if not prefix:
         return jsonify({'error': 'prefix 必填'}), 400
@@ -2990,7 +3026,7 @@ def paper_run_delete():
     body={run_id, confirm}——confirm 必须回显 run_id（防手滑）；
     目录须含 run_meta.json 才视为 paper run（拒绝误删意外目录）。"""
     import shutil as _shutil
-    body = request.get_json(silent=True) or {}
+    body = _body()
     run_id = str(body.get('run_id', ''))
     confirm = str(body.get('confirm', ''))
     if not run_id:
@@ -3020,7 +3056,7 @@ def paper_reconcile_ep():
     从 paper run_meta.ctx 现跑 native 基线再对账。
     结果落 {paper_run_dir}/recon/（recon_daily.csv / recon_report.md / attribution.md），
     任务 result 返回报告摘要 + 日差表 rows。"""
-    data = request.get_json(silent=True) or {}
+    data = _body()
     run_id = str(data.get('run_id', ''))
     bt_prefix = str(data.get('bt_prefix', ''))
     baseline = str(data.get('baseline', ''))
@@ -3111,7 +3147,7 @@ def paper_recon_list():
     hist = os.path.join(d, 'recon_history')
     if os.path.isdir(hist):
         for sub in sorted(os.listdir(hist), reverse=True):
-            if not re.match(r'^[\w.-]+$', sub):
+            if not _is_id(sub, r'^[\w.-]+$'):
                 continue
             sd = os.path.join(hist, sub)
             if os.path.exists(os.path.join(sd, 'recon_summary.json')):
@@ -3138,7 +3174,7 @@ def paper_recon_get():
     d = _paper_run_dir(run_id)
     if not d:
         return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
-    if not re.match(r'^[\w.-]+$', ts):
+    if not _is_id(ts, r'^[\w.-]+$'):
         return jsonify({'error': 'invalid ts'}), 400
     sub = os.path.join(d, 'recon') if ts == 'latest' else os.path.join(d, 'recon_history', ts)
     if not os.path.realpath(sub).startswith(os.path.realpath(d) + os.sep):
@@ -3175,7 +3211,7 @@ def paper_recon_file():
     d = _paper_run_dir(run_id)
     if not d:
         return jsonify({'error': f'paper run 不存在: {run_id}'}), 404
-    if not re.match(r'^[\w.-]+$', ts):
+    if not _is_id(ts, r'^[\w.-]+$'):
         return jsonify({'error': 'invalid ts'}), 400
     sub = os.path.join(d, 'recon') if ts == 'latest' else os.path.join(d, 'recon_history', ts)
     fp = os.path.realpath(os.path.join(sub, name))
@@ -3218,7 +3254,7 @@ def vendor_compare():
     ② body={baseline:'native', b_prefix}：用 b 的窗口现跑 native 基线
        （native_host.run_native，CLI 子进程）再对账 —— "外部引擎 vs 内置引擎"一键互证。
     结果存 {BASE_DIR}/backtest/compare/<ts>__compare.json 并返回。"""
-    data = request.get_json(silent=True) or {}
+    data = _body()
     a_prefix = data.get('a_prefix', '')
     b_prefix = data.get('b_prefix', '')
     baseline = data.get('baseline', '')
@@ -3453,7 +3489,7 @@ def indicator_module_delete():
     引用预检：indicatorlist 配置中出现 module. 前缀则 400；快照 .versions/ 保留。"""
     import glob as _g2
     from runtime.constant import BASE_DIR as _BD
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = str(data.get('market', 'cn_stock'))
     freq = str(data.get('freq', '1d'))
     module = str(data.get('module', ''))
@@ -3496,7 +3532,7 @@ def sched_history():
     import glob as _g
     task = request.args.get('task', '')
     limit = _int_arg('limit', 20, lo=1, hi=100)
-    if not task or not _re.match(r'^[\w.-]+$', task):
+    if not task or not _is_id(task, r'^[\w.-]+$'):
         return jsonify({'error': 'task 必填（名称仅允许字母数字._-）'}), 400
     # 调度日志目录：logs/sched/{task}/*.log（按调度器约定）
     from runtime.constant import BASE_DIR as _BD
@@ -3606,7 +3642,7 @@ def indicator_file_save():
     """保存指标模块源码：compile 语法校验 → 快照 .versions/ → 原子写回 → 清 lru_cache。
     body: {market, freq, module, code}"""
     import time as _t
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     module = data.get('module', '')
@@ -3651,7 +3687,7 @@ def indicator_module_new():
     同名 indicatorlist 计算清单（写入全部 {func}_0，供 computeIndicatorBatch 直接算）。
     body: {market, freq, module, code?}"""
     from runtime.constant import INDICATORS_DIR, CONFIG_DIR
-    data = request.get_json(silent=True) or {}
+    data = _body()
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     module = data.get('module', '')
@@ -3698,7 +3734,7 @@ def indicator_module_new():
 def run_compute_indicators():
     """批量计算指标（kind='indicator'，产物即 {func}_0 因子入库）。
     body: {task_list:['basics',...], market, freq, start_date, end_date}"""
-    data = request.json or {}
+    data = _body()
     task_list = data.get('task_list') or []
     if not isinstance(task_list, list) or not task_list \
             or not all(_is_name(str(t)) for t in task_list):
@@ -3752,11 +3788,7 @@ def _cli_task(argv, cwd, label):
 def run_collector():
     """tushare 数据采集/修复。body: {action:'run'|'fix', start_date?, end_date?, auto?}"""
     from runtime.constant import BASE_DIR
-    data = request.get_json(silent=True)
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):                       # r2：非对象 JSON 不得 data.get → 500
-        return jsonify({'error': '请求体须为 JSON 对象'}), 400
+    data = _json_object()
     action = str(data.get('action', '') or '')
     if not action:
         return jsonify({'error': '缺少必填参数: action（run/fix/stop/count）'}), 400
@@ -3807,11 +3839,7 @@ def run_collector():
 def run_kline_cache():
     """K线缓存重建。body: {market?, freq?, year?, force?}（缺省=全市场全频率）。"""
     from runtime.constant import BASE_DIR
-    data = request.get_json(silent=True)
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):                       # r2：非对象 JSON 不得 data.get → 500，更不能被当成「空=全市场重建」
-        return jsonify({'error': '请求体须为 JSON 对象'}), 400
+    data = _json_object()
     argv = [sys.executable, '-m', 'finhack.core.command.finhack', 'kline', 'cache',
             f'--project_path={BASE_DIR}']
     for k in ('market', 'freq', 'year'):
@@ -3872,7 +3900,7 @@ def model_compare():
 def model_daily_toggle():
     """M5-A 日更开关。body: {model_id, on:true/false}"""
     from finhack.api.functional import daily_toggle
-    data = request.get_json(silent=True) or {}
+    data = _body()
     mid = str(data.get('model_id', ''))
     if not _is_name(mid):
         return jsonify({'error': 'invalid model_id'}), 400
@@ -3935,7 +3963,7 @@ def run_train_rolling():
     label, shift, loss, train_len, valid_len, step, param, processors, model_type"""
     from finhack.api.functional import train_rolling
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(train_rolling, **data)
     return jsonify({'task_id': task_id})
 
@@ -3954,7 +3982,7 @@ def run_pred_daily():
             raise RuntimeError('pred_daily 全部失败: ' + '; '.join(
                 x.get('reason', x.get('status', '')) for x in r['results'] if x.get('status') == 'error')[:300])
         return r
-    data = request.json or {}
+    data = _body()
     task_id = create_task(_run, **data)
     return jsonify({'task_id': task_id})
 
@@ -3965,6 +3993,6 @@ def run_search_hyper():
     n_trials, search_space?, processors?"""
     from finhack.api.functional import search_hyper
     from finhack.server.default.tasks import create_task
-    data = request.json or {}
+    data = _body()
     task_id = create_task(search_hyper, **data)
     return jsonify({'task_id': task_id})

@@ -94,8 +94,7 @@ class DefaultServer:
             # 原 view 无 return（Flask 返回 None → TypeError 500）。返回最近一份回测日志尾部。
             import glob as _g
             from runtime.constant import DATA_DIR
-            logs = sorted(_g.glob(os.path.join(DATA_DIR, 'logs', 'trader', '*.log'),
-                                  key=os.path.getmtime, reverse=True))
+            logs = sorted(_g.glob(os.path.join(DATA_DIR, 'logs', 'trader', '*.log')), key=os.path.getmtime, reverse=True)
             if not logs:
                 return '<pre>no trader logs</pre>'
             with open(logs[0], 'r', encoding='utf-8', errors='replace') as f:
@@ -109,7 +108,13 @@ class DefaultServer:
             
             if id:
                 # 假设您有一个函数get_detail_by_id来根据id获取详细信息
-                context=DefaultTrader.get(id)
+                # r2 D11：不存在的回测 id 原样 500（与 /api/backtest/<id> 的 404 语义不一致）
+                try:
+                    context=DefaultTrader.get(id)
+                except Exception as _e:
+                    return f'未找到回测 {id[:64]!r}：{type(_e).__name__}', 404
+                if context is None:
+                    return f'未找到回测 {id[:64]!r}', 404
                 detail=context
                 
                 
