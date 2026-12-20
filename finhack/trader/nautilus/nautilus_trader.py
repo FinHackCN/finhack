@@ -98,13 +98,39 @@ class NautilusTrader:
 
     # ------------------------------------------------------------------
 
+    def _fee_schedule(self) -> dict:
+        """finhack 费率表（与内置引擎 _apply_market_defaults 同一条优先级链：CLI 显式 > cn 系 conf > 市场默认，
+        含 adapter 规则表的监管费键）。【2026-12-20 用户裁决「六个宿主费率同源」】此前 v1 对账是零费模型。"""
+        from finhack.library.market_context import _REGULATORY_FEE_KEYS, resolve_market_fees
+        a = self.args
+        eff = resolve_market_fees(getattr(a, 'market', None) or 'cn_stock',
+                                  getattr(a, '_cmdline_args', {}) or {},
+                                  vars(a) if hasattr(a, '__dict__') else {})
+
+        cmd = getattr(a, '_cmdline_args', {}) or {}
+
+        def _v(key, default):
+            if key in eff:
+                return float(eff[key])
+            if cmd.get(key) is not None:          # CLI 显式（core.py 把裸 key=value 记进 args._cmdline_args）
+                return float(cmd[key])
+            return float(getattr(a, key, default) or 0.0)
+
+        fees = {'open_commission': _v('open_commission', 0.0003),
+                'close_commission': _v('close_commission', 0.0003),
+                'close_tax': _v('close_tax', 0.001), 'open_tax': _v('open_tax', 0.0),
+                'min_commission': _v('min_commission', 5.0)}
+        for k in _REGULATORY_FEE_KEYS:
+            if k in eff:
+                fees[k] = float(eff[k])
+        return fees
+
     def _build_and_run(self, ctx, host, universe):
         """装配 nautilus BacktestEngine 并驱动（v2.0.0rc8 API，与调研源码同版）。"""
         import pandas as pd
         # v2：核心类型从 nautilus_trader.model 顶层导入
         from nautilus_trader.backtest import BacktestEngine
         from nautilus_trader.config import BacktestEngineConfig
-        from nautilus_trader.execution import MakerTakerFeeModel
         from nautilus_trader.model import (
             AccountType, Bar, BarType, Currency, CurrencyPair, Equity, InstrumentId,
             Money, OmsType, Price, Quantity, Symbol, Venue, TraderId,
@@ -133,8 +159,9 @@ class NautilusTrader:
             account_type=AccountType.MARGIN if is_crypto else AccountType.CASH,
             starting_balances=[Money(ctx.cash, currency)],
             base_currency=currency,
-            # v2 要求显式 fee_model：v1 对账先零费（费用语义差异进白名单，后续与 native 费率参数对齐）
-            fee_model=MakerTakerFeeModel(maker_rate=0.0, taker_rate=0.0),
+            # 【2026-12-20 用户裁决「六个宿主费率同源」】逐笔按 finhack 费率表计费（佣金含最低、卖出印花税、
+            # 监管费；_make_fh_fee_model）——v1 对账时的零费模型（MakerTakerFeeModel(0, 0)）退役。
+            fee_model=_make_fh_fee_model(self._fee_schedule()),
         )
 
         # ---- instrument + bars（从 host 预加载 klines 生成，数据单源） ----
@@ -226,3 +253,33 @@ class NautilusTrader:
                 ns, ns,
             ))
         return rows
+
+
+def _make_fh_fee_model(fees: dict):
+    """按 finhack 费率表逐笔计费的 nautilus FeeModel：佣金含最低、卖出印花税、监管费（split_trade_fee）。
+
+    Nautilus 的 MakerTakerFeeModel 只有 maker/taker 两个比例费率，表达不了最低佣金与税；子类化 FeeModel
+    覆写 get_commission(order, fill_quantity, fill_px, instrument) 逐笔算。金额按计价币精度取整
+    （Money 的约束），与内置引擎的浮点费用至多差半个最小货币单位。
+    """
+    from decimal import Decimal
+    from nautilus_trader.execution import FeeModel
+    from nautilus_trader.model import Money, OrderSide
+    from finhack.library.market_context import calculate_trade_fee
+
+    class _FinhackFeeModel(FeeModel):
+        def __init__(self, fee_table):
+            self.fees = dict(fee_table)
+
+        def get_commission(self, order, fill_quantity, fill_px, instrument):
+            qty = float(fill_quantity)
+            amount = abs(qty) * float(fill_px)
+            side = getattr(order, 'side', None)
+            is_buy = (side == OrderSide.BUY) if side is not None else qty > 0
+            fee = calculate_trade_fee(amount, is_buy, self.fees)
+            currency = getattr(instrument, 'quote_currency', None)
+            if currency is None:
+                return Money(Decimal(str(fee)), getattr(instrument, 'currency', None))
+            return Money(round(fee, int(getattr(currency, 'precision', 2) or 2)), currency)
+
+    return _FinhackFeeModel(fees)

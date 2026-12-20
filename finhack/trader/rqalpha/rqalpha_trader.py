@@ -112,7 +112,8 @@ class RqalphaTrader:
         )
 
         skeleton = ensure_skeleton_bundle()
-        self._fees_used = self._fees()          # 记进结果 meta：对账时看得到两边当时各按什么费率算
+        self._fh_fees = self._fee_schedule()   # 逐笔计费用的 finhack 费率表（含监管费键）
+        self._fees_used = self._fees()        # rqalpha 倍数制参数，记进结果 meta
         ds = build_data_source(host._klines, skeleton,
                                index_df=host._ensure_index_klines())
 
@@ -122,6 +123,21 @@ class RqalphaTrader:
             return ds
 
         rq_main.BaseDataSource = _factory
+        # 【2026-12-20 用户裁决「六个宿主费率同源」】把 mod 注册的股票 TransactionCostDecider 换成按
+        # finhack 费率表逐笔计费的 decider（开平费率可不同、佣金含最低、卖出印花税、监管费）——rqalpha 的
+        # 倍数制（买卖同一佣金率、税 = 0.05%×倍数、无监管费）表达不了。ETF / 期货 decider 不动。
+        from rqalpha.environment import Environment as _RqEnv
+        from rqalpha.const import INSTRUMENT_TYPE
+        from rqalpha.utils import INST_TYPE_IN_STOCK_ACCOUNT
+        orig_set_decider = _RqEnv.set_transaction_cost_decider
+        fh_fees = self._fh_fees
+
+        def _set_decider(env_self, instrument_type, decider, *a, **k):
+            if instrument_type in INST_TYPE_IN_STOCK_ACCOUNT and instrument_type != INSTRUMENT_TYPE.ETF:
+                decider = _make_fh_stock_decider(fh_fees)
+            return orig_set_decider(env_self, instrument_type, decider, *a, **k)
+
+        _RqEnv.set_transaction_cost_decider = _set_decider
         try:
             from rqalpha.utils.config import parse_config
             from rqalpha.utils.functools import clear_all_cached_functions
@@ -131,31 +147,55 @@ class RqalphaTrader:
                                   user_funcs=host.rq_user_funcs())
         finally:
             rq_main.BaseDataSource = orig_factory
+            _RqEnv.set_transaction_cost_decider = orig_set_decider
         return host.build_result(results or {})
 
     RQ_COMMISSION_RATE = 0.0008      # rqalpha 股票佣金率的基数（rqalpha/mod/rqalpha_mod_sys_transaction_cost）
     RQ_TAX_RATE = 0.0005             # rqalpha 股票印花税率的基数（pit_tax=False 时不按日期切换）
 
+    def _fee_schedule(self) -> dict:
+        """finhack 费率表（与内置引擎 _apply_market_defaults 同一条优先级链：CLI 显式 > cn 系 conf > 市场默认，
+        含 adapter 规则表的监管费键）。逐笔费用由 _make_fh_stock_decider 按它计算。"""
+        from finhack.library.market_context import _REGULATORY_FEE_KEYS, resolve_market_fees
+        a = self.args
+        eff = resolve_market_fees(getattr(a, 'market', None) or 'cn_stock',
+                                  getattr(a, '_cmdline_args', {}) or {},
+                                  vars(a) if hasattr(a, '__dict__') else {})
+
+        cmd = getattr(a, '_cmdline_args', {}) or {}
+
+        def _v(key, default):
+            if key in eff:
+                return float(eff[key])
+            if cmd.get(key) is not None:          # CLI 显式（core.py 把裸 key=value 记进 args._cmdline_args）
+                return float(cmd[key])
+            return float(getattr(a, key, default) or 0.0)
+
+        fees = {'open_commission': _v('open_commission', 0.0003),
+                'close_commission': _v('close_commission', 0.0003),
+                'close_tax': _v('close_tax', 0.001), 'open_tax': _v('open_tax', 0.0),
+                'min_commission': _v('min_commission', 5.0)}
+        for k in _REGULATORY_FEE_KEYS:
+            if k in eff:
+                fees[k] = float(eff[k])
+        return fees
+
     def _fees(self) -> dict:
-        """【v25】把 finhack 的费率参数换算成 rqalpha 的倍数，两边按同一个费率算。
+        """【v25】把 finhack 的费率参数换算成 rqalpha 的倍数制参数（stock_commission_multiplier /
+        stock_min_commission / tax_multiplier / pit_tax）。
 
-        与原生同一来源、同一默认值：args.conf [trader] + 命令行覆盖（open_commission / close_commission 默认
-        0.0003，close_tax 默认 0.001，min_commission 默认 5）。rqalpha 买卖佣金是同一个率，开平费率不同时取较大的
-        那个；它没有买入印花税（open_tax ≠ 0 时不生效，对账时算已知差异）；佣金率为 0 时最低佣金必须也是 0。
+        【2026-12-20 用户裁决「六个宿主费率同源」】此前只读 args、拿不到就落 A 股默认（万 3 / 最低 5 /
+        印花税 0.1%）；现在取 resolve_market_fees 的市场默认。倍数制表达不了「开平费率不同 + 监管费」——
+        逐笔实际费用由 _make_fh_stock_decider 按 _fee_schedule() 算（替换 mod 注册的 decider），这里的
+        参数只给 rqalpha 的批量估算（batch_estimate）与仓位校验兜底，两边同源。佣金率为 0 时最低佣金
+        必须也是 0（rqalpha 约束）。
         """
-        def _g(key, default):
-            try:
-                return float(getattr(self.args, key, default) or 0)
-            except (TypeError, ValueError):
-                return float(default)
-
-        rate = max(_g('open_commission', 0.0003), _g('close_commission', 0.0003))
-        tax = _g('close_tax', 0.001)
-        min_commission = _g('min_commission', 5.0)
+        f = self._fee_schedule()
+        rate = max(f['open_commission'], f['close_commission'])
         return {'enabled': True,
                 'stock_commission_multiplier': rate / self.RQ_COMMISSION_RATE,
-                'stock_min_commission': min_commission if rate > 0 else 0.0,
-                'tax_multiplier': tax / self.RQ_TAX_RATE,
+                'stock_min_commission': f['min_commission'] if rate > 0 else 0.0,
+                'tax_multiplier': f['close_tax'] / self.RQ_TAX_RATE,
                 'pit_tax': False}
 
     def _config(self, ctx) -> dict:
@@ -184,3 +224,33 @@ class RqalphaTrader:
                 'sys_risk': {'enabled': True},
             },
         }
+
+
+def _make_fh_stock_decider(fees: dict):
+    """按 finhack 费率表逐笔计费的 rqalpha 股票 TransactionCostDecider（替换 mod 注册的倍数制 decider）。
+
+    calc(args) → TransactionCost(commission, tax, other_fees)：佣金 = max(成交额×开|平佣金率, 最低佣金)、
+    税费 = 卖出印花税 + 监管费（market_context.split_trade_fee，与内置引擎同源）。
+    batch_estimate 给 rqalpha 的资金/仓位校验兜底用（与 rqalpha 自带实现同为保守估算）。
+    """
+    class _FinhackStockDecider:
+        def __init__(self, fee_table):
+            self.fees = dict(fee_table)
+            self.env = None
+
+        def calc(self, args):
+            from rqalpha.const import SIDE
+            from rqalpha.interface import TransactionCost
+            from finhack.library.market_context import split_trade_fee
+            amount = float(args.price) * float(args.quantity)
+            commission, tax = split_trade_fee(amount, args.side == SIDE.BUY, self.fees)
+            return TransactionCost(commission=commission, tax=tax, other_fees=0.0)
+
+        def batch_estimate(self, delta_quantities, prices):
+            import numpy as np
+            amounts = np.abs(delta_quantities) * prices
+            rate = self.fees.get('close_commission', 0.0003) or 0.0
+            return (np.maximum(amounts * rate, self.fees.get('min_commission', 5.0) or 0.0)
+                    + amounts * (self.fees.get('close_tax', 0.0) or 0.0))
+
+    return _FinhackStockDecider(fees)

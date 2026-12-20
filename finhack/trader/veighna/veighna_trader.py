@@ -90,6 +90,33 @@ class VeighnaTrader:
 
     # ------------------------------------------------------------------
 
+    def _fee_schedule(self) -> dict:
+        """finhack 费率表（与内置引擎 _apply_market_defaults 同一条优先级链：CLI 显式 > cn 系 conf > 市场默认，
+        含 adapter 规则表的监管费键）。【2026-12-20 用户裁决「六个宿主费率同源」】"""
+        from finhack.library.market_context import _REGULATORY_FEE_KEYS, resolve_market_fees
+        a = self.args
+        eff = resolve_market_fees(getattr(a, 'market', None) or 'cn_stock',
+                                  getattr(a, '_cmdline_args', {}) or {},
+                                  vars(a) if hasattr(a, '__dict__') else {})
+
+        cmd = getattr(a, '_cmdline_args', {}) or {}
+
+        def _v(key, default):
+            if key in eff:
+                return float(eff[key])
+            if cmd.get(key) is not None:          # CLI 显式（core.py 把裸 key=value 记进 args._cmdline_args）
+                return float(cmd[key])
+            return float(getattr(a, key, default) or 0.0)
+
+        fees = {'open_commission': _v('open_commission', 0.0003),
+                'close_commission': _v('close_commission', 0.0003),
+                'close_tax': _v('close_tax', 0.001), 'open_tax': _v('open_tax', 0.0),
+                'min_commission': _v('min_commission', 5.0)}
+        for k in _REGULATORY_FEE_KEYS:
+            if k in eff:
+                fees[k] = float(eff[k])
+        return fees
+
     def _build_and_run(self, ctx, host, universe):
         import pandas as pd
         from vnpy.trader.object import BarData
@@ -100,6 +127,10 @@ class VeighnaTrader:
 
         engine = BacktestingEngine()
         host._engine = engine
+        # 【2026-12-20 用户裁决「六个宿主费率同源」】veighna 引擎只支持「成交额×单一费率」（rates 置 0），
+        # 逐笔费用（佣金含最低 + 印花税 + 监管费）由宿主影子账本按 finhack 费率表计算：见 host._trade_fee。
+        host._fh_fees = self._fee_schedule()
+        self._fees_used = host._fh_fees
 
         vt_symbols = [to_vt_symbol(c) for c in universe]
 

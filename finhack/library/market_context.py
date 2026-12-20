@@ -270,6 +270,29 @@ def calculate_regulatory_fees(amount: float, is_buy: bool, settings) -> float:
     return fees
 
 
+def split_trade_fee(amount: float, is_buy: bool, fees: dict) -> tuple:
+    """按费率表拆一笔现货成交的费用：(佣金, 税费)——与内置引擎 TradeCenter 同口径的纯函数。
+
+    佣金 = max(成交额 × (买入 open_commission | 卖出 close_commission), 最低佣金)
+        ——同 TradeCenter._calculate_commission（不拆平今/平昨）；
+    税费 = 成交额 × (买入 open_tax | 卖出 close_tax) + 监管费（calculate_regulatory_fees）
+        ——同 TradeCenter._calculate_tax 的默认（anachronistic）模式；versioned 模式按日期的历史
+        印花税只在内置引擎里生效，宿主对账时算已知差异。
+    【2026-12-20 用户裁决「六个宿主费率同源」】供 rqalpha / veighna / nautilus 宿主逐笔算费
+    （backtrader / zipline 各自的 commission model 已直接调同一组纯函数）。只用标准库。
+    """
+    get = (fees or {}).get
+    rate = get('open_commission' if is_buy else 'close_commission', 0.0003) or 0.0
+    commission = max(amount * rate, get('min_commission', 5.0) or 0.0)
+    tax_rate = get('open_tax' if is_buy else 'close_tax', 0.0) or 0.0
+    return commission, amount * tax_rate + calculate_regulatory_fees(amount, is_buy, fees)
+
+
+def calculate_trade_fee(amount: float, is_buy: bool, fees: dict) -> float:
+    """一笔现货成交的总费用 = 佣金 + 税费（见 split_trade_fee）。"""
+    return sum(split_trade_fee(amount, is_buy, fees))
+
+
 def get_currency(market: str) -> str:
     return get_market_config(market).get('currency', 'USD')
 
