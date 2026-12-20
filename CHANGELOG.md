@@ -11,6 +11,31 @@
 
 ---
 
+## fulltest-m2-d567 — 2026-12-21（用户裁决：D5 路径穿越 / D6 吞异常 / D7 复权日期；快照于 `versions/fulltest-m2-d567-20261221/`；分支 `test/20261221-storage-cache-m2-d567`）
+
+全面测试 M2（存储与缓存）班留下三条待裁决，用户 12-21 裁决「都修」：
+
+**改了什么:**
+1. **D5 路径穿越**：`DataInterface.get_klines / get_quotes / get_adj_factors / get_stock_list / get_trading_calendar` 的
+   `codes` / `market` / `freq` 会原样拼进 `codebased/<market>/<freq>/<年>/<code>.csv`、`reference/<market>/…`——
+   `codes=['../../outside/leak']` 能把数据目录之外的任意 `.csv` 当行情读出来。新增 `check_path_component`：只接受不含 `/`、`\`、
+   不是 `.` / `..` 的非空字符串，其余清晰报错；三个加载器入口再校验一遍（纵深防御）。不设字符白名单（标的写法随市场变）；
+   宿主的 `BTC/USDT` 在进 DataInterface 前已转成 `BTCUSDT`，不受影响。
+2. **D6 吞异常**：`get_klines` / `get_quotes` 的入参校验挪到兜底 `try` 之外——`market=None/123`、`freq=None`、`start_date=''/'abc'/'2024-13-45'`
+   原来抛在 `try` 里被 `except Exception` 吞成空 DataFrame（调用方分不清「没数据」和「入参错了」），现在清晰 `ValueError` / `TypeError`。
+   新增 `_norm_kline_date`：int `YYYYMMDD`、紧凑串、非零填充 `2024-1-5`、带时间的字符串、datetime 统一归一成 `YYYY-MM-DD HH:MM:SS`
+   （原来 int 直接 `len()` TypeError、非零填充 8 个字符被当紧凑串切坏后吞成空表）；`codes=None` 报错；`fields='close'` 当成一列而不是逐字符拆开。
+3. **D7 复权因子日期**：`get_adj_factors` 的日期过滤改用 `_to_yyyymmdd`（与交易日历同口径）；上界原来嵌在 `if start_date:` 里，
+   **单独给 `end_date` 不生效**（真实数据：`end_date=20240110` 修前返回全表 21,439 行，修后 19,306 行、最大日期 20240110）；
+   认不出的日期（`-1`、`'abc'`、`2024`…）原来「警告 → 退到不过滤」静默返回全量因子，现在清晰报错。`''` / `None` 仍按「不设界」。
+
+**判定规则:** `tests/test_m2_fulltest.py` 51 例全绿（本条新增 33 例，修前 23 红；其余 10 例是 int 日期等已被 P4 覆盖的护栏）。
+全仓 `pytest tests`：**2680 passed / 40 skipped / 2 xfailed / 0 failed**（183s；跳过全是环境项：zipline / node / build_codebased_parquet 不在树旁等，与本条无关），
+`compileall` EXIT=0。真实数据对拍（只读，demo_project）：正常入参修前修后逐值一致（日线 66 行、后复权 24 行、get_quotes、复权下界查询哈希全同；
+股票列表 5930、日历 22 天不变），新增行为只在修后成立。效果不好按回滚流程恢复。
+
+**回滚:** `cp versions/fulltest-m2-d567-20261221/*.before 回原位`（文件名下划线还原路径）+ 重启对应服务。
+
 ## library-runtime-lazy — 2026-12-21（用户裁决「4 要」；快照于 `versions/library-runtime-lazy-20261221/`）
 
 **改了什么:** `finhack/library/kline.py`、`data.py`、`ai.py` 原来在模块级 `from runtime.constant import *`——`runtime` 是项目里的包，
