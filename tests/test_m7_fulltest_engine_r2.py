@@ -272,3 +272,18 @@ def test_r206_restored_orders_keep_terminal_status():
     assert fresh.orders[oid].status is OrderStatus.FILLED
     assert fresh.active_orders == {}
     assert fresh.positions[SYM].volume == 100
+
+
+# ------------------------------------------------------------------ 变异抽查 M5 补测
+def test_r207_t1_same_day_sell_is_rejected_and_allowed_next_day():
+    """T+1 当日买入当日卖出必须被拦（变异抽查 M5：去掉 place_order_sync 的 T+1 拦截，此前无既有测试能抓到）"""
+    tc = TradeCenter(_ctx('cn_stock'))
+    _buy(tc, SYM, 400)
+    assert tc.positions[SYM].available_volume == 0
+    assert tc.place_order_sync(SYM, Side.SELL, OrderType.MARKET, 100) is None
+    assert tc.trades == [] or all(t.side == Side.BUY for t in tc.trades)
+    _roll(_engine(tc), tc, D0 + timedelta(days=1))
+    oid = tc.place_order_sync(SYM, Side.SELL, OrderType.MARKET, 400)
+    assert oid is not None
+    tc.try_match_orders_sync({SYM: {'close': 10.0, 'volume': 1e9}})
+    assert SYM not in tc.positions
