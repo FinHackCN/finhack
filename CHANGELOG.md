@@ -11,6 +11,15 @@
 
 ---
 
+## fulltest-m6-r3 — 2026-12-21（用户裁决「③ 另开一轮查卡住、④ 按建议」；快照于 `versions/fulltest-m6-r3-20261221/`）
+
+全面测试 finhack-m6 第三轮，分支 `test/20261220-fulltest-m6-r3-coder`（未合并）。对赌 `tests/test_fulltest_m6_r3_20261221.py` 31 例 + `tests/test_v19_data_safety.py` 1 例。
+
+- **整份全量「卡住」的根因与修复**：全量 pytest 单独在安静机器上也会停在 `tests/test_v19_data_safety.py::TestCollectorGaps`（跑完 2281 例之后），几分钟不动。faulthandler 栈：主线程在 SQLite 取连接处等待，其余 85 条线程全是 `DataInterface` 的缓存清理守护线程、都在 `cleanup_expired` 里空转。两件事叠加：① 每个实例一条 `while True: time.sleep(60); 清理缓存` 的守护线程，关不掉（一场全量泄漏 80 多条）；② 采集器用例的夹具 `monkeypatch.setattr(ap.time, 'sleep', …)` 改的是全局 `time` 模块（全仓 11 处 / 5 个文件）——打桩期间醒来的清理线程再也睡不下去，用例越慢醒来的越多。修复：`DataInterface` 清理线程改用 `Event.wait` 计时、`shutdown()` 置位并等待退出（`shutdown_data_interface()` 现在真的回收线程；每 60 秒清一次的节奏不变）；`DB.delete_strictly` 的 `import time` 提到模块顶部（函数内 import 没法只给本模块换替身，语义不变）；测试侧新增 `conftest.TimeProxy`（只替换 sleep）与 `patch_tushare_collector_no_sleep`，11 处全局打桩全部替换。**判定规则**：① `DataInterface(...).shutdown()` 之后清理线程必须退出；② 全局 `time.sleep` 被换成空操作时，清理线程 0.3 秒内 `cleanup_expired` 不得被调用超过 100 次（修前 71,722 次）；③ 任何夹具运行期间全局 `time.sleep` 必须仍是原函数。修后整份全量 2571 passed / 47 skipped / 2 xfailed，188 秒，顺利跑过原卡点。
+- **复权因子表同码同日重复（上一班 B4）**：逐标的版 `_apply_adjustment` 的三处排序改为稳定排序，与整表版一致——同一代码同一天有重复行时取文件中靠后的一条（与 `drop_duplicates(keep='last')` 的约定一致；不去重 1900 万行，免得每次回测启动多花十几秒）。生产因子表实测 0 重复，现网结果不变。**判定规则**：整表版 == 逐标的版 == 「保留靠后一条」的去重表。
+- **预加载配置收紧（上一班 B5）**：① `preload_extra_months` 认整数值的浮点写法（`3.0` / `'3.0'` / `'1e1'`），非整（`2.9`）仍不猜；② 命令行给 `None`（月数给空串）视为没给，不覆盖配置文件；`preload_data=` 空串仍是「关」（原语义不变）；`settings` 里的 `None` 落到 `data_config`；③ 月数上限 36（超出告警并按上限）。**判定规则**：`tests/test_fulltest_m6_r3_20261221.py` 的 25 例参数化。
+- 只登记：`DataInterface` 实例与线程池在测试里仍泄漏（现在空闲、不占 CPU）；`finhack/server/default/api.py:103` 的 `SyntaxWarning: invalid escape sequence '\w'`（API 班范围）。
+
 ## library-runtime-lazy — 2026-12-21（用户裁决「4 要」；快照于 `versions/library-runtime-lazy-20261221/`）
 
 **改了什么:** `finhack/library/kline.py`、`data.py`、`ai.py` 原来在模块级 `from runtime.constant import *`——`runtime` 是项目里的包，
