@@ -353,6 +353,30 @@ def _():
     return not hits, str(hits)
 
 
+# ---------------- 变异抽查抓手（2026-12-20：既有测试对这两处判定漏检）----------------
+@case('bar_replay：当日下单后同日喂 bar 不成交，次一交易日才成交（防未来函数，变异 M2）')
+def _():
+    ch = mkch()
+    ch.on_day_start('2024-01-02')
+    ch.place_order(SYM, 'BUY', 100, price=10.0)
+    ch.on_bar(SYM, '2024-01-02 09:31:00', 10.0, 10.0, 10.0, 10.0, 1_000_000.0)
+    same_day = len(ch.fills)
+    bar(ch, '2024-01-03')
+    return same_day == 0 and len(ch.fills) == 1, f'same_day_fills={same_day} total={len(ch.fills)}'
+
+
+@case('slippage 独立手算断言：BUY 加价 / SELL 减价 / fixed / tick 不利取整（变异 M3）')
+def _():
+    from finhack.trader.unitrader.slippage import apply_slippage as A
+    ok = (abs(A(100.0, 'BUY', 'pricerelated', 0.001) - 100.1) < 1e-9
+          and abs(A(100.0, 'SELL', 'pricerelated', 0.001) - 99.9) < 1e-9
+          and abs(A(100.0, 'BUY', 'fixed', 0.05) - 100.05) < 1e-9
+          and abs(A(100.0, 'SELL', 'fixed', 0.05) - 99.95) < 1e-9
+          and A(10.004, 'BUY', 'pricerelated', 0.0, 0.01) == 10.01
+          and A(10.004, 'SELL', 'pricerelated', 0.0, 0.01) == 10.0)
+    return ok, ''
+
+
 def main():
     fails = 0
     verbose = bool(os.environ.get('VERBOSE'))
