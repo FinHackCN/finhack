@@ -190,12 +190,17 @@ def _http(script, **kw):
 def test_http_non_finite_order_params_rejected_before_any_network_call():
     """B4：NaN 量/价曾被写进请求体（非严格 JSON）发给服务端。"""
     ch, rq = _http([])
-    for bad in (NAN, INF, -INF, 0, 'abc', None):
+    for bad in (NAN, INF, -INF, 'abc', None):
         with pytest.raises(ValueError):
             ch.place_order('BTCUSDT', 'BUY', bad)              # None 量 = 无效
-    for bad in (NAN, INF, -INF, 0, -1.0, 'abc'):               # price=None 是合法市价单，不在其列
+    for bad in (NAN, INF, -INF, 'abc'):                        # price=None 是合法市价单，不在其列
         with pytest.raises(ValueError):
             ch.place_order('BTCUSDT', 'SELL', 1, price=bad)
+    # 【合并整理·P2 裁决 2026-12-20】数量 / 价格「非正」= 本地拒单返回 None、不发服务端（与 PaperChannel 同款，m10）；
+    # 「非有限 / 非数值」才抛 ValueError。两家修复各管一段。
+    assert ch.place_order('BTCUSDT', 'BUY', 0) is None               # 负数量沿用「按绝对值」的既有语义，不在此列
+    for nonpos in (0, -1.0):
+        assert ch.place_order('BTCUSDT', 'SELL', 1, price=nonpos) is None
     assert rq.calls == []
 
 

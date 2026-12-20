@@ -239,6 +239,7 @@ class TestZeroDataBacktest:
 def empty_project(tmp_path_factory):
     p = tmp_path_factory.mktemp('oob') / 'proj'
     env = dict(os.environ)
+    env.pop('FINHACK_CONFIG_DIR', None)      # pytest 进程里被 conftest 强制成空临时目录（m11 硬闸）；子进程 CLI 要读项目自己的配置
     env['PYTHONPATH'] = ROOT + os.pathsep + env.get('PYTHONPATH', '')
     r = subprocess.run([sys.executable, '-m', 'finhack.core.command.finhack', 'project', 'create', '-p', str(p)],
                        cwd=str(tmp_path_factory.mktemp('oob')), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -249,6 +250,7 @@ def empty_project(tmp_path_factory):
 
 def _cli(argv, cwd):
     env = dict(os.environ)
+    env.pop('FINHACK_CONFIG_DIR', None)      # pytest 进程里被 conftest 强制成空临时目录（m11 硬闸）；子进程 CLI 要读项目自己的配置
     env['PYTHONPATH'] = ROOT + os.pathsep + env.get('PYTHONPATH', '')
     env['FINHACK_LOG_LEVEL'] = 'ERROR'
     return subprocess.run([sys.executable, '-m', 'finhack.core.command.finhack'] + argv, cwd=str(cwd), env=env,

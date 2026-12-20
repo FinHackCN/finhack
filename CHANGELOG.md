@@ -11,6 +11,24 @@
 
 ---
 
+## fulltest-integration-decisions — 2026-12-20（合并整理班：用户裁决落地；快照于 `versions/fulltest-integration-decisions-20261220/`；分支 `test/20261220-fulltest-integration`）
+
+用户对合并整理班列出的 5 条行为分歧「全部按建议来」：
+
+**改了什么:**
+1. **整数日期口径统一成 m2 的归一化（P4）**：`library/data.py` 里我方 14 处「数字日期一律报错」的闸换成 `_norm_date`——
+   整数 `YYYYMMDD` 归一成字符串再解析（以前被 pandas 当纳秒纪元、静默落到 1970 年），字符串（含带时间的）、datetime、None 原样；
+   认不出（7 位数字、13 月、bool…）报带参数名的 `ValueError`。与 m2 的 `_to_yyyymmdd` 同口径。
+2. **HTTP 通道「数量 / 价格非正」= 本地拒单返回 None（P2，取 m10）**：非有限 / 非数值才抛 `ValueError`；m9 的对赌按此改写。
+3. **`cash=0` 让显式 0 生效（P1，取 m9）**、**回报 `filled_volume` 缺失按「状态不可知」人工接管（P3，取 m9）**、
+   **`_is_id` 保留 100 字节上限（P5，取 m11）**：合并时已按此取法，无代码改动。
+4. **策略文件不存在 → `UserFacingError`（退出码 4）**：与「没有任何行情文件」同一口径（用户侧原因），不再是一般的退出码 1。
+5. **v19 子进程 CLI 用例不继承 pytest 进程里被 conftest 强制的空配置目录**：m11 的硬闸是进程级环境变量，会漏进
+   `subprocess` 起的真实命令行（空项目里 `trader run` 于是先撞上「策略文件不存在」而不是「没有任何行情文件」的指引）。
+
+**判定规则:** `tests/test_fulltest_r2_20261220.py::TestNormDateUnification`、`tests/test_fulltest_gw_20261220.py::test_http_non_finite_order_params_rejected_before_any_network_call`、
+`tests/test_v19_oob_flow.py::TestZeroDataEndToEnd` 必须全绿。
+
 ## fulltest-coder-r2 — 2026-12-20（全面测试第二轮；快照于 `versions/fulltest-coder-r2-20261220/`；分支 `test/20261220-corelibrary-coder`，未合并）
 
 第二轮：第 0 步「线上部署核对」补出 MySQL 测试硬闸（`06e4e98`）；把上一班只登记、不需要裁决的 8 条逐条修掉，

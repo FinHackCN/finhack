@@ -81,7 +81,7 @@ class TestDataDateBoundaries:
         for i, line in enumerate(src):
             if re.search(r"=\s*pd\.to_datetime\((start_date|end_date)\)", line):
                 hits += 1
-                if "_reject_numeric_date(" not in src[i - 1]:
+                if not ("_reject_numeric_date(" in src[i - 1] or "_norm_date(" in src[i - 1]):   # P4 裁决后统一成归一化
                     unguarded.append(i + 1)
         assert hits >= 6, hits                      # 已知的调用点有 10 处；少了说明有人删了入口测试也要跟着改
         assert unguarded == [], unguarded
@@ -255,3 +255,24 @@ class TestProjectCreateMessages:
         p = _cli(["project", "create", "-p", "ok"], tmp_path)
         assert p.returncode == 0 and (tmp_path / "ok" / ".proj").exists()
         assert "创建完毕" in p.stdout
+
+
+class TestNormDateUnification:
+    """P4 裁决：整数日期不再报错，按 m2 的口径归一；字符串（含时间）/ datetime / None 原样；认不出才报错。"""
+
+    def test_int_and_numpy_int_are_normalized(self):
+        from finhack.library.data import _norm_date
+        assert _norm_date(20200101, "start_date") == "20200101"
+        assert _norm_date(np.int64(20200101), "end_date") == "20200101"
+
+    def test_strings_datetimes_and_none_pass_through_unchanged(self):
+        from finhack.library.data import _norm_date
+        for v in ("20200101", "2024-01-03 09:30:00", "2024-1-3", None, dt.datetime(2024, 1, 3), pd.Timestamp("2024-01-03")):
+            assert _norm_date(v, "start_date") is v
+
+    @pytest.mark.parametrize("bad", [2024013, 20241301, True, float("nan"), 20200101.5, 1234567890123])
+    def test_unrecognizable_numbers_are_clear_errors(self, bad):
+        from finhack.library.data import _norm_date
+        with pytest.raises(ValueError) as ei:
+            _norm_date(bad, "start_date")
+        assert "start_date" in str(ei.value)

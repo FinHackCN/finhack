@@ -522,7 +522,9 @@ class BacktestTrader:
         strategy_path = f"{BASE_DIR}/strategies/{market}/{strategy_name}.py"
 
         if not os.path.exists(strategy_path):
-            raise FileNotFoundError(
+            # 【合并整理·裁决】策略文件不存在是用户侧原因（路径 / 名字写错）：按 UserFacingError 走退出码 4，
+            # 与「没有任何行情文件」同一口径，而不是通用的退出码 1。
+            raise UserFacingError(
                 f"策略文件不存在: {strategy_path}。策略按市场分目录存放，路径约定为 "
                 f"strategies/{{market}}/{{strategy}}.py（当前 market={market!r}、"
                 f"strategy={strategy_name!r}）；请确认 strategies/{market}/ 目录下有 "
