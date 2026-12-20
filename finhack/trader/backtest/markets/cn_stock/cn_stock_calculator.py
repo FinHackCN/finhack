@@ -13,7 +13,7 @@ A股涨跌停价计算器
 import math
 from datetime import date
 from typing import Dict, Optional
-from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 from .cn_stock_trading_rules_versions import (
     get_stock_board_type,
@@ -75,16 +75,22 @@ class StockPriceCalculator:
             LIMIT_PRICE_CALCULATION_VERSIONS, board, query_date, exchange
         )
 
-        if is_new_stock or prev_close is None or prev_close <= 0:
+        if is_new_stock or prev_close is None or not (prev_close > 0):      # NaN 的比较结果是 False，不写 not 就能混进来
             upper_limit = float('inf')
             lower_limit = 0.0
         else:
-            raw_upper = prev_close * (1 + limit_ratio)
-            raw_lower = prev_close * (1 - limit_ratio)
             tick_size = StockPriceCalculator._get_tick_size(calc_rule, prev_close)
-            # 交易所口径：涨停向下取整（floor）、跌停向上取整（ceil）
-            upper_limit = StockPriceCalculator._round_limit(raw_upper, tick_size, 'down')
-            lower_limit = StockPriceCalculator._round_limit(raw_lower, tick_size, 'up')
+            # 【全面测试第二轮 2026-12-20】交易所口径是四舍五入：涨跌幅限制价格 = 前收盘价 × (1 ± 涨跌幅比例)，
+            # 计算结果按四舍五入取至最小变动单位（沪深交易规则；本仓 ETF / 美股 / 加密规则表的 rounding_method 默认也是 round）。
+            # 原实现「涨停向下取整、跌停向上取整」与真实行情不符：2024 年主板 14,999 个涨停样本里取整有影响的 7,317 个，
+            # 实际涨停价 = 四舍五入 7,262 个（99.2%）、= floor 仅 32 个；跌停 2,609 个里四舍五入 2,528 个（96.9%）、ceil 仅 31 个。
+            # 按原实现约一半交易日涨停价低一分、跌停价高一分，涨跌停校验会拒掉真实可成交的委托
+            # （000002.SZ 2024-05-17 前收 8.18，涨停 9.00 被算成 8.99）。乘法在 Decimal 里做：先走 float 再转字符串，
+            # 会把恰好的 .xx5 带偏（1.15 × 0.9 的 float 是 1.0349999999999999）。
+            rounding = (calc_rule or {}).get('rounding_method', 'round')
+            base, ratio = Decimal(str(prev_close)), Decimal(str(limit_ratio))
+            upper_limit = StockPriceCalculator._round_limit(base * (1 + ratio), tick_size, rounding)
+            lower_limit = StockPriceCalculator._round_limit(base * (1 - ratio), tick_size, rounding)
 
         return {
             'upper_limit': upper_limit,
@@ -108,17 +114,19 @@ class StockPriceCalculator:
         return tick_size
 
     @staticmethod
-    def _round_limit(price: float, tick_size: float, direction: str) -> float:
-        """按 tick 取整：'down'→floor（涨停）、'up'→ceil（跌停）"""
+    def _round_limit(price, tick_size: float, rounding: str = 'round') -> float:
+        """按 tick 取整到分。
+
+        rounding：'round' 四舍五入（交易所口径，默认）/ 'down' 向下 / 'up' 向上。
+        price 可以是 Decimal：调用方先用 Decimal 做乘法——先走 float 再转字符串会把恰好的 .xx5 带偏
+        （1.15 × 0.9 的 float 是 1.0349999999999999，四舍五入就错了）。
+        """
         if price == float('inf') or price <= 0 or tick_size <= 0:
-            return price
-        dec_price = Decimal(str(price))
+            return float(price)
+        dec_price = price if isinstance(price, Decimal) else Decimal(str(price))
         dec_tick = Decimal(str(tick_size))
-        quotient = dec_price / dec_tick
-        if direction == 'down':
-            ticks = quotient.to_integral_value(rounding=ROUND_FLOOR)
-        else:
-            ticks = quotient.to_integral_value(rounding=ROUND_CEILING)
+        mode = {'round': ROUND_HALF_UP, 'down': ROUND_FLOOR, 'up': ROUND_CEILING}.get(rounding, ROUND_HALF_UP)
+        ticks = (dec_price / dec_tick).to_integral_value(rounding=mode)
         return float(ticks * dec_tick)
 
     @staticmethod

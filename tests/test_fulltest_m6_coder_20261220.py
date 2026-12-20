@@ -136,8 +136,13 @@ def _adj_bars(n_codes, dtype):
 
 
 def _adj_factors_for(codes, change_on=_ADJ_DAYS[10]):
+    all_codes = list(codes)
+
     def get_adj_factors(market=None, codes=None, start_date=None, end_date=None, use_cache=True):
-        rows = [(c, int(d.strftime('%Y%m%d')), 2.0 if d >= change_on else 1.0) for c in codes for d in _ADJ_DAYS]
+        # 整表版用 codes=None 取「本次查询涉及的全部代码」。上一版夹具在这里对 None 迭代抛 TypeError，
+        # 整表版内部回退到逐标的版——对赌测试带不带修复都通过（第二轮变异 M6 存活由此暴露）。
+        wanted = all_codes if codes is None else [c for c in codes if c in set(all_codes)]
+        rows = [(c, int(d.strftime('%Y%m%d')), 2.0 if d >= change_on else 1.0) for c in wanted for d in _ADJ_DAYS]
         return pd.DataFrame(rows, columns=['code', 'date', 'adj_factor'])
     return get_adj_factors
 
@@ -150,8 +155,13 @@ def test_fast_adjustment_equals_per_symbol_incl_dtype(dtype, adj):
     itf = DataInterface.__new__(DataInterface)
     df, codes = _adj_bars(40, dtype)
     itf.get_adj_factors = _adj_factors_for(codes)
+    fallbacks = []
+    orig_slow = DataInterface._apply_adjustment
+    itf._apply_adjustment = (lambda self, x, m, a: (fallbacks.append(1), orig_slow(self, x, m, a))[1]).__get__(itf, DataInterface)
     slow = itf._apply_adjustment(df, 'cn_stock', adj)
+    fallbacks.clear()
     fast = itf._apply_adjustment_fast(df, 'cn_stock', adj)
+    assert fallbacks == []                                   # 整表版必须真的算到底，不能中途回退成逐标的版
     assert slow['close'].dtype == dtype and fast['close'].dtype == dtype
     pd.testing.assert_frame_equal(fast, slow, check_exact=True)
 

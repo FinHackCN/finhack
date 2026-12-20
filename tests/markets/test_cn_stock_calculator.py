@@ -33,7 +33,8 @@ def test_calculate_limit_prices():
     # 新股无限制
     r = C("688111.SH", 50.00, date(2024, 1, 17), list_date=date(2024, 1, 15))
     assert r['is_new_stock'] is True and r['upper_limit'] == float('inf')
-    # 取整：涨停 floor / 跌停 ceil（交易所口径，限价"可达"）
+    # 取整：四舍五入（交易所口径；第二轮全面测试用 2024 年真实行情核实——原先注释写的「涨停 floor / 跌停 ceil」不成立，
+    # 10.03 这组两种口径结果相同，所以这条断言不用改；有区分度的样本见 tests/test_fulltest_m6_r2_20261220.py）
     r = C("600000.SH", 10.03, date(2024, 1, 15))
     assert r['upper_limit'] == 11.03 and r['lower_limit'] == 9.03
 

@@ -1998,6 +1998,8 @@ class DataInterface:
         
         if isinstance(codes, str):
             codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            codes = list(codes)       # 【全面测试第二轮 2026-12-20】ndarray / Index / Series / 生成器先物化：下一行 `if codes` 对多元素容器是真值歧义
         codes = self.clean_codes(codes) if codes else codes      # 【B61】显式传入的代码里混着 None / NaN 时，下面 sorted() 就会炸
         
         # 生成缓存键
@@ -2420,6 +2422,10 @@ class DataInterface:
             logger.debug(f"市场 {market} 不支持复权")
             return pd.DataFrame()
         
+        if isinstance(codes, str):
+            codes = [codes]
+        elif codes is not None and hasattr(codes, '__iter__') and not isinstance(codes, list):
+            codes = list(codes)       # 【全面测试第二轮 2026-12-20】同上：下一行 `if codes` 对 ndarray / Index / Series 是真值歧义
         cache_key = self._generate_cache_key('adj_factors', market, tuple(sorted(codes)) if codes else None, start_date, end_date)
         
         if use_cache:
