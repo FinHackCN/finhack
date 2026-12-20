@@ -377,6 +377,12 @@ def _():
     return ok, ''
 
 
+@case('PaperChannel(cash=NaN / -5 / 0 / True) 构造路径 → ValueError（M-1 构造硬闸）')
+def _():
+    res = [raises(ValueError, lambda v=v: PaperChannel(v)) for v in (NAN, -5.0, 0, True)]
+    return all(r[0] for r in res), ' | '.join(r[1] for r in res)
+
+
 def main():
     fails = 0
     verbose = bool(os.environ.get('VERBOSE'))

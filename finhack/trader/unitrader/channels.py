@@ -199,6 +199,12 @@ class PaperChannel(ExecutionChannel):
     name = 'paper'
 
     def __init__(self, cash: float = 1_000_000.0):
+        import math
+        # 【fulltest 2026-12-20 M-1】构造路径同样硬闸（connect 校验只覆盖 config 注入路径：
+        # 修后探针显示 PaperChannel(cash=nan / -5) 仍可把 NaN/负现金带进账本）。
+        if isinstance(cash, bool) or not (isinstance(cash, (int, float))
+                                          and math.isfinite(cash) and cash > 0):
+            raise ValueError(f'paper cash 非法：{cash!r}（须为有限正数）')
         self.cash = float(cash)
         self.available = float(cash)
         self.market_value = 0.0
