@@ -1971,3 +1971,71 @@ A 股默认扣费（top10_us gap −0.94bp、factorrt_us_1m −0.97bp）。
   （修前零费）。`verify.sh full` 仅 v19b 两红：加密行情数据漂移（建仓价 52846 → 54484），基线 `e96d59b` 逐字相同，
   与本批无关，锚点待数据定案后重锚。
 - 回滚：`cp versions/hk-stamp-host-parity-20261220/*.before 回原位`（见该目录 README）。
+
+## adjudication5-closeout — 2026-12-20（用户裁决第五批「1是 2是 3按你建议来」；快照于 `versions/adjudication5-closeout-20261220/`）
+
+用户答复上一轮三项待裁决：① verify v19b 两锚按当前数据重锚；② 全面测试分支合并；③ 遗留项按建议办——
+M7-07 `order_value / order_volume` 非正数量/金额改拒单、M7-08 涨跌停价按交易所口径四舍五入、E-1 基金改用自己的 ETF
+计算器（tick 0.001）。另：B3 复跑时发现 F12 修复本身不完整（补段与库段分帧），一并修掉。
+
+**改了什么:**
+- 合并 `ec937f7`：`test/20261220-fulltest-m7-engine`（两班全面测试 4 提交）并入 main——撮合拒单解冻、坏行情防御、
+  断点恢复（OrderStatus 伪成员 / `_frozen_amount` 落盘）、拆股保 T+1 冻结、公司行为拒 NaN·inf、撤单不改终态。
+- `09e0077`：`verify.sh` v19b 两锚重锚（建仓价 52846→54484、残值 53710.13→55927.52、强平收盘价 61000.0→62487.9）。
+  在 `e96d59b` 的临时 worktree 上同一探针逐字相同——加密行情数据变了，不是代码引入。
+- `54fbc35`（F12b）：`indicatorEngine._load_inputs` 的预热补段与因子库段**拼成一帧**再交给指标函数。F12 首版
+  （`7fbc237`）把补段、库段分成两帧先后 yield，而消费端逐帧独立算指标：2025 段单独算一份、2026 段又单独算一份
+  （开头 89 根仍 NaN，且后者落盘覆盖前者）。实证：us_stock 全市场强制重算后 AAPL `RSI_0` 的 2026-01~04 仍 81/81 NaN。
+  补段不存在时保持逐帧流式（1m 按需 / 大库内存行为不变）。
+- `0503476`：M7-07——`order_value` 金额 ≤0 / NaN·inf / 非数、`order_volume` 数量 ≤0 / NaN·inf 一律拒单（原来 0 会被
+  「至少 1 手」变成买 1 手；正数不足一手仍买 1 手，既有设计保留）。M7-08——`StockPriceCalculator._round_limit`
+  涨停、跌停都按「四舍五入至最小变动单位」（原涨停 floor / 跌停 ceil，与交易所口径相反；浮点乘积先 round 到
+  8 位小数再做 Decimal 四舍五入，避免 .5 边界被二进制尾差判错）。E-1——`ETF_TICK_SIZE = 0.001`，
+  `ETFPriceCalculator._round_price` 对基金固定 tick 0.001 + 四舍五入（原沿用股票表的 tick 0.01 / 科创创业 ceil /
+  北交 truncate）；`cn_fund_adapter.validate_order` 改调 `ETFPriceCalculator.calculate_limit_prices`，封板容差半个
+  tick（0.0005）。
+
+**判定规则（验证）:**
+- 合并后全量 pytest 1896 passed / 35 skipped（`ec937f7`）；HEAD `0503476` 全量 pytest **1927 passed / 30 skipped / 0 failed**。
+- F12b：`test_leading_fill_is_merged_with_library_into_one_frame` HEAD 红 → 修后绿（`test_factor_input_leading_fill.py` 7 绿）；
+  对照例锁「无补段仍逐帧流式」。
+- `tests/test_m7_adjudicated.py`：HEAD 上 9 红 → 修后全绿；M7-08 千例 oracle（主板 10% / 科创 20% / 创业 20%）、
+  E-1 千例 oracle（ETF tick 0.001）+ 基金 adapter 0.001 网格判定；既有 `tests/markets/test_cn_stock_calculator.py`
+  的锚值无一落在 floor/ceil 与四舍五入有区别的格点上，不变。
+- **verify**（三处代码态，如实记录——main 于 23:57:56 被合并整理班快进到 `14e7361`）：
+  - 首跑 `verify.sh full` ✅ ALL GREEN（00:00 结束）：pytest 段在 `0503476`（**1927 passed / 30 skipped / 0 failed**），
+    探针尾段与 ma_cross 已在 `14e7361`。v2 跌停拒卖、v2b 涨停拒买、v20 科创板起买、v11b 非整手/零股拒单均命中；
+    ma_cross **-4.1320% / -41320.32 不变**（默认配置零漂移）。
+  - `14e7361` 干净 worktree 整跑（verify 等价三段，包路径自证）：探针 24/24 + verify.sh 原文 32 条断言全过、ma_cross 锚命中；
+    pytest **2645 passed / 35 skipped / 2 xfailed / 2 failed**——两个红都是 m11 班的 `tests/test_m11_db_isolation_gate.py`
+    （期望 DB 隔离闸抛 ValueError 未抛），在本机常规环境下的环境依赖用例，与本批无关。
+  - `14e7361` live 工作树（含兄弟在途改动）：pytest 2660 passed / 31 skipped / 2 xfailed / 1 failed（同上 m11 用例之一，
+    断言生产文件 `data/db/tushare.sqlite` 不存在而本机它真实存在）；探针与 ma_cross 全过。
+  - 参照：合并整理班在沙箱 HOME 环境对同一提交的全量为 2561 passed / 47 skipped / 2 xfailed / 0 failed。
+- **基线 `1c3a1fd` vs 修后 A/B（同机同日，两侧包路径自证；修后侧 = main `14e7361` 的工作树——main 在 23:57:56 被合并整理班
+  快进，A/B 在其后运行，故对比范围 = 本批四提交 + 合并整理班并入的全部全面测试分支）**：
+  - bugverify 24 个探针归一化逐行对比：**23 个逐字相同**；唯一差异 v11d「对已成交单撤单」由「撤单成功 ret=True」变
+    「撤单被拒：已是终态 FILLED，ret=False」——合并进来的 R2-04，verify 断言两种返回值均为无害。
+  - cross_matrix cn_stock / cn_fund（buyhold、donchian × 1d/1m，8 例）：前后 **CHANGED 0**（MATCH 6 + NO_TRADES 2，MISMATCH 0）。
+  - native↔bt 对账用例 8 例（cn_stock 4 + 期货 2 + crypto 1m 2）：7 例前后逐字相同；**`comprehensive` native 侧
+    749→751 笔**（权益 +255.04 元，verdict 仍 KNOWN_DIFF/cascade_attributed，bt 侧不变）——**预期变更（M7-08）**：
+    000002.SZ 2024-04-29（前收 7.15，×1.1=7.865）与 2024-05-17（前收 8.18，×1.1=8.998）两个涨停日，旧实现把涨停价
+    floor 成 7.86 / 8.99，市价卖单以当日真实涨停价 7.87 / 9.00 做「不得超涨停价」校验时被误拒；四舍五入后通过
+    （不在跌停价，不触发封板拒卖），卖出旧持仓成交。另有 R2-04 状态差异（已成交单被撤单后状态保持 FILLED，成交不变）。
+  - us/hk 10 例（对照 F13 批留档 `/tmp/patrol_ab_f13`）：9 例前后逐字相同（MATCH 8 + KNOWN_DIFF 1）；探针 us
+    factor_rt_us +4.24 USD、hk factor_rt_hk +98.62 HKD 不变；**`factorrsius_us_1d` NO_TRADES(0/0) → MATCH(2/2，gap 0.05bp)**。
+- **因子预热落地**：us_stock 2026 指标强制重算第二轮（修后代码，183/183 任务，EXIT=0）后，AAPL `RSI_0.pkl` 首个有效日
+  回到 **2026-01-02**、2026-01-02~04-30 **82/82 有效**（修前 81/81 NaN），全年 243/243 无 NaN；与带 ≥4 年预热的 talib
+  独立重算最大差 2.5e-4（递推已收敛）。数值与 10-30 旧 pkl 不同（2026-01-30：52.671729 vs 51.848289）是因 B58 把递归类
+  指标预热定为 周期×8 根（旧 pkl 只带 2025 一年），属既定口径；买入判定（<53）在首个决策日不变。
+- M7-08 的实现归属：与全面测试 m6 班（`c2afdc8`）是同一缺陷的两份同义修复；合并整理班 `14e7361` 解冲突时保留了 m6 版
+  （Decimal 乘法 + NaN 防护，默认 ROUND_HALF_UP，规则表的 ceil / truncate 不在其映射内同样落到四舍五入）。本提交的
+  `tests/test_m7_adjudicated.py` 原样保留为口径锚，合并后仍绿。
+- 登记（未动）：规则表 `LIMIT_PRICE_CALCULATION_VERSIONS` 里科创/创业 `rounding_method: ceil`、北交 `truncate`、
+  以及「股价 ≥ 200 元 tick 0.10」分段——与交易所「四舍五入」表述不符、出处不明；合并后（m6 版）计算器会读
+  `rounding_method`，但表里的 ceil / truncate 不在取整映射内、同样落到四舍五入（tick 分段仍被 `_get_tick_size` 使用），
+  待下一班核实后清表。
+- 登记（早于本批，待归因）：`cn_future_realistic` 对账用例 bt 侧 177 个交易日零信号零成交（native 3 笔），基线与修后
+  相同；12-12 留档为 3/1 KNOWN_DIFF(schedule_divergence)。`cn_stock_realistic` / `momentum_topn` / `top10_cryptoswap_1m`
+  的既有 MISMATCH 前后不变（保留立项项）。
+- 回滚：见 `versions/adjudication5-closeout-20261220/README.md`（合并提交用 `git revert -m 1 ec937f7`）。

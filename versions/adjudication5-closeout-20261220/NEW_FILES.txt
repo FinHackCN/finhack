@@ -1,0 +1,3 @@
+tests/test_m7_adjudicated.py
+tests/test_m7_fulltest_engine.py
+tests/test_m7_fulltest_engine_r2.py
