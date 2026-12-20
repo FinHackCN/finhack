@@ -1753,6 +1753,9 @@ class DataCenter:
 
         if time is None:
             raise ValueError("必须指定查询时间或设置context")
+        # 【全面测试 D4 2026-12-20】time 传字符串原来 AttributeError；归一成 Timestamp
+        from finhack.library.data import coerce_time
+        time = coerce_time(time, 'time')
 
         if fields is None:
             fields = ['open', 'high', 'low', 'close', 'volume']
@@ -2413,6 +2416,11 @@ class DataCenter:
         if freq != '1m':
             return {}
 
+        # 【全面测试 D4 2026-12-20】current_time 传字符串原来 AttributeError；归一并拒绝空值
+        from finhack.library.data import coerce_time
+        current_time = coerce_time(current_time, 'current_time')
+        if current_time is None:
+            raise ValueError("current_time 不能为空")
         result = {}
         minute_key = current_time.strftime('%Y-%m-%d %H:%M')
         month_key = current_time.strftime('%Y-%m')

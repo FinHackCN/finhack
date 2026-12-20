@@ -54,6 +54,52 @@ logger = logging.getLogger(__name__)
 #   skip   保持原来的行为：一条 WARNING，静默跳过
 # 策略来源：环境变量 FINHACK_KLINE_CORRUPT_POLICY > 项目 data/config/core.conf 的 [kline] corrupt_policy > error
 from finhack.library.user_error import UserFacingError
+
+
+def _to_yyyymmdd(value, name='日期'):
+    """把常见的日期写法归一成 YYYYMMDD 整数；认不出就抛清晰的 ValueError。
+
+    接受 'YYYY-MM-DD'、'YYYYMMDD'、非零填充的 'YYYY-M-D'、带时间的 'YYYY-MM-DD HH:MM:SS'、
+    date/datetime 对象，以及 YYYYMMDD 的 int。纯数字串只认 8 位：'2024013' 这种 7 位
+    既可能是 01-03 也可能是 1-21 的笔误，有歧义，直接报错让人写清楚。
+    【全面测试 2026-12-20 D2/D3】
+    """
+    import re
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} 应为 YYYY-MM-DD 或 YYYYMMDD，收到 {value!r}")
+    if isinstance(value, (int, np.integer)):
+        s = str(int(value))
+    else:
+        s = str(value).strip()[:10]
+    if s.isdigit() and len(s) != 8:
+        raise ValueError(f"{name} 应为 YYYYMMDD 的 8 位整数或 'YYYY-MM-DD'，收到 {value!r}")
+    m = re.match(r'^(\d{4})-?(\d{1,2})-?(\d{1,2})$', s)
+    if not m:
+        raise ValueError(f"{name} 应为 YYYY-MM-DD 或 YYYYMMDD，收到 {value!r}")
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    datetime(y, mo, d)      # 不是真实日期（13 月、2 月 30 日）由这里报 ValueError
+    return y * 10000 + mo * 100 + d
+
+
+def coerce_time(value, name='time'):
+    """把 time / current_time 归一成 pandas Timestamp；datetime 原样返回（零行为变化）。
+
+    接受 datetime、date、pd.Timestamp 或可解析的时间字符串（如 '2024-01-03 10:00:00'）；
+    认不出抛清晰的 ValueError / TypeError。【全面测试 2026-12-20 D4】
+    """
+    if value is None or isinstance(value, datetime):      # pd.Timestamp 是 datetime 的子类
+        return value
+    if isinstance(value, date):
+        return pd.Timestamp(datetime(value.year, value.month, value.day))
+    if isinstance(value, str):
+        v = value.strip()
+        if not v:
+            raise ValueError(f"{name} 不应是空字符串")
+        try:
+            return pd.Timestamp(v)
+        except Exception as e:
+            raise ValueError(f"{name} 应为可解析的时间字符串，收到 {value!r}") from e
+    raise TypeError(f"{name} 应为 datetime，收到 {type(value).__name__}: {value!r}")
 from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 
 
@@ -433,9 +479,16 @@ class DataInterface:
         cleanup_thread.start()
     
     def _generate_cache_key(self, *args) -> str:
-        """生成缓存键"""
-        key_str = "|".join(str(arg) for arg in args)
-        return hashlib.md5(key_str.encode()).hexdigest()
+        """生成缓存键。
+
+        【全面测试 D8 2026-12-20】用 JSON 编码入参：原实现把各参数用 "|" 拼接，相邻参数里的
+        "|" 会粘连——("A|B", "C") 与 ("A", "B|C") 生成同一个键，两个不同的请求会拿到彼此的
+        缓存数据。JSON 的引号与转义保证一一对应。键只在进程内的 LRU 缓存里用、不落盘，
+        换编码没有迁移问题。
+        """
+        import json
+        key_str = json.dumps(list(args), ensure_ascii=False, default=str)
+        return hashlib.md5(key_str.encode('utf-8')).hexdigest()
     
     # ==================== K线数据接口 ====================
     
@@ -1635,8 +1688,16 @@ class DataInterface:
 
                     # 转换时间格式：用slice替代regex（"2023-06-01 09:30:00+08:00" → "2023-06-01 09:30:00"）
                     year_data['time'] = year_data['time'].str.slice(0, 19)
-                    year_data['time'] = pd.to_datetime(year_data['time'], errors='coerce',
-                                                        format='%Y-%m-%d %H:%M:%S')
+                    # 【全面测试 D1 2026-12-20】同时接受不带时分秒的日线时间戳（'YYYY-MM-DD'，
+                    # 自备/第三方导出的日线 CSV 常见）。原实现只认 '%Y-%m-%d %H:%M:%S'，整个
+                    # 文件被判成坏行 → 抛「行情文件读不出来」，而同文件的区间快跳
+                    # _get_cb_daterange 却接受该格式。真坏行（时间列不是日期）仍是 NaT，照旧丢弃。
+                    _t = pd.to_datetime(year_data['time'], errors='coerce', format='%Y-%m-%d %H:%M:%S')
+                    _na = _t.isna()
+                    if _na.any():
+                        _t2 = pd.to_datetime(year_data['time'][_na], errors='coerce', format='%Y-%m-%d')
+                        _t[_na] = _t2
+                    year_data['time'] = _t
                     # 【v20 B174】行被截断 / 坏行时 read_csv 不报错而是补 NaN：时间解析成 NaT 的行原来悄悄被
                     # 下面的区间过滤丢掉；时间正常但 close 是 NaN 的行（写到一半被掐断的最后一行）原来会原样
                     # 进入行情。两种都当坏行丢弃，每个文件每进程提示一次，不影响继续。
@@ -1743,6 +1804,9 @@ class DataInterface:
         # 如果没有指定时间，使用当前时间
         if time is None:
             time = datetime.now()
+        # 【全面测试 D4 2026-12-20】time 传字符串（如 '2024-01-03 10:00:00'）原来直接
+        # AttributeError: 'str' object has no attribute 'strftime'——归一成 Timestamp，认不出则清晰报错
+        time = coerce_time(time, 'time')
         
         # 生成缓存键
         time_str = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -2508,33 +2572,21 @@ class DataInterface:
             # 生成默认交易日历
             if MarketConfig.is_continuous_market(market):
                 # 连续市场按天生成
-                if isinstance(start_date, str):
-                    _reject_numeric_date(start_date, 'start_date')
-                    start_dt = pd.to_datetime(start_date)
-                else:
-                    start_dt = pd.Timestamp(start_date)
-
-                if isinstance(end_date, str):
-                    _reject_numeric_date(end_date, 'end_date')
-                    end_dt = pd.to_datetime(end_date)
-                else:
-                    end_dt = pd.Timestamp(end_date)
+                # 【全面测试 D2/D3 2026-12-20】int / 非零填充日期同样归一（int 原来会被当成 epoch 纳秒）
+                start_dt = (pd.Timestamp(datetime.strptime(str(_to_yyyymmdd(start_date, 'start_date')), '%Y%m%d'))
+                            if start_date is not None else pd.NaT)
+                end_dt = (pd.Timestamp(datetime.strptime(str(_to_yyyymmdd(end_date, 'end_date')), '%Y%m%d'))
+                          if end_date is not None else pd.NaT)
 
                 date_range = pd.date_range(start_dt, end_dt, freq='D')
                 result_dates = [d.date() for d in date_range]
             else:
                 # 传统市场排除周末
-                if isinstance(start_date, str):
-                    _reject_numeric_date(start_date, 'start_date')
-                    start_dt = pd.to_datetime(start_date)
-                else:
-                    start_dt = pd.Timestamp(start_date)
-
-                if isinstance(end_date, str):
-                    _reject_numeric_date(end_date, 'end_date')
-                    end_dt = pd.to_datetime(end_date)
-                else:
-                    end_dt = pd.Timestamp(end_date)
+                # 【全面测试 D2/D3 2026-12-20】int / 非零填充日期同样归一（int 原来会被当成 epoch 纳秒）
+                start_dt = (pd.Timestamp(datetime.strptime(str(_to_yyyymmdd(start_date, 'start_date')), '%Y%m%d'))
+                            if start_date is not None else pd.NaT)
+                end_dt = (pd.Timestamp(datetime.strptime(str(_to_yyyymmdd(end_date, 'end_date')), '%Y%m%d'))
+                          if end_date is not None else pd.NaT)
 
                 date_range = pd.date_range(start_dt, end_dt, freq='D')
                 trading_days = date_range[date_range.weekday < 5]
@@ -2549,10 +2601,11 @@ class DataInterface:
             calendar_df['cal_date'] = calendar_df['cal_date'].astype(str)
 
             if start_date or end_date:
-                if isinstance(start_date, (str, date)):
-                    start_date_int = int(str(start_date).replace('-', ''))
-                if isinstance(end_date, (str, date)):
-                    end_date_int = int(str(end_date).replace('-', ''))
+                # 【全面测试 D2/D3 2026-12-20】日期入参统一归一：原实现只认 (str, date)，传 int
+                # （YYYYMMDD）时 start_date_int 未赋值 → UnboundLocalError；非零填充的 '2024-1-5'
+                # 被当成整数 202415 参与比较 → 静默返回错误的区间。
+                start_date_int = _to_yyyymmdd(start_date, 'start_date') if start_date else None
+                end_date_int = _to_yyyymmdd(end_date, 'end_date') if end_date else None
 
                 if start_date:
                     calendar_df = calendar_df[calendar_df['cal_date'].astype(int) >= start_date_int]
