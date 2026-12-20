@@ -279,7 +279,11 @@ class Order:
             'strategy_id': self.strategy_id,
             'order_tag': self.order_tag,
             'stop_price': self.stop_price,
-            'kwargs': self.kwargs
+            'kwargs': self.kwargs,
+            # 【R2-01 全面测试第二轮 2026-12-20】下单校验时冻结的资金要随上下文落盘：断点恢复
+            # （模拟盘 context_persistence）后订单若无此额，收盘 / 日终 / 撤单的解冻全部落空，
+            # 而 Account.cash_frozen 照旧恢复 → 冻结资金永不释放。
+            '_frozen_amount': float(getattr(self, '_frozen_amount', 0) or 0),
         }
     
     @classmethod
@@ -307,4 +311,9 @@ class Order:
         if 'updated_time' in data and isinstance(data['updated_time'], str):
             data['updated_time'] = datetime.fromisoformat(data['updated_time'])
 
-        return cls(**data) 
+        # 【R2-01】冻结额不是构造参数（动态属性）：先从 data 取出，构造后回填；旧格式无此键 → 0
+        frozen_amount = float(data.pop('_frozen_amount', 0) or 0)
+        order = cls(**data)
+        if frozen_amount > 0:
+            order._frozen_amount = frozen_amount
+        return order 

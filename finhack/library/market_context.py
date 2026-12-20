@@ -290,7 +290,9 @@ def get_account_type(market: str) -> str:
 
 
 def get_funding_config(market: str) -> Optional[dict]:
-    return get_market_config(market).get('funding', None)
+    """资金费率配置；返回独立副本（【R2-05】与 get_market_config 同口径，改返回值不污染全局表）。"""
+    cfg = MARKET_CONFIG.get(market, _DEFAULT).get('funding', None)
+    return dict(cfg) if isinstance(cfg, dict) else cfg
 
 
 def benchmark_code(market: str):

@@ -116,6 +116,14 @@ def _safe_quote_number(val) -> float:
     return f if math.isfinite(f) else 0.0
 
 
+def _is_finite_number(val) -> bool:
+    """有限数值（排除 bool / 字符串 / NaN / inf）——公司行为事件比例与金额的有效性判据"""
+    import math
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(val)
+
+
 class TradeCenter:
     """交易中心 - 模拟交易所功能"""
 
@@ -2108,8 +2116,15 @@ class TradeCenter:
             dividend_per_share = getattr(event, 'dividend_per_share', 0)
             tax_rate = getattr(event, 'tax_rate', 0.10)
 
-        if dividend_per_share <= 0:
+        # 【R2-03 全面测试第二轮 2026-12-20】分红 / 税率必须是有限数：NaN 的 `<= 0` 恒假，
+        # 曾让现金变成 NaN、成本价被 max(0, x−NaN) 清零；inf 则现金变 inf。
+        if not _is_finite_number(dividend_per_share) or dividend_per_share <= 0:
+            if not (isinstance(dividend_per_share, (int, float)) and dividend_per_share == 0):
+                Log.logger.warning(f"[公司行为] {symbol} 分红事件数值无效({dividend_per_share!r})，忽略")
             return
+        if not _is_finite_number(tax_rate) or tax_rate < 0 or tax_rate > 1:
+            Log.logger.warning(f"[公司行为] {symbol} 分红税率无效({tax_rate!r})，按默认 10% 计")
+            tax_rate = 0.10
 
         dividend_amount = position.volume * dividend_per_share
         after_tax = dividend_amount * (1 - tax_rate)
@@ -2136,7 +2151,10 @@ class TradeCenter:
         else:
             bonus_ratio = getattr(event, 'bonus_ratio', 0)
 
-        if bonus_ratio <= 0:
+        # 【R2-03】送股比例必须是有限正数（NaN/inf 的 `<= 0` 恒假，int(volume×NaN) 抛异常被分派器吞掉）
+        if not _is_finite_number(bonus_ratio) or bonus_ratio <= 0:
+            if not (isinstance(bonus_ratio, (int, float)) and bonus_ratio == 0):
+                Log.logger.warning(f"[公司行为] {symbol} 送股比例无效({bonus_ratio!r})，忽略")
             return
 
         bonus_shares = int(position.volume * bonus_ratio)
@@ -2165,16 +2183,30 @@ class TradeCenter:
         else:
             split_ratio = getattr(event, 'split_ratio', 1)
 
-        if split_ratio <= 0 or split_ratio == 1:
+        # 【R2-03】拆股比例必须是有限正数（NaN/inf 抛异常被分派器吞掉，且 `<= 0` 恒假）
+        if not _is_finite_number(split_ratio) or split_ratio <= 0 or split_ratio == 1:
+            if not (isinstance(split_ratio, (int, float)) and split_ratio in (0, 1)):
+                Log.logger.warning(f"[公司行为] {symbol} 拆股比例无效({split_ratio!r})，忽略")
             return
 
         old_volume = position.volume
+        if old_volume <= 0:
+            return
+        old_available = position.available_volume
         new_volume = int(old_volume * split_ratio)
-        actual_ratio = new_volume / old_volume if old_volume > 0 else 1
+        if new_volume <= 0:
+            return
+        actual_ratio = new_volume / old_volume
 
         position.volume = new_volume
-        position.available_volume = new_volume
+        # 【R2-02 全面测试第二轮 2026-12-20】可用量按同一比例缩放，而不是直接设成新股数——
+        # 原实现让当日买入的 T+1 冻结股拆股后立即可卖，且批次台账不缩放，次日盘前解冻
+        # 把「原股数」再加一遍（持仓 200、可用 300），能卖出凭空多出的股数。
+        position.available_volume = int(round(old_available * actual_ratio))
         position.cost_price = position.cost_price / actual_ratio
+        lots = getattr(position, 'buy_dates', None)
+        if lots:
+            position.buy_dates = [(buy_time, buy_volume * actual_ratio) for buy_time, buy_volume in lots]
 
         Log.logger.info(f"[公司行为] {symbol} 拆股: 比例{split_ratio:.2f}, "
                        f"持仓{old_volume}→{new_volume}股, "
