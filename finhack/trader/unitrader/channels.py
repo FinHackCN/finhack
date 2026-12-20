@@ -534,7 +534,10 @@ class PaperChannel(ExecutionChannel):
             prices_ok = False
         if not prices_ok:
             return
-        v_ = float(volume) if volume is not None else 0.0
+        try:
+            v_ = float(volume) if volume is not None else 0.0
+        except (TypeError, ValueError):
+            v_ = 0.0  # 非数值成交量（如 'abc'）→ 当无成交 bar（合并整理修正：m8 的脏 bar 守卫漏了非数值，m9 的对赌当场红）
         if not math.isfinite(v_) or v_ < 0:
             v_ = 0.0  # 成交量非法 → 当无成交 bar（截量闸门不得被 NaN 绕过）
         self._last_price[symbol] = c_

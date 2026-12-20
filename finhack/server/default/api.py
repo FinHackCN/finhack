@@ -11,6 +11,7 @@ import pickle
 import glob
 
 from flask import Blueprint, jsonify, request, send_from_directory, abort, make_response
+from werkzeug.exceptions import HTTPException  # noqa: F401 （except HTTPException: raise 用）
 
 def _native(obj):
     """递归转 numpy 类型为 python 原生（JSON 可序列化）。
@@ -270,6 +271,8 @@ def analysis():
         if df is None or df.empty:
             return jsonify([])
         return nj(df.fillna('').to_dict('records'))
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -299,6 +302,8 @@ def models():
         if 'metrics_json' in df.columns:
             df = df.drop(columns=['metrics_json'])  # 行内摘要经 /model/compare 取，列表不传大 JSON
         return nj(df.fillna('').to_dict('records'))
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -346,6 +351,8 @@ def model_delete():
                 except Exception:
                     pass
         return jsonify({'ok': True, 'removed': removed})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -581,6 +588,8 @@ def _rich(perf, daily_history, trades):
         return compute_rich_indicators(
             ret, bench if len(bench) else None,
             daily_history=daily_history, trades=trades, bench_dates=perf.get('bench_dates'))
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return {'error': str(e)}
 
@@ -637,6 +646,8 @@ def backtest_quantstats(instance_id):
         import flask
         return flask.Response(_sanitize_qs_html(open(cache, encoding='utf-8').read()),
                               mimetype='text/html')
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         # quantstats 与 numpy2/pandas2 可能不兼容 → 降级到自渲染指标 HTML
         html = _fallback_report(r, str(e))
@@ -1112,6 +1123,8 @@ def _trial_calc(formula, name, market, freq, with_stats=False):
     }, index=idx)
     try:
         res = alphaEngine.calc(formula=formula, name=name, save=False, market=market, freq=freq, df=df)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return False, f'试算异常: {e}'
     if res is None or (hasattr(res, 'empty') and res.empty):
@@ -1410,6 +1423,8 @@ def analysis_record_delete():
         in_list = ",".join(f"'{n}'" for n in names)
         DB.delete(f"DELETE FROM factors_analysis WHERE factor_name IN ({in_list})", 'finhack')
         return jsonify({'ok': True, 'deleted': len(names)})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
 
@@ -1777,6 +1792,8 @@ def mining():
         if df is None or df.empty:
             return jsonify([])
         return jsonify(df.fillna('').to_dict('records'))
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1797,6 +1814,8 @@ def mining_result_delete():
         where = f" AND market='{market}'" if _is_name(market) else ''
         DB.delete(f"DELETE FROM factors_mining WHERE factor_name IN ({in_list}){where}", 'finhack')
         return jsonify({'ok': True, 'deleted': len(names)})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
 
@@ -1955,6 +1974,8 @@ def _snapshot_strategy(market_dir, name, current_path):
         with open(snap, 'w', encoding='utf-8') as f:
             f.write(old)
         return ts
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return None
 
@@ -2039,6 +2060,8 @@ def strategy_file_delete():
                         'refs': refs}), 400
     try:
         os.remove(path)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': f'删除失败: {e}'}), 500
     return jsonify({'ok': True, 'deleted': name, 'market': market,
@@ -2358,6 +2381,8 @@ def check_report():
     try:
         with open(p, 'r', encoding='utf-8') as f:
             rep = json.load(f)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'report': None, 'error': str(e), 'stale': True})
     return jsonify({'report': rep, 'age': age, 'stale': age > 6 * 3600})
@@ -2664,6 +2689,8 @@ def sched_health():
     try:
         r = _rq.get(f'{_SCHED_URL}/api/health', timeout=5)
         return jsonify(r.json())
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:120]}), 502
 
@@ -2679,6 +2706,8 @@ def sched_tasks():
             r = _rq.post(f'{_SCHED_URL}/api/tasks', headers=hdr, timeout=10,
                          json=_body())
         return jsonify(r.json()), r.status_code
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:120]}), 502
 
@@ -2697,6 +2726,8 @@ def sched_task_op(sub):
                         json=request.get_json(silent=True) if request.method in ('POST', 'PUT') else None,
                         params=request.args)
         return jsonify(r.json()), r.status_code
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)[:120]}), 502
 
@@ -3043,6 +3074,8 @@ def paper_run_delete():
     n_recon = len(os.listdir(rh)) if os.path.isdir(rh) else 0
     try:
         _shutil.rmtree(d)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': f'删除失败: {e}'}), 500
     return jsonify({'ok': True, 'deleted': os.path.basename(d),
@@ -3185,6 +3218,8 @@ def paper_recon_get():
     try:
         with open(sp, 'r', encoding='utf-8') as f:
             summary = json.load(f)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': f'读取失败: {e}'}), 500
     rows = []
@@ -3226,6 +3261,8 @@ def paper_recon_file():
             return flask.send_file(fp, as_attachment=True, download_name=name,
                                    mimetype='text/markdown' if name.endswith('.md') else 'text/csv')
         return jsonify({'name': name, 'ts': ts, 'content': content})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -3518,6 +3555,8 @@ def indicator_module_delete():
                         'refs': hits}), 400
     try:
         os.remove(p)
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': f'删除失败: {e}'}), 500
     return jsonify({'ok': True, 'deleted': module, 'file': p,
@@ -3574,6 +3613,8 @@ def indicator_precheck():
         res = _pc.checkIndicatorsChange()
         return nj({'ok': True, 'result': res if res is not None else [],
                    'note': '检测因子函数变动（含受影响下游清单）；结果为空=无变动影响'})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         # 预检引擎不可用（如环境缺 indicatorCompute）≠ 服务器错误：降级 200+ok:false，
         # 前端据此跳过预检直接保存（不阻塞正常流程）
@@ -3880,6 +3921,8 @@ def model_evaluate():
         return nj(out)
     except ValueError as e:          # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
         return jsonify({'error': str(e)[:300]}), 400
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
 
@@ -3908,6 +3951,8 @@ def model_daily_toggle():
         return nj(daily_toggle(mid, bool(data.get('on', True))))
     except ValueError as e:          # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
         return jsonify({'error': str(e)[:300]}), 400
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
 
@@ -3928,6 +3973,8 @@ def models_daily_status():
             "WHERE daily_pred=1 ORDER BY created_at DESC LIMIT 200", 'finhack')
         if df is not None and not df.empty:
             models = df.to_dict('records')
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         models = [{'error': str(e)[:200]}]
     return nj({'status': status, 'models': models})
@@ -3944,6 +3991,8 @@ def model_monitor():
             return nj(p)
         except ValueError as e:      # 【2026-12-20 全面测试 F1】客户端参数错误回 400（原来一律 500）
             return jsonify({'error': str(e)[:300]}), 400
+        except HTTPException:
+            raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
         except Exception as e:
             return jsonify({'error': str(e)[:300]}), 500
     try:
@@ -3953,6 +4002,8 @@ def model_monitor():
             with open(p) as f:
                 return nj(json.load(f))
         return nj({'level': 'NONE', 'note': '尚未运行监控（每日 08:35 自动 / ?refresh=1 手动）'})
+    except HTTPException:
+        raise   # abort 抛的 4xx 不是服务器错误：原样向上，不被下面的 except Exception 吞成 500（合并整理修正）
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
 
