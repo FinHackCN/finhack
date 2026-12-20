@@ -14,7 +14,7 @@
 
 ## fulltest-gw — 2026-12-20（快照于 `versions/fulltest-gw-20261220/`）
 
-全面测试班 gw（M9 实盘网关：`finhack/trader/unitrader`）坐实的 9 类确定性缺陷修复 + 48 例对赌测试
+全面测试班 gw（M9 实盘网关：`finhack/trader/unitrader`）坐实的 9 类确定性缺陷修复 + 50 例对赌测试（含 2 条变异杀手测试）
 （`tests/test_fulltest_gw_20261220.py`：未修 43 红 → 修后全绿）。**落在测试分支 test/20261220-unitrader-gateway-gw，未合并。**
 
 **改了什么:** `channels.py` / `executor.py`

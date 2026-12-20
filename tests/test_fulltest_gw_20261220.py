@@ -335,3 +335,30 @@ def test_executor_valid_risk_mirror_still_blocks():
     ch = _Chan(risk={'limits': {'max_order_volume': 50}})
     r = _ex(ch, precheck=True).reconcile({'A': 100.0}, {})
     assert ch.placed == [] and r.orders[0].outcome == 'RISK_REJECTED'
+
+
+# ---------------------------------------------------------------- 变异抽查杀手测试（M2 / M3 首轮 SURVIVED）
+class _DeadChan(_Chan):
+    def place_order(self, symbol, side, volume, price=None, order_type='MARKET',
+                    client_order_id=None, **kw):
+        self.placed.append((symbol, side, volume, price, order_type))
+        raise ConnectionError('服务不可达（重试 3 次后放弃）')
+
+
+def test_executor_unreachable_halts_remaining_orders_in_cycle():
+    """M2：首个订单服务不可达 → 本轮剩余订单不再发（大概率同败），全部进残量。"""
+    ch = _DeadChan()
+    r = _ex(ch).reconcile({'A': 100.0, 'B': 200.0, 'C': 300.0}, {})
+    assert [p[0] for p in ch.placed] == ['A']
+    assert r.orders[0].outcome == 'UNREACHABLE'
+    assert r.residual_target == {'A': 100.0, 'B': 200.0, 'C': 300.0}
+
+
+def test_paper_bar_replay_never_fills_same_day_order():
+    """M3：T 日下单，T 日回放的 bar 不得撮合（防未来函数），T+1 起才撮合。"""
+    ch = _paper('bar_replay')
+    ch.place_order('600000.SH', 'BUY', 100)
+    ch.on_bar('600000.SH', '2026-01-05 14:00:00', 10.0, 10.2, 9.9, 10.1, 100000.0)
+    assert ch.fills == [] and ch.get_order_status('ut-000001')['status'] == 'PENDING'
+    _next_day(ch)
+    assert len(ch.fills) == 1 and ch.get_order_status('ut-000001')['status'] == 'FILLED'
