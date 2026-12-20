@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
@@ -726,12 +727,27 @@ class UnitraderHTTPChannel(ExecutionChannel):
         ot = str(order_type).upper()
         if ot == 'MARKET' and price is not None:
             ot = 'LIMIT'
+        # 【2026-12-20 全面测试修复】前端校验与 PaperChannel 对齐。此前非正 / 非有限的
+        # 数量与价格原样发往服务端：0 数量单、NaN/Infinity 字面量 JSON（被 422 后还
+        # 误记成风控拒单）、限价 0 的买单（部分柜台是合法挂单，永久悬挂冻资金）。
+        vol = float(abs(volume))
+        if not math.isfinite(vol):
+            raise ValueError(f'[ut-http] 下单数量必须是有限数，实际 {volume!r}')
+        if vol <= 0:
+            return None                      # 与 PaperChannel 同款：数量非正不下单
+        px = None
+        if price is not None:
+            px = float(price)
+            if not math.isfinite(px):
+                raise ValueError(f'[ut-http] 下单价格必须是有限数，实际 {price!r}')
+            if px <= 0:
+                return None                  # 非正限价：本地拒单，不发服务端
         coid = client_order_id or self.next_client_order_id()
         body = {'adapter_id': self.adapter_id, 'symbol': symbol,
                 'side': side_u, 'order_type': ot,
-                'volume': float(abs(volume)), 'client_order_id': coid}
-        if price is not None:
-            body['price'] = float(price)
+                'volume': vol, 'client_order_id': coid}
+        if px is not None:
+            body['price'] = px
         if pe:
             body['position_effect'] = pe
         r = self._post_order(body)

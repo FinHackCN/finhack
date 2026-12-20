@@ -243,7 +243,7 @@ def compute_summary(equity_df: pd.DataFrame, trades_df: pd.DataFrame) -> Dict[st
     # 年化：按交易日数折算（252 日历年），频率自适应（用 equity 行数与真实天数比）
     if 'date' in equity_df and len(equity_df) > 1:
         d0, d1 = equity_df['date'].iloc[0], equity_df['date'].iloc[-1]
-        days = (pd.Timestamp(d1) - pd.Timestamp(d0)).days or 1
+        days = abs((pd.Timestamp(d1) - pd.Timestamp(d0)).days) or 1
         yrs = max(days / 365.25, 1e-9)
         out['annual_return'] = round(((last / first) ** (1 / yrs) - 1) * 100, 4) if first > 0 else None
         out['span_days'] = days
@@ -251,8 +251,11 @@ def compute_summary(equity_df: pd.DataFrame, trades_df: pd.DataFrame) -> Dict[st
     if rets is not None and len(rets) > 2 and rets.std(ddof=1) > 0:
         out['sharpe'] = round(rets.mean() / rets.std(ddof=1) * math.sqrt(252), 4)
     roll_max = total.cummax()
-    dd = (total / roll_max - 1)
-    out['max_drawdown'] = round(float(dd.min()) * 100, 4)
+    # 回撤分母（running max）≤ 0 的行不可计算（起始权益为 0 / 负）：剔除，
+    # 否则 0/0 与 x/0 让 max_drawdown 变成 NaN / -inf
+    dd = (total / roll_max - 1)[roll_max > 0]
+    out['max_drawdown'] = (round(float(dd.min()) * 100, 4)
+                           if len(dd) and dd.notna().any() else 0.0)
     if not trades_df.empty and all(c in trades_df for c in ('price', 'volume')):
         # 胜率按成对开平不可靠（无方向配对信息），以 equity 层为主；笔数为成交笔数
         out['trades_count'] = int(len(trades_df))
@@ -442,7 +445,9 @@ def bind_strategy_apis(host: Any, strategy: Any, strict: bool = False) -> List[s
         # 与 native 不同：缺号记录进 host.capability_gaps（自动创建）供归因
         if not isinstance(getattr(host, 'capability_gaps', None), list):
             host.capability_gaps = []
-        host.capability_gaps.extend(missing)
+        # 同一 host 重复绑定（多次 setup / 重载策略）不重复登记
+        host.capability_gaps.extend(m for m in missing
+                                    if m not in host.capability_gaps)
     return bound
 
 
