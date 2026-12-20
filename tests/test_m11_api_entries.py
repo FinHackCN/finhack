@@ -42,14 +42,7 @@ def _registered(e):
     """
     if e['kind'] in ('BLOCKED', 'DB5XX'):
         return True
-    k, p, param = e['kind'], e['payload'], e['param']
-    if k.startswith(('EXC:TypeError', 'EXC:AttributeError')) and p in ('list', 'null') and param != '<url>':
-        return True
-    if k.startswith('EXC:OSError') and p == 'long':
-        return True
-    if param == 'prefix' and p in ('ctrl', 'list', 'null'):
-        return True
-    return False
+    return False      # 【r2】M11-06 / M11-07 已修：不再豁免 TypeError / AttributeError / OSError / prefix 类残差
 
 _URL_RE = re.compile(r'<(?:[a-zA-Z]+:)?([A-Za-z_][A-Za-z0-9_]*)>')
 _ARG_RE = re.compile(r"""(?:\.get\(\s*|\[\s*)(['"])([A-Za-z_][A-Za-z0-9_]*)\1""")
@@ -198,6 +191,8 @@ def _params_for(func, rule):
         src = ''
     for _q, n in _ARG_RE.findall(src):
         names.add(n)
+    if '_formula_of(data)' in src:      # 【r2】formula 的取值收进了 helper，源码正则看不到它——显式补回，别让扫描丢了覆盖
+        names.add('formula')
     try:
         names |= set(inspect.signature(func).parameters)
     except Exception:
@@ -249,9 +244,8 @@ def test_00_entry_scan(env):
             for p in params[:8]:
                 for pname, v in GENERIC:
                     hit(m, base_path, p, pname, v, rule.rule)
-                if p in TRAVERSAL_HINT:
-                    for pname, v in trav:
-                        hit(m, base_path, p, pname, v, rule.rule)
+                for pname, v in trav:          # 【r2】对所有参数（不限于名单）喂穿越载荷：复核「同类入口有没有漏」
+                    hit(m, base_path, p, pname, v, rule.rule)
             for up in url_params:          # URL 路径段自身：.. / 编码点段 / 控制字符 / 超长
                 for pname, v in GENERIC:
                     if pname not in ('empty', 'trav_rel', 'unicode', 'ctrl', 'long', 'dotdot'):
@@ -360,7 +354,7 @@ def test_21_single_flight_10_concurrent_when_idle(env, monkeypatch):
     active, peak, started = [0], [0], [0]
     lock = threading.Lock()
 
-    def _slow():
+    def _slow(*a, **k):      # 【r2】上一班的慢函数不接受 kwargs：任务在线程里即失败，会放大竞态窗口
         with lock:
             started[0] += 1
             active[0] += 1
@@ -387,9 +381,15 @@ def test_21_single_flight_10_concurrent_when_idle(env, monkeypatch):
     if any(isinstance(s, str) and '拒绝运行未知任务函数' in t for s, t in res):
         pytest.skip('/api/run/mine 的任务函数不是 finhack.api.functional.mine，无法安全替换——空闲竞态未覆盖')
     codes = Counter(s for s, _t in res)
-    print(f'\n[m11-single-flight] 空闲时 10 并发: {dict(codes)} started={started[0]} peak_active={peak[0]}')
-    assert max(codes) <= 409 and min(codes) >= 200, dict(codes)      # 只断言「无 5xx」；受理个数见日志（登记项）
-    assert peak[0] <= 10
+    accepted = sum(n for s, n in codes.items() if s == 200)
+    print(f'\n[m11-single-flight] 空闲时 10 并发: {dict(codes)} accepted={accepted} started={started[0]} peak_active={peak[0]}')
+    # 【r2 复核结论】换用接受 kwargs 的真实慢任务后竞态不再复现（上一班的 9/10 是夹具慢函数在线程里立即失败、
+    # 把窗口人为拉大造成的）。理论上「查 running → create_task 登记」仍是两步，这里只做观察 + 宽松不变量：
+    # 不得 5xx；真实并发运行的任务数不得超过 2。
+    assert all(isinstance(s, int) and s < 500 for s, _t in res), dict(codes)
+    assert peak[0] <= 2, (started[0], peak[0])
+    if accepted > 1:
+        print('[m11-single-flight] 竞态复现：accepted=%d' % accepted)
 
 
 # ---------------- 关键判定深测：随机输入 ≥1000 次 + 不变量 ----------------
@@ -478,6 +478,54 @@ def test_42_route_fuzz_download_and_files(env):
         statuses[(which, s)] += 1
     print(f'\n[m11-fuzz] {dict(statuses)}')
     assert all(os.path.exists(p) for p in env.sentinels)
+
+
+JSON_NULL_LIST = [
+    ('/api/strategy_file', {'market': 'cn_stock', 'content': 'x'}, 'name'),
+    ('/api/strategy_restore', {'market': 'cn_stock', 'ts': '20240101_000000'}, 'name'),
+    ('/api/run/recompute_factor', {'market': 'cn_stock', 'freq': '1d'}, 'name'),
+    ('/api/factor_indicator/save', {'market': 'cn_stock', 'freq': '1d', 'indicators': 'x'}, 'name'),
+    ('/api/factor_formula/save', {'market': 'cn_stock', 'freq': '1d', 'formula': '$close'}, 'name'),
+    ('/api/factor/create', {'market': 'cn_stock', 'freq': '1d', 'alphalist': 'x', 'formula': '$close',
+                            'start': '20200101', 'end': '20210101'}, 'alphalist'),
+    ('/api/indicator_module/new', {'market': 'cn_stock', 'freq': '1d'}, 'module'),
+    ('/api/indicator_file/save', {'market': 'cn_stock', 'freq': '1d', 'code': 'x'}, 'module'),
+    ('/api/model/delete', {}, 'model_id'),
+    ('/api/factor_formula/save', {'market': 'cn_stock', 'freq': '1d', 'name': 'okx'}, 'formula'),
+    ('/api/factor/create', {'market': 'cn_stock', 'freq': '1d', 'alphalist': 'x', 'name': 'okx',
+                            'start': '20200101', 'end': '20210101'}, 'formula'),
+    ('/api/factor/trial', {'market': 'cn_stock', 'freq': '1d'}, 'formula'),
+]
+
+
+@pytest.mark.parametrize('path,base,param', JSON_NULL_LIST,
+                         ids=[p.replace('/api/', '') + ':' + k for p, _b, k in JSON_NULL_LIST])
+def test_12_json_null_list(env, path, base, param):
+    """【r2·M11-06】JSON 里把名字 / 公式类字段传成 null 或 list：不得抛未处理异常（500），应 4xx。"""
+    for payload in (None, ['x']):
+        status, text = _do(env.client, 'POST', path, None, {**base, param: payload})
+        assert isinstance(status, int) and 400 <= status < 500, (path, param, payload, status, text[:200])
+
+
+def test_13_is_name_accepts_valid_names(env):
+    """【r2】_is_name 的正例：合法名字必须仍被接受——只断言「非法得 400」的测试抓不到「正则写坏、全判非法」这种回归。"""
+    is_name = env.api._is_name
+    for good in ('abc', 'cn_stock_1d', '中文', 'A1_b', 'alpha191_001', 'x' * 64, 'x' * 100, '中' * 33):
+        assert is_name(good) is True, good
+    for bad in (None, ['x'], {'a': 1}, 12, '', 'a-b', 'a.b', '../x', 'a/b', 'a b', 'x\ty',
+                   'x' * 101, '中' * 34):
+        assert is_name(bad) is False, bad
+
+
+@pytest.mark.parametrize('path,body', [
+    ('/api/strategy_file', {'name': 'A' * 200, 'market': 'cn_stock', 'content': 'x'}),
+    ('/api/strategy_file', {'name': '中' * 100, 'market': 'cn_stock', 'content': 'x'}),
+    ('/api/indicator_module/new', {'module': 'A' * 200, 'market': 'cn_stock', 'freq': '1d'}),
+])
+def test_14_long_name_is_400(env, path, body):
+    """【r2·M11-07】名字无长度上限：超长名字能过 \\w+，落盘 ENAMETOOLONG → 500。应为 400。"""
+    status, text = _do(env.client, 'POST', path, None, body)
+    assert status == 400, (status, text[:200])
 
 
 def test_90_canaries_intact(env):

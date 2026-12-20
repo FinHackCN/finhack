@@ -68,6 +68,29 @@ def _float_arg(name, default):
     return val
 
 
+def _is_name(v):
+    """名字类参数校验：必须是字符串、UTF-8 编码后不超过 100 字节，且整串只含字母数字下划线。
+
+    【fulltest M11-07 2026-12-20】长度上限：此前 20000 字符也能过 \\w+，带着去落盘 ENAMETOOLONG → 500。
+    现网标识符最长 63 字节（含扩展名），100 字节留足余量。
+
+    【fulltest M11-06 2026-12-20】此前 40 余处直接 re.match(r'^\w+$', x)：JSON 里传 null / list 时
+    re.match 抛 TypeError → 未处理 → 500（/strategy_file、/factor/create、/indicator_module/new 等约 10 个处理器）。"""
+    return isinstance(v, str) and len(v.encode('utf-8')) <= 100 and re.match(r'^\w+$', v) is not None
+
+
+def _formula_of(data):
+    """JSON body 里的 formula：缺失 / null 取空串；非字符串直接 400。
+
+    【fulltest M11-06 2026-12-20】原来写 (data.get('formula') or '').strip()：传 list 时 AttributeError → 500。"""
+    v = data.get('formula')
+    if v is None:
+        return ''
+    if not isinstance(v, str):
+        abort(make_response(jsonify({'error': 'formula 须为字符串'}), 400))
+    return v.strip()
+
+
 api_bp = Blueprint('api', __name__, url_prefix='/api')
 
 
@@ -155,7 +178,7 @@ def factors():
     from finhack.factor.default.factorManager import factorManager
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     return jsonify(factorManager.list_factors(market=market, freq=freq))
 
@@ -174,9 +197,9 @@ def factor_data():
     code = request.args.get('code')
     # 【fulltest M11-03 2026-12-20】name/market/freq 进路径拼接、start/end 进日期解析、code 进代码清单：
     # 此前完全不校验（同文件其余 40 余处同类参数都有 ^\w+$ 校验）——未认证 GET 可把路径拼到数据根之外。
-    if not name or not re.match(r'^\w+$', name):
+    if not name or not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     if code:
         _codes = [c.strip() for c in code.split(',') if c.strip()]
@@ -207,9 +230,9 @@ def analysis():
         market = request.args.get('market')
         freq = request.args.get('freq')
         where = []
-        if market and re.match(r'^\w+$', market):
+        if market and _is_name(market):
             where.append(f"`market`='{market}'")
-        if freq and re.match(r'^\w+$', freq):
+        if freq and _is_name(freq):
             where.append(f"`freq`='{freq}'")
         where_clause = ('WHERE ' + ' AND '.join(where)) if where else ''
         df = DB.select_to_df(
@@ -263,7 +286,7 @@ def model_delete():
     from finhack.library.db import DB
     data = request.get_json(silent=True) or {}
     model_id = data.get('model_id', '')
-    if not re.match(r'^\w+$', model_id):
+    if not _is_name(model_id):
         return jsonify({'error': 'invalid model_id'}), 400
     # 实际产物路径（<当前项目>/data/）：模型本体 / pred pkl / pred 因子分片。
     # 【2026-12-12 走查 H1】拿不到项目数据目录时，原来兜底到作者机器上的生产目录去 glob 删除——
@@ -806,7 +829,7 @@ def run_backtest():
     if vendor not in VENDOR_ENV:
         return jsonify({'error': f'未知 vendor: {vendor}（可选: {",".join(VENDOR_ENV)}）'}), 400
     import re as _re
-    if not _re.match(r'^\w+$', vendor):
+    if not _is_name(vendor):
         return jsonify({'error': 'invalid vendor'}), 400
     if vendor == 'unitrader':
         # 实盘通道（qmt/ctp/binance/ibkr）接口已定型但未授权——误选直接 400，不裸跑
@@ -921,7 +944,7 @@ def _compute_factor_corr(name, market, freq, start, end, top_n):
     except Exception:
         pass
     peer_meta = {p['factor_name']: p for p in peers}
-    factors = [name] + [p['factor_name'] for p in peers if _re.match(r'^\w+$', p.get('factor_name') or '')]
+    factors = [name] + [p['factor_name'] for p in peers if _is_name(p.get('factor_name') or '')]
 
     if len(factors) < 2:
         return {'target': name, 'names': [name], 'matrix': [[1.0]],
@@ -990,11 +1013,11 @@ def factor_corr():
     懒加载，首次 ~30-60s，10min TTL 缓存。top_n 硬上限 12。"""
     import re as _re
     name = request.args.get('name')
-    if not name or not _re.match(r'^\w+$', name):
+    if not name or not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
-    if not _re.match(r'^\w+$', market) or not _re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     if freq == '1m':
         # 同 /factor_detail：分析引擎为日频口径，1m 降采样后等同 1d，拒绝以免误导。
@@ -1116,12 +1139,12 @@ def factor_trial():
     """公式试算（不落盘不入库）：黑名单→_trial_calc(with_stats)→输出统计+样本预览。
     供「新建因子」弹窗的即时校验/调试：body {formula, market, freq}。"""
     data = request.get_json(silent=True) or {}
-    formula = (data.get('formula') or '').strip()
+    formula = _formula_of(data)
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     if not formula:
         return jsonify({'ok': False, 'error': '公式不能为空'}), 400
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'ok': False, 'error': 'invalid market/freq'}), 400
     hit = [w for w in _BLACK if w in formula]
     if hit:
@@ -1293,7 +1316,7 @@ def factor_inspect():
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
     force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     out, hit, building = _cached_factor_inspect(market, freq, force=force)
     entry = _FACTOR_INSPECT_CACHE.get((market, freq)) or {}
@@ -1319,7 +1342,7 @@ def factor_delete():
     names = data.get('names', [])
     if not isinstance(names, list) or not names:
         return jsonify({'error': '缺少 names'}), 400
-    names = [n for n in names if isinstance(n, str) and re.match(r'^\w+$', n)]
+    names = [n for n in names if isinstance(n, str) and _is_name(n)]
     if not names:
         return jsonify({'error': '无有效因子名'}), 400
     removed = sum(factorManager.deleteFactorFiles(n, market=market, freq=freq) for n in names)
@@ -1342,7 +1365,7 @@ def analysis_record_delete():
     names = data.get('factor_names') or []
     if not isinstance(names, list) or not names or len(names) > 200:
         return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
-    if not all(re.match(r'^\w+$', str(n)) for n in names):
+    if not all(_is_name(str(n)) for n in names):
         return jsonify({'error': 'factor_name 仅允许字母数字下划线'}), 400
     try:
         in_list = ",".join(f"'{n}'" for n in names)
@@ -1361,7 +1384,7 @@ def factor_formula_get():
     name = request.args.get('name', '')
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
-    if not re.match(r'^\w+$', name):
+    if not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     parts = name.rsplit('_', 1)
     # alpha 类：name = {alphalist}_{NNN}，公式为 alphalist 文件第 N 行
@@ -1409,8 +1432,8 @@ def factor_formula_save():
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     name = data.get('name', '')
-    new_formula = (data.get('formula') or '').strip()
-    if not re.match(r'^\w+$', name):
+    new_formula = _formula_of(data)
+    if not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     parts = name.rsplit('_', 1)
     if len(parts) != 2 or not parts[1].isdigit():
@@ -1474,7 +1497,7 @@ def factor_coverage():
     import re
     from finhack.factor.default.factorManager import factorManager
     name = request.args.get('name', '')
-    if not re.match(r'^\w+$', name):
+    if not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
@@ -1493,7 +1516,7 @@ def run_recompute_factor():
     name = data.get('name', '')
     start_date = data.get('start_date', '')
     end_date = data.get('end_date', '')
-    if not re.match(r'^\w+$', name) or not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(name) or not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid name/market/freq'}), 400
     if not start_date or not end_date:
         return jsonify({'error': '需指定 start_date / end_date'}), 400
@@ -1549,7 +1572,7 @@ def factor_create():
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     alphalist = data.get('alphalist', '')
-    formula = (data.get('formula') or '').strip()
+    formula = _formula_of(data)
     start_date = data.get('start_date', '')
     end_date = data.get('end_date', '')
 
@@ -1562,9 +1585,9 @@ def factor_create():
               file=sys.stderr, flush=True)
         return jsonify({'error': err}), 400
 
-    if not re.match(r'^\w+$', alphalist):
+    if not _is_name(alphalist):
         return _bad('alphalist 名仅允许字母数字下划线')
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return _bad('invalid market/freq')
     if not formula:
         return _bad('公式不能为空')
@@ -1644,7 +1667,7 @@ def factor_indicator_save():
     freq = data.get('freq', '1d')
     name = data.get('name', '')
     code = data.get('code', '')
-    if not re.match(r'^\w+$', name):
+    if not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     parts = name.rsplit('_', 1)
     if len(parts) != 2:
@@ -1704,9 +1727,9 @@ def mining():
         market = request.args.get('market')
         freq = request.args.get('freq')
         where = []
-        if market and re.match(r'^\w+$', market):
+        if market and _is_name(market):
             where.append(f"`market`='{market}'")
-        if freq and re.match(r'^\w+$', freq):
+        if freq and _is_name(freq):
             where.append(f"`freq`='{freq}'")
         where_clause = ('WHERE ' + ' AND '.join(where)) if where else ''
         df = DB.select_to_df(
@@ -1727,12 +1750,12 @@ def mining_result_delete():
     names = data.get('factor_names') or []
     if not isinstance(names, list) or not names or len(names) > 200:
         return jsonify({'error': 'factor_names 必填（列表，≤200）'}), 400
-    if not all(re.match(r'^\w+$', str(n)) for n in names):
+    if not all(_is_name(str(n)) for n in names):
         return jsonify({'error': 'factor_name 仅允许字母数字下划线'}), 400
     market = data.get('market') or ''
     try:
         in_list = ','.join(f"'{n}'" for n in names)
-        where = f" AND market='{market}'" if re.match(r'^\w+$', market) else ''
+        where = f" AND market='{market}'" if _is_name(market) else ''
         DB.delete(f"DELETE FROM factors_mining WHERE factor_name IN ({in_list}){where}", 'finhack')
         return jsonify({'ok': True, 'deleted': len(names)})
     except Exception as e:
@@ -1772,7 +1795,7 @@ def strategies():
     import re
     market = request.args.get('market', 'cn_stock')
     # 【fulltest M11-03 2026-12-20】market 直接拼进 strategies/<market> 目录并列目录读文件头，此前不校验
-    if market != 'all' and not re.match(r'^\w+$', market):
+    if market != 'all' and not _is_name(market):
         return jsonify({'error': 'invalid market'}), 400
 
     def _scan_one(mk):
@@ -1835,7 +1858,7 @@ def strategy_file_get():
     import re
     market = request.args.get('market', 'cn_stock')
     name = request.args.get('name', '')
-    if not re.match(r'^\w+$', name) or not re.match(r'^\w+$', market):
+    if not _is_name(name) or not _is_name(market):
         return jsonify({'error': 'invalid name/market'}), 400
     path = os.path.realpath(os.path.join(_strategies_dir(market), name + '.py'))
     base = os.path.realpath(_strategies_dir(market))
@@ -1858,7 +1881,7 @@ def strategy_file_save():
     content = data.get('content', '')
     if market not in m.list_markets():
         return jsonify({'error': 'invalid market'}), 400
-    if not re.match(r'^\w+$', name):
+    if not _is_name(name):
         return jsonify({'error': 'invalid name (\\w+ only)'}), 400
     d = _strategies_dir(market)
     os.makedirs(d, exist_ok=True)
@@ -1904,7 +1927,7 @@ def strategy_versions():
     import re
     market = request.args.get('market', 'cn_stock')
     name = request.args.get('name', '')
-    if not re.match(r'^\w+$', name):
+    if not _is_name(name):
         return jsonify({'error': 'invalid name'}), 400
     vd = _versions_dir(_strategies_dir(market))
     out = []
@@ -1926,7 +1949,7 @@ def strategy_version_get():
     market = request.args.get('market', 'cn_stock')
     name = request.args.get('name', '')
     ts = request.args.get('ts', '')
-    if not re.match(r'^\w+$', name) or not re.match(r'^\d{8}_\d{6}$', ts):
+    if not _is_name(name) or not re.match(r'^\d{8}_\d{6}$', ts):
         return jsonify({'error': 'invalid name/ts'}), 400
     vd = _versions_dir(_strategies_dir(market))
     path = os.path.realpath(os.path.join(vd, f'{name}.{ts}.py'))
@@ -1952,7 +1975,7 @@ def strategy_file_delete():
         return jsonify({'error': 'name 必填'}), 400
     if confirm != name:
         return jsonify({'error': 'confirm 须回显策略名（防误删）'}), 400
-    if not _re.match(r'^\w+$', name) or not _re.match(r'^\w+$', market):
+    if not _is_name(name) or not _is_name(market):
         return jsonify({'error': 'invalid name/market'}), 400
     base = os.path.realpath(_strategies_dir(market))
     path = os.path.realpath(os.path.join(base, name + '.py'))
@@ -1992,7 +2015,7 @@ def strategy_restore():
     market = data.get('market', 'cn_stock')
     name = data.get('name', '')
     ts = data.get('ts', '')
-    if market not in m.list_markets() or not re.match(r'^\w+$', name) or not re.match(r'^\d{8}_\d{6}$', ts):
+    if market not in m.list_markets() or not _is_name(name) or not re.match(r'^\d{8}_\d{6}$', ts):
         return jsonify({'error': 'invalid market/name/ts'}), 400
     d = _strategies_dir(market)
     live = os.path.realpath(os.path.join(d, name + '.py'))
@@ -2023,7 +2046,7 @@ def strategy_hub():
     from runtime.constant import DATA_DIR
     strategy = (request.args.get('strategy') or '').strip()
     market = (request.args.get('market') or '').strip()
-    if not strategy or not re.match(r'^\w+$', strategy):
+    if not strategy or not _is_name(strategy):
         return jsonify({'error': 'strategy 必填（字母数字下划线）'}), 400
 
     out = {'strategy': strategy, 'market': market, 'info': None,
@@ -2720,7 +2743,7 @@ def vendor_results():
     """外部引擎 VendorResult 结果列表（data/backtest/{v}_results/*__result.json 摘要）。
     vendor=all 或缺省 → 汇总全部引擎。"""
     vendor = request.args.get('vendor', 'all')
-    if vendor != 'all' and not re.match(r'^\w+$', vendor):
+    if vendor != 'all' and not _is_name(vendor):
         return jsonify({'error': 'invalid vendor'}), 400
     if vendor != 'all':
         pats = [os.path.join(_vnd_dir(), f'{vendor}_results', '*__result.json')]
@@ -3332,7 +3355,7 @@ def indicators():
     indicatorlist 计算清单内容。?market=&freq="""
     market = request.args.get('market', 'cn_stock')
     freq = request.args.get('freq', '1d')
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     from runtime.constant import CONFIG_DIR
 
@@ -3408,7 +3431,7 @@ def _find_indicator_module_file(market, freq, module):
 def indicator_file_get():
     """读指标模块源码。GET ?market=&freq=&module="""
     module = request.args.get('module', '')
-    if not re.match(r'^\w+$', module):
+    if not _is_name(module):
         return jsonify({'error': 'invalid module'}), 400
     p = _find_indicator_module_file(request.args.get('market', 'cn_stock'),
                                     request.args.get('freq', '1d'), module)
@@ -3433,7 +3456,7 @@ def indicator_module_delete():
         return jsonify({'error': 'module 必填'}), 400
     if confirm != module:
         return jsonify({'error': 'confirm 须回显模块名（防误删）'}), 400
-    if not re.match(r'^\w+$', module):
+    if not _is_name(module):
         return jsonify({'error': 'invalid module'}), 400
     p = _find_indicator_module_file(market, freq, module)
     if not p:
@@ -3527,7 +3550,7 @@ def factor_health():
     freq = request.args.get('freq', '1d')
     # 【fulltest M11-03 2026-12-20】market/freq 直接拼进因子目录并逐目录读 pkl，此前不校验：未认证 GET 可把扫描
     # （含 pickle 加载）指向任意目录，畸形值还会把 PermissionError 之类直接抛成 500。
-    if not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid market/freq'}), 400
     fdir = os.path.join(_BD, 'data', 'factors', market, freq)
     if not os.path.isdir(fdir):
@@ -3582,7 +3605,7 @@ def indicator_file_save():
     freq = data.get('freq', '1d')
     module = data.get('module', '')
     code = data.get('code', '')
-    if not re.match(r'^\w+$', module) or not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(module) or not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'invalid module/market/freq'}), 400
     p = _find_indicator_module_file(market, freq, module)
     if not p:
@@ -3626,6 +3649,8 @@ def indicator_module_new():
     market = data.get('market', 'cn_stock')
     freq = data.get('freq', '1d')
     module = data.get('module', '')
+    if data.get('code') is not None and not isinstance(data.get('code'), str):   # 【fulltest M11-06】非字符串的 code 进 .strip() → AttributeError → 500
+        return jsonify({'error': 'code 须为字符串'}), 400
     code = (data.get('code') or '').strip() or (
         f'# -*- coding: utf-8 -*-\n"""\n{module} 指标模块（dashboard 新建）。\n'
         f'指标函数约定：func(df, p) → df（单 code 时序，返回需包含新列 df["<列名>"]）。\n"""\n'
@@ -3634,7 +3659,7 @@ def indicator_module_new():
         f'    """示例指标：{(module)}_0"""\n'
         f"    df['{module}_0'] = df['close'] / df['close'].rolling(5).mean()\n"
         '    return df\n')
-    if not re.match(r'^\w+$', module) or not re.match(r'^\w+$', market) or not re.match(r'^\w+$', freq):
+    if not _is_name(module) or not _is_name(market) or not _is_name(freq):
         return jsonify({'error': 'module/market/freq 仅允许字母数字下划线'}), 400
     try:
         compile(code, module, 'exec')
@@ -3670,7 +3695,7 @@ def run_compute_indicators():
     data = request.json or {}
     task_list = data.get('task_list') or []
     if not isinstance(task_list, list) or not task_list \
-            or not all(re.match(r'^\w+$', str(t)) for t in task_list):
+            or not all(_is_name(str(t)) for t in task_list):
         return jsonify({'error': 'task_list 需为 indicatorlist 名数组'}), 400
     from finhack.server.default.tasks import create_task
     market = str(data.get('market', 'cn_stock'))
@@ -3796,7 +3821,7 @@ def model_evaluate():
     """M5-F 模型评估：IC 序列/衰减/分组多空/换手。query: model_id, market?, freq?, n_quantiles?"""
     from finhack.api.functional import evaluate_model
     mid = request.args.get('model_id', '')
-    if not re.match(r'^\w+$', mid):
+    if not _is_name(mid):
         return jsonify({'error': 'invalid model_id'}), 400
     try:
         out = evaluate_model(mid, market=request.args.get('market', 'cn_stock'),
@@ -3811,7 +3836,7 @@ def model_evaluate():
 def model_compare():
     """M5-C3 实验对比。query: ids=a,b,c（缺省=最近 limit 条）+ limit + order_by(score_ic/created_at)"""
     from finhack.api.functional import compare_runs
-    ids = [x for x in (request.args.get('ids') or '').split(',') if re.match(r'^\w+$', x)]
+    ids = [x for x in (request.args.get('ids') or '').split(',') if _is_name(x)]
     order = request.args.get('order_by', 'created_at')
     if order not in ('created_at', 'score_ic', 'rank_ic'):
         order = 'created_at'
@@ -3825,7 +3850,7 @@ def model_daily_toggle():
     from finhack.api.functional import daily_toggle
     data = request.get_json(silent=True) or {}
     mid = str(data.get('model_id', ''))
-    if not re.match(r'^\w+$', mid):
+    if not _is_name(mid):
         return jsonify({'error': 'invalid model_id'}), 400
     try:
         return nj(daily_toggle(mid, bool(data.get('on', True))))
