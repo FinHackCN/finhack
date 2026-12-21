@@ -1,0 +1,78 @@
+name: Wiki 同步
+
+# 仓库 docs/ → GitHub wiki。wiki 是独立的 git 仓库，不会跟着 main 分支自动变，所以每次推送到 main（改了 docs/、
+# mkdocs.yml、同步脚本或本文件）时，用 script/wiki_sync.py 把 docs/ 的每一页转成 wiki 页，推到
+#   https://github.com/FinHackCN/finhack/wiki
+# 规则：页名 = 文件名；图片指向 main 的 docs/assets/；相对链接换成 wiki 页链接；2023 年的老页名保留为跳转；
+# 侧边栏按 mkdocs.yml 的 nav 生成；只读已提交的 docs/，只新增 / 覆盖、不删页。
+#
+# 一次性设置（仓库管理员在网页上做一次）：Settings → Secrets and variables → Actions → New repository secret，
+#   名字 WIKI_SYNC_TOKEN，值是一个对 wiki 仓库有写权限的令牌——classic personal access token，勾 public_repo 即可
+#   （公开仓库的 wiki 是另一个仓库；内置的 GITHUB_TOKEN 按设计只对本仓库有效，推不了它）。
+# 没配之前，改了文档的每次推送都会让这个工作流在「推送」一步红，并在摘要里写明怎么配；文档站（pages.yml）不受影响。
+# 同步失败时可以手动补：克隆 wiki → python script/wiki_sync.py --wiki-dir <克隆目录> --check-images → 提交并推送。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'script/wiki_sync.py'
+      - '.github/workflows/wiki-sync.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki-sync
+  cancel-in-progress: true   # 连续推送时只保留最后一次；脚本是幂等的，后一次会带上前一次的全部变更
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: 克隆 wiki 仓库（公开仓库，读取不需要凭据）
+        run: git clone "https://github.com/${{ github.repository }}.wiki.git" "$RUNNER_TEMP/wiki"
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+      - name: 生成 wiki 页（只读本次推送的 docs/；残留相对链接或图片缺失则失败）
+        run: python script/wiki_sync.py --wiki-dir "$RUNNER_TEMP/wiki" --repo-dir "$GITHUB_WORKSPACE" --check-images
+      - name: 有变化才提交
+        id: commit
+        run: |
+          cd "$RUNNER_TEMP/wiki"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "wiki 已是最新，无需推送"
+            echo "changed=0" >> "$GITHUB_OUTPUT"
+          else
+            git commit -q -m "同步文档 ${{ github.sha }}"
+            git --no-pager show --stat --format='%h %s' HEAD
+            echo "changed=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 推送到 wiki 仓库（需要仓库 secret WIKI_SYNC_TOKEN）
+        if: steps.commit.outputs.changed == '1'
+        env:
+          WIKI_SYNC_TOKEN: ${{ secrets.WIKI_SYNC_TOKEN }}
+        run: |
+          if [ -z "$WIKI_SYNC_TOKEN" ]; then
+            echo "::error title=wiki 没有同步::这个仓库还没配置 WIKI_SYNC_TOKEN（Settings → Secrets and variables → Actions）。wiki 是独立的仓库，内置的 GITHUB_TOKEN 推不了它。配置后到 Actions 页面手动重跑「Wiki 同步」即可，不用重新推送。文档站不受影响。"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/wiki"
+          # 令牌只以 basic 认证头的形式一次性传给这一条 git 命令：不进 URL、不写进配置文件
+          BASIC="$(printf 'x-access-token:%s' "$WIKI_SYNC_TOKEN" | base64 --wrap=0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $BASIC" push origin HEAD:master

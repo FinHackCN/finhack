@@ -11,6 +11,23 @@
 
 ---
 
+## wiki-sync-action — 2026-12-21（wiki 改为推送后自动同步；纯新增，不改运行行为，无快照——回滚 = 删三个新文件并还原文档规范页）
+
+**改了什么:** 新增 `script/wiki_sync.py`（仓库 `docs/` → GitHub wiki：页名 = 文件名、图片指向 main 的 `docs/assets/`、相对链接换成
+wiki 页链接、2023 年的 11 个老页名保留为跳转、侧边栏按 `mkdocs.yml` 的 nav 生成、只读已提交的内容）与
+`.github/workflows/wiki-sync.yml`（推送到 main 且改了 `docs/`、`mkdocs.yml`、脚本或它自己时自动跑，也支持手动重跑）；
+`docs/文档规范.md` 的「维护」节写明同步方式与前提。
+
+**为什么:** wiki 是独立的 git 仓库，不跟着 main 自动变；此前靠维护者在本机跑脚本手动同步（12-17 / 12-18 / 12-21 各一次），
+难免滞后于文档站——文档站每次推送都自动重建。12-21 那次手动同步的第一版还直接读了工作区，混进了别的会话没提交的两页改动，
+所以入库的脚本只读 `git show HEAD:`。推送 wiki 需要单独的令牌（内置 `GITHUB_TOKEN` 按设计只对本仓库有效）：仓库 secret
+`WIKI_SYNC_TOKEN` 没配时工作流在「推送」一步失败并在摘要里写明怎么配，不假装成功。
+
+**判定规则:** `tests/test_wiki_sync.py` 10 例全绿（转换规则含图片目录写死的期望值、老页跳转、侧边栏 = docs 页集合、无残留相对链接、
+图片按完整路径存在且核对逻辑能报出不存在的图、`--dry-run` 不写文件、工作流触发条件 / 钉哈希 / 最小权限 / 没配令牌必须失败）；
+对赌 12 个变异 12 杀。脚本在 main@4699c0d 上的输出与当天手动推送的 wiki（4a7cb27）逐文件一致，只有页脚措辞不同。
+工作流本身的首次运行结果以 Actions 的「Wiki 同步」为准。
+
 ## json-recursion-py311 — 2026-12-21（CI 的 py3.11 job 红；快照于 `versions/json-recursion-py311-20261221/`）
 
 **改了什么:** `finhack/server/default/api.py` 新增 `_json_silent()`——`request.get_json(silent=True)` 的版本无关版，额外把 `RecursionError`
