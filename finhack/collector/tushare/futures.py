@@ -63,6 +63,32 @@ class tsFuntures:
         
     @tsMonitor 
     def fut_holding(pro,db):
+        """每日成交持仓排名。文档单次上限 2000 行，按 trade_date 一天取不全（2026-12-21 实测正好 4000 行 = 136 合约，
+        库里每天也正好 4000 → 截断）→ 按交易所分批（接口 exchange 参数），其余与 getDataWithLastDate 同语义：从库里最大日
+        起（该日先删）逐日追加；日/小时配额用完就停，下次续传。"""
         table='futures_holding'
-        tsSHelper.getDataWithLastDate(pro,'fut_holding','futures_holding',db)
+        lastdate = tsSHelper.getLastDateAndDelete(table, 'trade_date', ts_code='', db=db)
+        cur = datetime.datetime.strptime(lastdate, "%Y%m%d")
+        end = datetime.datetime.now()
+        n_rows = 0
+        while cur <= end:
+            day = cur.strftime("%Y%m%d")
+            stop = False
+            for e in ('CFFEX', 'SHFE', 'DCE', 'CZCE', 'INE', 'GFEX'):
+                df, why = tsSHelper.fetchTradeDateData(pro, 'fut_holding', day, exchange=e)
+                if df is None:
+                    if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
+                        Log.logger.warning(f"fut_holding: {why.split('。')[0][:80]}，{day} 起停止（下次续传）")
+                        stop = True
+                        break
+                    continue
+                if not df.empty:
+                    DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+                    n_rows += len(df)
+                time.sleep(0.15)
+            if stop:
+                break
+            cur += datetime.timedelta(days=1)
+        Log.logger.info(f"fut_holding 完成: 自 {lastdate} 起写入 {n_rows} 行（按交易所分批）")
+        return True
         

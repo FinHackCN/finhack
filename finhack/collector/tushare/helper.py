@@ -35,6 +35,14 @@ class tsSHelper:
         ])
 
     @staticmethod
+    def rate_limit_kind(e) -> str:
+        """限流类别 'day' / 'hour' / 'minute' / ''。统一走 finhack.library.user_error.rate_limit_kind——
+        tushare 2026 起措辞是「频率超限(500次/分钟)」「(5次/天)」，原来各处只认「每分钟最多访问」等旧词，
+        对不上就被当未知异常 10×15 秒重试（2026-12-21 全面核查，生产日志 890 条 ERROR 的主因之一）。"""
+        from finhack.library.user_error import rate_limit_kind
+        return rate_limit_kind(e)
+
+    @staticmethod
     def is_no_data_error(e):
         """是否为"该项无数据"错误(如某只股票无筹码分布/财报)。与 is_permanent_error 区别:
         这不是整表问题, 而是"单个标的没数据" —— 应跳过这一项继续下一项, 而不是放弃整表、也不该重试。"""
@@ -256,7 +264,7 @@ class tsSHelper:
         return data      
        
     # 重新获取数据
-    def getDataAndReplace(pro, api, table, db, min_records=100):
+    def getDataAndReplace(pro, api, table, db, min_records=100, params=None):
         """
         获取数据并替换表（带数据校验保护）
 
@@ -265,7 +273,8 @@ class tsSHelper:
             api: API名称
             table: 表名
             db: 数据库连接名
-            min_records: 最小记录数阈值，低于此值不替换（防止空数据覆盖）
+            min_records: 最小记录数阈值，低于此值不替换（防止空数据覆盖；小表按表传，如 fx_obasic 69 行传 10）
+            params: 传给接口的关键字参数（None = 无参调用）
 
         Returns:
             bool: 操作成功返回True，否则返回False
@@ -307,7 +316,7 @@ class tsSHelper:
             f = getattr(pro, api)
 
             try:
-                data = f()
+                data = f(**(params or {}))
 
                 # 检查数据是否为空
                 if data is None or data.empty:
@@ -355,15 +364,15 @@ class tsSHelper:
                     # 永久错误(接口名错/token无权限/参数错): 重试/重调都没用, 整表立即放弃, 不重试不刷屏
                     Log.logger.error(f"{api}: 接口名错误或无权限, 整表跳过(不重试): {str(api_error).split('。')[0][:80]}")
                     return False
-                if "每天最多访问" in str(api_error) or "每小时最多访问" in str(api_error):
+                if tsSHelper.rate_limit_kind(api_error) in ("day", "hour"):
                     Log.logger.warning(f"{api}: 触发访问限制。\n{str(api_error)}")
                     return False
-                elif "最多访问" in str(api_error):
+                elif tsSHelper.rate_limit_kind(api_error) == "minute":
                     Log.logger.warning(f"{api}: 触发限流，等待重试。\n{str(api_error)}")
                     time.sleep(15)
                     # 重试一次
                     Log.logger.info(f"{api}: 正在重试获取数据...")
-                    data = f()
+                    data = f(**(params or {}))
                     if data is None or data.empty:
                         Log.logger.warning(f"{api}: 重试后仍未获取到任何数据，保留原表不变")
                         return False
@@ -459,19 +468,21 @@ class tsSHelper:
                     
                     if(not df.empty):
                         # 使用DB类的to_sql方法
-                        DB.to_sql(df, table, db, 'append')
+                        # 【2026-12-21 全面核查 T1】原来走 DB.to_sql，绕过 safe_to_sql 的补列：接口新增列
+                        # （us_tycr 的 m4 / us_tbr 的 w17_bd）后每天「has no column named」写入失败，表停更 10 个月
+                        DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
                     break
                 except Exception as e:
                     if tsSHelper.is_permanent_error(e):
                         # 永久错误(接口名错/token无权限): 立即放弃整表, 不走 10×重试
                         Log.logger.error(api+": 接口名错误或无权限, 整表跳过(不重试): "+str(e).split('。')[0][:80])
                         return
-                    if "每分钟最多访问" in str(e):
+                    if tsSHelper.rate_limit_kind(e) == "minute":
                         Log.logger.warning(api+":触发限流，等待重试。\n"+str(e))
                         time.sleep(15)
                         continue
                     
-                    if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                    if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                         Log.logger.warning(api+":今日权限用完。\n"+str(e))
                         return
                          
@@ -514,19 +525,19 @@ class tsSHelper:
                 try:
                     df = f(ts_code=code)
                     # 使用DB类的to_sql方法
-                    DB.to_sql(df, f"{table}_tmp", db, 'append')
+                    DB.safe_to_sql(df, f"{table}_tmp", db, index=False, if_exists='append', chunksize=5000)
                     break
                 except Exception as e:
                     if tsSHelper.is_permanent_error(e):
                         # 永久错误(接口名错/token无权限): 立即放弃整表, 不走 10×重试
                         Log.logger.error(api+": 接口名错误或无权限, 整表跳过(不重试): "+str(e).split('。')[0][:80])
                         return
-                    if "每分钟最多访问" in str(e):
+                    if tsSHelper.rate_limit_kind(e) == "minute":
                         Log.logger.warning(api+":触发限流，等待重试。\n"+str(e))
                         time.sleep(15)
                         continue
                     
-                    if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                    if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                         Log.logger.warning(api+":今日权限用完。\n"+str(e))
                         return
                    
@@ -661,12 +672,14 @@ class tsSHelper:
         return DB.delete_strictly(sql, db, what=what, retries=retries, wait_seconds=wait_seconds, sleep=sleep)
 
     @staticmethod
-    def fetchTradeDateData(pro, api, day, retries=3, wait_seconds=15):
+    def fetchTradeDateData(pro, api, day, retries=3, wait_seconds=15, **extra):
         """按交易日取一次数据：pro.{api}(trade_date=day)。返回 (df, reason)，不抛异常。
 
         给单日期修复（tsSHelper.replaceTradeDateData）用。为什么不让异常冒出去：采集方法挂着 @tsMonitor，
         它把一切异常都当「未知异常」重试 10 次、每次等 15 秒；这里把「取数」自己的重试做完、有上限
         （限流 / 其它异常各最多 retries 次），调用方拿到 (None, 原因) 再按自己的节奏决定重试还是停。
+
+        extra 会原样传给接口（如 exchange=）：按日取不全、要按交易所分批的接口用（fut_holding，单次上限 2000）。
 
         Returns:
             (DataFrame, '')：取到了（可能是空表 = 那一天确实没数据）
@@ -677,10 +690,10 @@ class tsSHelper:
             return None, f'数据源没有接口 {api}'
         for attempt in range(retries + 1):
             try:
-                return f(trade_date=day), ''
+                return f(trade_date=day, **extra), ''
             except Exception as e:  # noqa: BLE001
                 msg = str(e)
-                if tsSHelper.is_permanent_error(e) or '每天最多访问' in msg or '每小时最多访问' in msg:
+                if tsSHelper.is_permanent_error(e) or tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"{api}: 重试也无意义，放弃取 {day} 的数据: {msg.split('。')[0][:80]}")
                     return None, msg
                 if attempt >= retries:
@@ -689,6 +702,80 @@ class tsSHelper:
                 Log.logger.warning(f"{api}: 取 {day} 的数据出错，等 {wait_seconds} 秒重试 ({attempt + 1}/{retries}): {msg[:120]}")
                 time.sleep(wait_seconds)
         return None, 'unreachable'
+
+    @staticmethod
+    def callApi(pro, api, retries=3, wait_seconds=15, **params):
+        """调一次 pro.{api}(**params) 并做与 fetchTradeDateData 相同的重试/放弃判定。返回 (df, '') 或 (None, 原因)。
+        给要分多次取再合并的接口用（index_basic 按 market / category 分批：单次 8000 行上限，无参一次取不全）。"""
+        f = getattr(pro, api, None)
+        if f is None:
+            return None, f'数据源没有接口 {api}'
+        for attempt in range(retries + 1):
+            try:
+                return f(**params), ''
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if tsSHelper.is_permanent_error(e) or tsSHelper.rate_limit_kind(e) in ("day", "hour"):
+                    Log.logger.warning(f"{api}: 重试也无意义，放弃: {msg.split('。')[0][:80]}")
+                    return None, msg
+                if tsSHelper.rate_limit_kind(e) == "minute":
+                    wait = max(wait_seconds, 60)
+                else:
+                    wait = wait_seconds
+                if attempt >= retries:
+                    Log.logger.error(f"{api}: 重试 {retries} 次仍失败: {msg[:120]}")
+                    return None, msg
+                Log.logger.warning(f"{api}: 调用出错，等 {wait} 秒重试 ({attempt + 1}/{retries}): {msg[:120]}")
+                time.sleep(wait)
+        return None, 'unreachable'
+
+    @staticmethod
+    def replaceWithData(api, table, db, data, min_records=100):
+        """把已经取好的 DataFrame 按 getDataAndReplace 的后半段落库：与原表行数比对（少于 50% 或低于 min_records 不换）、
+        日期类列转字符串、写 _tmp 表、整表替换。返回 bool。"""
+        data = data.copy()
+        try:
+            adapter = DB.get_adapter(db)
+            if not adapter:
+                Log.logger.error(f"{api}: 无法获取数据库适配器")
+                return False
+            old_count = 0
+            try:
+                if adapter.table_exists(table):
+                    result = DB.select_to_list(f"SELECT COUNT(*) as cnt FROM {table}", db)
+                    old_count = result[0]['cnt'] if result else 0
+            except Exception as count_error:
+                Log.logger.warning(f"{api}: 无法获取原表记录数: {str(count_error)}")
+            if data is None or data.empty:
+                Log.logger.warning(f"{api}: 未获取到任何数据，保留原表不变")
+                return False
+            new_count = len(data)
+            if old_count > 0 and new_count < old_count * 0.5:
+                Log.logger.warning(f"{api}: 新数据量({new_count})远少于原数据量({old_count})，可能数据不完整，保留原表不变")
+                return False
+            if new_count < min_records:
+                Log.logger.warning(f"{api}: 新数据量({new_count})少于最小阈值({min_records})，可能数据不完整，保留原表不变")
+                return False
+            for col in data.columns:
+                if col in ['ts_code', 'symbol', 'code', 'ann_date', 'end_date', 'trade_date', 'pre_date', 'actual_date'] or \
+                   'code' in col.lower() or 'symbol' in col.lower() or 'date' in col.lower():
+                    data[col] = data[col].fillna('').astype(str)
+            try:
+                DB.exec(f"DROP TABLE IF EXISTS {table}_tmp", db)
+            except Exception as drop_error:
+                Log.logger.warning(f"{api}: 删除临时表失败: {str(drop_error)}")
+            DB.safe_to_sql(data, f"{table}_tmp", db, index=False, if_exists='replace', chunksize=5000)
+            if not DB.table_exists(f"{table}_tmp", db):
+                Log.logger.error(f"{api}: 临时表 {table}_tmp 创建失败")
+                return False
+            if not tsSHelper.replaceTable(table, db):
+                return False
+            Log.logger.info(f"{api}: 数据同步完成，共{new_count}条记录")
+            return True
+        except Exception as e:
+            Log.logger.error(f"{api}: 处理数据过程中出错: {str(e)}")
+            Log.logger.error(traceback.format_exc())
+            return False
 
     @staticmethod
     def replaceTradeDateData(pro, api, table, db, target_date):

@@ -265,6 +265,18 @@ class tsAStockBasic:
                 if_exists = 'append' if not data.empty else 'replace'
                 Log.logger.info(f"正在将{len(sse_data)}条上交所上市公司数据写入临时表...")
                 DB.safe_to_sql(sse_data, table+"_tmp", db, index=False, if_exists=if_exists, chunksize=5000)
+
+            # 【2026-12-21 核查 T14】北交所上市公司漏抓（文档 exchange 支持 SSE/SZSE/BSE）
+            Log.logger.info("正在获取北交所上市公司基本信息...")
+            bse_data = pro.stock_company(exchange='BSE', fields='ts_code,exchange,chairman,manager,secretary,reg_capital,setup_date,province,city,introduction,website,email,office,employees,main_business,business_scope')
+            if bse_data is None or bse_data.empty:
+                Log.logger.warning("获取北交所上市公司基本信息为空")
+            else:
+                for col in bse_data.columns:
+                    if col in ['ts_code', 'symbol', 'code', 'ann_date', 'end_date', 'trade_date', 'pre_date', 'actual_date'] or \
+                    'code' in col.lower() or 'symbol' in col.lower() or 'date' in col.lower():
+                        bse_data[col] = bse_data[col].astype(str)
+                DB.safe_to_sql(bse_data, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
             
             # 检查临时表是否存在
             if not DB.table_exists(table+"_tmp", db):

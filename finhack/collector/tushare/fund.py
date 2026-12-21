@@ -113,14 +113,14 @@ class tsFund:
 
                         break
                     except Exception as e:
-                        if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                        if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                             Log.logger.warning("fund_manager:触发最多访问。\n"+str(e))
                             # 检查临时表数据量，如果足够则保留
                             if total_records > 0 and (old_count == 0 or total_records >= old_count * 0.5):
                                 Log.logger.warning(f"fund_manager: 虽然触发限流，但已获取{total_records}条记录，尝试保留")
                                 break
                             return
-                        if "最多访问" in str(e):
+                        if tsSHelper.rate_limit_kind(e) == "minute":
                             Log.logger.warning("fund_manager:触发限流，等待重试。\n"+str(e))
                             time.sleep(15)
                             continue
@@ -182,10 +182,10 @@ class tsFund:
         #                     DB.safe_to_sql(df, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
         #                     break
         #                 except Exception as e:
-        #                     if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+        #                     if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
         #                         Log.logger.warning("fund_share:触发最多访问。\n"+str(e)) 
         #                         return
-        #                     if "最多访问" in str(e):
+        #                     if tsSHelper.rate_limit_kind(e) == "minute":
         #                         Log.logger.warning("fund_share:触发限流，等待重试。\n"+str(e))
         #                         time.sleep(15)
         #                         continue

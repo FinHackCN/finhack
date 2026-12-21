@@ -234,11 +234,11 @@ class tsAStockFinanceVIP:
                         
                     except Exception as e:
                         error_str = str(e)
-                        if "每天最多访问" in error_str or "每小时最多访问" in error_str:
+                        if tsSHelper.rate_limit_kind(error_str) in ("day", "hour"):
                             Log.logger.warning(f"{api_name} - 触发每日/每小时访问限制: {error_str}")
                             Log.logger.info(f"{api_name} - 本次已成功获取 {success_count} 个期间的数据，请稍后重新运行继续获取剩余数据")
                             return
-                        elif "最多访问" in error_str:
+                        elif tsSHelper.rate_limit_kind(error_str) == "minute":
                             Log.logger.warning(f"{api_name} - 触发访问限制，等待重试: {error_str}")
                             time.sleep(30)  # 增加等待时间
                             failed_periods.append(period)

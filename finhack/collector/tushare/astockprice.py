@@ -574,13 +574,13 @@ class tsAStockPrice:
                     Log.logger.warning(f"{api}: 未获取到任何数据，日期: {current_start_str}")
                 
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"{api}: 触发最多访问。\n{str(e)}")
                     # 保存当前进度作为检查点：【v19 R1】停在最后一个连续成功日（有没拿到的日子就停在它前一天），下次从那里接着采
                     if not checkpoint_blocked:
                         tsAStockPrice.save_progress(api, table, current_start_str, first_gap)
                     return
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"{api}: 触发限流，等待重试。\n{str(e)}")
                     time.sleep(30)
                     continue
@@ -899,14 +899,14 @@ class tsAStockPrice:
                         Log.logger.warning(f"未获取到任何日线数据，日期: {current_start_str}")
             
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 仅在正常模式下保存检查点：【B84】停在最后一个连续成功日（有没拿到的日子就停在它前一天），下次从那里接着采
                     if target_date is None:
                         if not checkpoint_blocked:
                             tsAStockPrice.save_progress("daily", table, current_start_str, first_gap)
                     return
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
                     time.sleep(30)
                     continue
@@ -1051,13 +1051,13 @@ class tsAStockPrice:
                     if first_gap is None:
                         tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 保存当前进度作为检查点：【B84】停在最后一个连续成功日
                     if not checkpoint_blocked:
                         tsAStockPrice.save_progress("weekly", table, current_start_str, first_gap)
                     return
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
                     time.sleep(30)
                     continue
@@ -1193,13 +1193,13 @@ class tsAStockPrice:
                     if first_gap is None:
                         tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                     # 保存当前进度作为检查点：【B84】停在最后一个连续成功日
                     if not checkpoint_blocked:
                         tsAStockPrice.save_progress("monthly", table, current_start_str, first_gap)
                     return
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
                     time.sleep(30)
                     continue
@@ -1277,10 +1277,10 @@ class tsAStockPrice:
                     return False
                     
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"触发Tushare访问限制: {str(e)}")
                     return False
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
                     time.sleep(30)
                     return False
@@ -1370,10 +1370,10 @@ class tsAStockPrice:
                     Log.logger.warning(f"limit_list: 日期 {current_date_str} 未获取到数据")
             
             except Exception as e:
-                if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                     Log.logger.warning(f"limit_list: 触发访问限制: {str(e)}")
                     return
-                elif "最多访问" in str(e):
+                elif tsSHelper.rate_limit_kind(e) == "minute":
                     Log.logger.warning(f"limit_list: 触发限流，等待重试: {str(e)}")
                     time.sleep(30)
                     continue
@@ -1500,12 +1500,12 @@ class tsAStockPrice:
                         # （额度用尽分支），或者 sleep 后 continue 到下一个市场、日末还把整天记成完成（其他异常分支），
                         # 下次运行直接跳过它——那一天那一个市场永久缺口。
                         _done_before = "1" if market_type == "3" else ""
-                        if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                        if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                             Log.logger.warning(f"触发Tushare访问限制，今日额度已用完: {str(e)}")
                             # 保存当前进度作为检查点（下次运行从没采到的这一段接着采）
                             tsAStockPrice.save_checkpoint("ggt_top10", table, current_date_str, _done_before)
                             return
-                        elif "最多访问" in str(e):
+                        elif tsSHelper.rate_limit_kind(e) == "minute":
                             Log.logger.warning(f"触发Tushare访问限制，等待重试: {str(e)}")
                             time.sleep(30)
                             continue

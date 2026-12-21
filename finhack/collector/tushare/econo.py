@@ -33,7 +33,8 @@ class tsEcono:
     
     @tsMonitor
     def wz_index(pro,db):
-        tsSHelper.getDataAndReplace(pro,'wz_index','econo_wz_index',db)
+        # 【2026-12-21 核查 T5】无参整表替换只拿到接口最早 3000 行（20130104~20260130），表自 2026-01 停更 → 改按 date 增量
+        tsSHelper.getDataWithLastDate(pro,'wz_index','econo_wz_index',db,'date')
     
     @tsMonitor
     def gz_index(pro,db):

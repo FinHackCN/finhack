@@ -66,10 +66,10 @@ class tsAStockIndex:
                                     DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
                             break
                         except Exception as e:
-                            if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                            if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                                 Log.logger.warning(f"线程处理{ts_code}日期{day}时触发最多访问限制: {str(e)}")
                                 return
-                            if "最多访问" in str(e):
+                            if tsSHelper.rate_limit_kind(e) == "minute":
                                 Log.logger.warning(f'线程处理{ts_code}日期{day}时触发限流，等待重试: {str(e)}')
                                 time.sleep(15)
                                 continue
@@ -153,8 +153,38 @@ class tsAStockIndex:
         Log.logger.info(f"index_daily 完成: {start.date()}~{end.date()}, 有数据{ok_days}天, 空{empty_days}天")
 
     @tsMonitor
-    def index_basic(pro,db):
-        tsSHelper.getDataAndReplace(pro,'index_basic','astock_index_basic',db)
+    def index_basic(pro, db):
+        """指数基本信息。文档：单次返回 8000 行——原来无参一次取，库里正好 8000 行（2026-12-21 实测：CSI 单市场就
+        ≥8000、SZSE 485 只入库 464），指数清单被截断，下游 index_daily 也跟着缺代码。
+        现在按 market 分批；单市场仍撞 8000 上限时再按 category 二次拆分；按 ts_code 去重后整表替换。"""
+        api, table = 'index_basic', 'astock_index_basic'
+        CAP = 8000
+        import pandas as pd
+        parts = []
+        for m in ('SSE', 'SZSE', 'CSI', 'CNI', 'BSE', 'SW', 'CICC', 'OTH', 'MSCI', 'HZ'):
+            df, why = tsSHelper.callApi(pro, api, market=m)
+            if df is None:
+                Log.logger.warning(f"{api}: market={m} 取数失败，本次不替换（{why.split('。')[0][:80]}）")
+                return False
+            if len(df) >= CAP and 'category' in df.columns:
+                cats = sorted(set(df['category'].dropna().astype(str)))
+                Log.logger.info(f"{api}: market={m} 撞单次 {CAP} 行上限，按 {len(cats)} 个 category 二次拆分")
+                sub = []
+                for c in cats:
+                    d2, why2 = tsSHelper.callApi(pro, api, market=m, category=c)
+                    if d2 is None:
+                        Log.logger.warning(f"{api}: market={m} category={c} 取数失败，本次不替换（{why2.split('。')[0][:80]}）")
+                        return False
+                    if len(d2) >= CAP:
+                        Log.logger.warning(f"{api}: market={m} category={c} 仍有 {len(d2)} 行（≥上限），该类别可能仍被截断")
+                    sub.append(d2)
+                    time.sleep(0.2)
+                df = pd.concat(sub, ignore_index=True) if sub else df
+            parts.append(df)
+            time.sleep(0.2)
+        data = pd.concat(parts, ignore_index=True).drop_duplicates(subset=['ts_code'], keep='first')
+        Log.logger.info(f"{api}: 分市场合计 {len(data)} 个指数（{', '.join(f'{k}={v}' for k, v in data['market'].value_counts().items()) if 'market' in data.columns else '无 market 列'}）")
+        return bool(tsSHelper.replaceWithData(api, table, db, data, min_records=100))
 
     @tsMonitor
     def index_weekly(pro,db):
@@ -196,7 +226,7 @@ class tsAStockIndex:
                             for col in df.columns:
                                 if 'code' in col.lower() or 'date' in col.lower():
                                     df[col] = df[col].astype(str)
-                            DB.to_sql(df, table, db, 'append')
+                            DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)   # 补列：接口新增列不再写失败
                             Log.logger.debug(f"{ts_code}: 获取到{len(df)}条月线数据")
 
                         success_count += 1
@@ -274,7 +304,7 @@ class tsAStockIndex:
     #                     #print(df)
     #                 break
     #             except Exception as e:
-    #                 if "最多访问" in str(e):
+    #                 if tsSHelper.rate_limit_kind(e) == "minute":
     #                     print('index_daily'+":触发限流，等待重试。\n"+str(e))
     #                     time.sleep(15)
     #                     continue
@@ -304,7 +334,7 @@ class tsAStockIndex:
     #                     #print(df)
     #                 break
     #             except Exception as e:
-    #                 if "最多访问" in str(e):
+    #                 if tsSHelper.rate_limit_kind(e) == "minute":
     #                     print('index_daily'+":触发限流，等待重试。\n"+str(e))
     #                     time.sleep(15)
     #                     continue
@@ -344,10 +374,10 @@ class tsAStockIndex:
                         DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
                         break
                     except Exception as e:
-                        if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
+                        if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
                             Log.logger.warning("index_weight:触发最多访问。\n"+str(e)) 
                             return
-                        if "最多访问" in str(e):
+                        if tsSHelper.rate_limit_kind(e) == "minute":
                             Log.logger.warning("index_weight:触发限流，等待重试。\n"+str(e))
                             time.sleep(15)
                             continue
@@ -380,7 +410,7 @@ class tsAStockIndex:
     #                 df.to_sql('astock_index_dailybasic', engine, index=False, if_exists='append', chunksize=5000)
     #                 break
     #             except Exception as e:
-    #                 if "最多访问" in str(e):
+    #                 if tsSHelper.rate_limit_kind(e) == "minute":
     #                     print("index_dailybasic:触发限流，等待重试。\n"+str(e))
     #                     time.sleep(15)
     #                     continue
@@ -426,17 +456,17 @@ class tsAStockIndex:
             try_times=0
             while True:
                 try:
-                    df = pro.index_member(index_code=index_code,fileds="index_code,index_name,con_code,con_name,in_date,out_date,is_new")
+                    df = pro.index_member(index_code=index_code, fields="index_code,index_name,con_code,con_name,in_date,out_date,is_new")   # 原 fileds= 拼错，fields 失效
                     df = df.rename({'is_new':'isnew'}, axis='columns')
                     if(not df.empty):
                         #df.to_sql('astock_index_member_tmp', engine, index=False, if_exists='append', chunksize=5000)
                         DB.safe_to_sql(df, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
                     break
                 except Exception as e:
-                    if "每天最多访问" in str(e) or "每小时最多访问" in str(e):
-                        Log.logger.warning(self.func.__name__+":触发最多访问。\n"+str(e)) 
+                    if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
+                        Log.logger.warning("astock_index_member:触发最多访问。\n"+str(e))   # staticmethod 里没有 self.func 
                         return
-                    if "最多访问" in str(e):
+                    if tsSHelper.rate_limit_kind(e) == "minute":
                         Log.logger.warning("astock_index_member:触发限流，等待重试。\n"+str(e))
                         time.sleep(15)
                         continue
@@ -449,8 +479,8 @@ class tsAStockIndex:
                         else:                        
                             info = traceback.format_exc()
                             alert.send('astock_index_member','函数异常',str(info))
-                            Log.logger.error(info)  
-
+                            Log.logger.error(info)
+                            return False   # 【2026-12-21 核查】原来没有 break/return：持续报错时 while True 空转到 12 小时线程上限
         if not tsSHelper.replaceTable(table, db):
             return False
 
@@ -467,7 +497,7 @@ class tsAStockIndex:
     #                 df.to_sql('astock_index_daily_info', engine, index=False, if_exists='append', chunksize=5000)
     #                 break
     #             except Exception as e:
-    #                 if "最多访问" in str(e):
+    #                 if tsSHelper.rate_limit_kind(e) == "minute":
     #                     print("index_daily_info:触发限流，等待重试。\n"+str(e))
     #                     time.sleep(15)
     #                     continue
@@ -489,7 +519,7 @@ class tsAStockIndex:
     #                 df.to_sql('astock_index_sz_daily_info', engine, index=False, if_exists='append', chunksize=5000)
     #                 break
     #             except Exception as e:
-    #                 if "最多访问" in str(e):
+    #                 if tsSHelper.rate_limit_kind(e) == "minute":
     #                     print("index_sz_daily_info:触发限流，等待重试。\n"+str(e))
     #                     time.sleep(15)
     #                     continue

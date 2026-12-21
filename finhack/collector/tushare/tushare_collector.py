@@ -32,7 +32,7 @@ from runtime.constant import *
 
 # 【v19 N1 2026-12-16】tushare 的鉴权 / 额度类报错：重试多少次结果都一样，逐日重试只会刷屏、白跑几个小时。
 _TOKEN_ERR_RE = re.compile(r'token|权限|积分|身份|\bauth\b|not\s*allow|登录|login', re.I)
-_DAILY_QUOTA_RE = re.compile(r'每天最多|每日最多|访问次数已达|daily.{0,12}limit', re.I)
+_DAILY_QUOTA_RE = re.compile(r'每天最多|每日最多|访问次数已达|daily.{0,12}limit|次/天', re.I)   # 2026-12-21：tushare 新措辞「频率超限(5次/天)」
 
 
 def is_token_error(msg):

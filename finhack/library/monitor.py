@@ -4,6 +4,7 @@ import time
 from finhack.library.alert import alert
 import traceback
 import finhack.library.log as Log
+from finhack.library.user_error import rate_limit_kind
 
 # dbMonitor 咽掉的最近一次数据库异常（线程内）。它失败时不抛异常、只按方法名返回空结果 / None / False，
 # 调用方拿不到出错原因；DB.delete 靠它区分「DELETE 的目标表不存在（没有旧数据，目的已达到）」和
@@ -60,7 +61,7 @@ class tsMonitor:
                 except Exception as e:
                     error_msg = str(e)
 
-                    if "每分钟最多访问" in error_msg:
+                    if rate_limit_kind(error_msg) == "minute":   # 新旧措辞都认（频率超限(N次/分钟)）
                         # 限流错误：指数退避重试
                         try_times += 1
                         if try_times > max_retries:
@@ -74,7 +75,7 @@ class tsMonitor:
                         time.sleep(delay)
                         continue
 
-                    elif "每天最多访问" in error_msg or "每小时最多访问" in error_msg:
+                    elif rate_limit_kind(error_msg) in ("day", "hour"):
                         Log.logger.warning(f"{self.func.__name__}:今日/每小时权限已用完，停止重试。\n{error_msg}")
                         break
 
