@@ -770,7 +770,8 @@ class TushareCollector:
             
             # 获取指数周线数据
             Log.logger.info("获取指数周线数据...")
-            self.mTread(tsAStockIndex, 'index_weekly', 'astock_index_basic')
+            # 【2026-12-21 核查 T4】停采：单次 1000 行上限、生产只用 1d/1m、save 不导出；要采用 tsAStockIndex.index_weekly（已带补缺）
+            # self.mTread(tsAStockIndex, 'index_weekly', 'astock_index_basic')
             
             # 获取指数月线数据
             Log.logger.info("获取指数月线数据...")
@@ -982,7 +983,8 @@ class TushareCollector:
             
             # 获取港股行情
             Log.logger.info("获取港股行情...")
-            self.mTread(tsHStock, 'hk_daily', 'hk_basic')
+            # 【2026-12-21 核查 T8】停采：港股行情是单独付费权限（本账号 5 次/天），按日循环永远追不上、配额被重试烧光；生产 HK 走 yfinance
+            # self.mTread(tsHStock, 'hk_daily', 'hk_basic')
             
             return True
         except Exception as e:

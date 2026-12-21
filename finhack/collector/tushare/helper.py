@@ -264,7 +264,7 @@ class tsSHelper:
         return data      
        
     # 重新获取数据
-    def getDataAndReplace(pro, api, table, db, min_records=100, params=None):
+    def getDataAndReplace(pro, api, table, db, min_records=100, params=None, allow_shrink=False):
         """
         获取数据并替换表（带数据校验保护）
 
@@ -275,6 +275,8 @@ class tsSHelper:
             db: 数据库连接名
             min_records: 最小记录数阈值，低于此值不替换（防止空数据覆盖；小表按表传，如 fx_obasic 69 行传 10）
             params: 传给接口的关键字参数（None = 无参调用）
+            allow_shrink: True 时不做「新数据量少于原表 50% 就拒绝替换」的保护——只给明确知道原表是错的数据、
+                          要用接口真值一次性纠正的场景用（如 fund_company 库里 15,279 行垃圾 vs 真值 215 行）
 
         Returns:
             bool: 操作成功返回True，否则返回False
@@ -328,7 +330,7 @@ class tsSHelper:
                 Log.logger.info(f"{api}: 获取到 {new_count} 条记录")
 
                 # 如果原表有数据，且新数据量远少于原数据（少于50%），发出警告并拒绝替换
-                if old_count > 0 and new_count < old_count * 0.5:
+                if old_count > 0 and new_count < old_count * 0.5 and not allow_shrink:
                     Log.logger.warning(f"{api}: 新数据量({new_count})远少于原数据量({old_count})，可能数据不完整，保留原表不变")
                     return False
 
@@ -379,7 +381,7 @@ class tsSHelper:
 
                     # 数据校验
                     new_count = len(data)
-                    if old_count > 0 and new_count < old_count * 0.5:
+                    if old_count > 0 and new_count < old_count * 0.5 and not allow_shrink:
                         Log.logger.warning(f"{api}: 重试后新数据量({new_count})远少于原数据量({old_count})，保留原表不变")
                         return False
 
@@ -422,7 +424,7 @@ class tsSHelper:
     
     
     # 根据最后日期获取数据
-    def getDataWithLastDate(pro, api, table, db, filed='trade_date', ts_code=''):
+    def getDataWithLastDate(pro, api, table, db, filed='trade_date', ts_code='', extra=None):
         lastdate = tsSHelper.getLastDateAndDelete(table=table, filed=filed, ts_code=ts_code, db=db)
         begin = datetime.datetime.strptime(lastdate, "%Y%m%d")
         end = datetime.datetime.now()
@@ -437,7 +439,7 @@ class tsSHelper:
                     df=pd.DataFrame()
                     if(ts_code==''):
                         if filed=='trade_date':
-                            df=f(trade_date=day)
+                            df=f(trade_date=day, **(extra or {}))
                         elif filed=='ann_date':
                             df=f(ann_date=day)
                         elif filed=='end_date':
@@ -452,7 +454,7 @@ class tsSHelper:
                             alert.send(api, '函数异常', filed+"未处理")
                     else:
                         if filed=='trade_date':
-                            df=f(trade_date=day, ts_code=ts_code)
+                            df=f(trade_date=day, ts_code=ts_code, **(extra or {}))
                         elif filed=='ann_date':
                             df=f(ann_date=day, ts_code=ts_code)
                         elif filed=='end_date':
@@ -730,9 +732,9 @@ class tsSHelper:
         return None, 'unreachable'
 
     @staticmethod
-    def replaceWithData(api, table, db, data, min_records=100):
+    def replaceWithData(api, table, db, data, min_records=100, allow_shrink=False):
         """把已经取好的 DataFrame 按 getDataAndReplace 的后半段落库：与原表行数比对（少于 50% 或低于 min_records 不换）、
-        日期类列转字符串、写 _tmp 表、整表替换。返回 bool。"""
+        日期类列转字符串、写 _tmp 表、整表替换。allow_shrink=True 跳过「新 < 旧 50%」保护（原表已知是错数据时用）。返回 bool。"""
         data = data.copy()
         try:
             adapter = DB.get_adapter(db)
@@ -750,7 +752,7 @@ class tsSHelper:
                 Log.logger.warning(f"{api}: 未获取到任何数据，保留原表不变")
                 return False
             new_count = len(data)
-            if old_count > 0 and new_count < old_count * 0.5:
+            if old_count > 0 and new_count < old_count * 0.5 and not allow_shrink:
                 Log.logger.warning(f"{api}: 新数据量({new_count})远少于原数据量({old_count})，可能数据不完整，保留原表不变")
                 return False
             if new_count < min_records:
@@ -776,6 +778,89 @@ class tsSHelper:
             Log.logger.error(f"{api}: 处理数据过程中出错: {str(e)}")
             Log.logger.error(traceback.format_exc())
             return False
+
+    @staticmethod
+    def latestTradeDate(db='default', fallback_days=1):
+        """库里 astock_index_daily 的最大交易日（YYYYMMDD 字符串）；取不到就用 fallback_days 天前。"""
+        try:
+            r = DB.select_to_list("SELECT MAX(trade_date) AS d FROM astock_index_daily", db)
+            if r and r[0].get('d'):
+                return str(r[0]['d'])
+        except Exception as e:
+            Log.logger.warning(f"latestTradeDate 查询失败: {e}")
+        return (datetime.datetime.now() - datetime.timedelta(days=fallback_days)).strftime('%Y%m%d')
+
+    @staticmethod
+    def fetchMissingCodes(pro, api, df, day, codes, label=None, sleep=0.12):
+        """按日取撞了单次行数上限时，把清单里当天没出现的代码逐个补齐：pro.{api}(ts_code=code, trade_date=day)。
+        返回补齐后的 DataFrame（含原 df，按 (ts_code, trade_date) 去重）。日/小时配额用完就停（返回已补的部分，日志说明）；
+        分钟级限流由 callApi 退避。（2026-12-21 核查：index_daily 单日上限 10000 → 库里每天正好 10000 行、
+        1756 个指数缺当日行情；index_weekly 上限 1000 同理）"""
+        import pandas as pd
+        if df is None or df.empty or not codes:
+            return df
+        have = set(df['ts_code'].astype(str))
+        missing = [c for c in dict.fromkeys(map(str, codes)) if c not in have]
+        if not missing:
+            return df
+        label = label or f'{api} {day}'
+        Log.logger.info(f"{label}: 按日取 {len(df)} 行撞上限，清单里还有 {len(missing)} 个代码没有当日数据，逐个补")
+        parts, got = [df], 0
+        for i, code in enumerate(missing, 1):
+            d, why = tsSHelper.callApi(pro, api, retries=2, ts_code=code, trade_date=day)
+            if d is None:
+                if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
+                    Log.logger.warning(f"{label}: {str(why).split('。')[0][:80]}，已补 {got}/{len(missing)} 个代码，其余留给下次")
+                    break
+                continue
+            if not d.empty:
+                if 'trade_date' in d.columns and str(d['trade_date'].iloc[0])[:8].replace('-', '') != day:
+                    continue
+                parts.append(d)
+                got += 1
+            if sleep:
+                time.sleep(sleep)
+            if i % 500 == 0:
+                Log.logger.info(f"{label}: 补缺进度 {i}/{len(missing)}")
+        out = pd.concat(parts, ignore_index=True)
+        if 'ts_code' in out.columns and 'trade_date' in out.columns:
+            out = out.drop_duplicates(subset=['ts_code', 'trade_date'], keep='first')
+        Log.logger.info(f"{label}: 补缺后 {len(out)} 行（按日 {len(df)} + 补 {len(out) - len(df)}）")
+        return out
+
+    @staticmethod
+    def getDataWithLastDateCapped(pro, api, table, db, cap, codes=None, codes_sql=None, extra=None, filed='trade_date'):
+        """按日增量 + 撞上限补缺。与 getDataWithLastDate 同语义（从库里最大日起、该日先删、逐日追加），区别是某天取回的
+        行数 ≥ cap（单次上限）时，用清单（codes 或 codes_sql 查出的 ts_code）把缺的代码逐个补齐再写。
+        日/小时配额用完即停（下次续传）。codes_sql 例："SELECT ts_code FROM astock_index_basic"。"""
+        lastdate = tsSHelper.getLastDateAndDelete(table=table, filed=filed, ts_code='', db=db)
+        cur = datetime.datetime.strptime(lastdate, "%Y%m%d")
+        end = datetime.datetime.now()
+        n = 0
+        while cur <= end:
+            day = cur.strftime("%Y%m%d")
+            df, why = tsSHelper.fetchTradeDateData(pro, api, day, **(extra or {}))
+            if df is None:
+                if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
+                    Log.logger.warning(f"{api}: {str(why).split('。')[0][:80]}，{day} 起停止（下次续传）")
+                    break
+                cur += datetime.timedelta(days=1)
+                continue
+            if not df.empty:
+                if len(df) >= cap:
+                    if codes is None and codes_sql:
+                        try:
+                            codes = [r['ts_code'] for r in DB.select_to_list(codes_sql, db)]
+                        except Exception as e:
+                            Log.logger.warning(f"{api}: 取代码清单失败({e})，{day} 只写按日取到的 {len(df)} 行")
+                    if codes:
+                        df = tsSHelper.fetchMissingCodes(pro, api, df, day, codes, label=f"{api} {day}")
+                DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+                n += len(df)
+            cur += datetime.timedelta(days=1)
+            time.sleep(0.12)
+        Log.logger.info(f"{api}: 完成，自 {lastdate} 起写入 {n} 行")
+        return True
 
     @staticmethod
     def replaceTradeDateData(pro, api, table, db, target_date):

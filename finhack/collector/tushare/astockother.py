@@ -40,7 +40,8 @@ class tsAStockOther:
                 try:
                     # 统一使用trade_date参数获取单日数据
                     df = pro.report_rc(trade_date=day)
-                    if not df.empty:
+                    if not df.empty:   # 【2026-12-21 核查 T17】库里 245 万行、3.4 万组重复（同票/同日/同机构/同标题）→ 写前去重
+                        df = df.drop_duplicates(subset=[c for c in ('ts_code', 'report_date', 'org_name', 'report_title') if c in df.columns], keep='last')
                         DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
                     break
                 except Exception as e:

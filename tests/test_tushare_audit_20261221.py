@@ -150,24 +150,25 @@ def test_fx_obasic_uses_small_table_threshold(monkeypatch):
 
 
 # ---------------------------- T12：index_member ----------------------------
-def test_index_member_bounded_retries_and_fields_param(monkeypatch):
+def test_index_member_bounded_retries_and_no_empty_replace(monkeypatch):
+    """持续报错：有界重试后跳过（不再 while True 空转到 12 小时线程上限）；一个行业都没取到时不得拿空 _tmp 替换正式表。"""
     from finhack.collector.tushare import astockindex as I
     calls = []
 
     class Pro:
-        def index_member(self, **kw):
+        def index_member_all(self, **kw):
             calls.append(kw)
             raise Exception('服务器开小差')
     monkeypatch.setattr(I.time, 'sleep', lambda s: None)
-    monkeypatch.setattr(I.DB, 'select_to_df', lambda sql, db: pd.DataFrame({'index_code': ['801010.SI']}))
+    monkeypatch.setattr(H.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(I.DB, 'select_to_df', lambda sql, db: pd.DataFrame({'index_code': ['801010.SI', '801020.SI']}))
     monkeypatch.setattr(I.DB, 'get_adapter', lambda db: None)
     monkeypatch.setattr(I.alert, 'send', lambda *a, **k: None)
     replaced = []
     monkeypatch.setattr(tsSHelper, 'replaceTable', staticmethod(lambda table, db: replaced.append(table) or True))
     assert I.tsAStockIndex.index_member(Pro(), 'default') is False
-    assert len(calls) == 11, '1 次 + 10 次重试后必须结束（原来 while True 无 break，空转到 12 小时线程上限）'
-    assert replaced == []
-    assert 'fields' in calls[0] and 'fileds' not in calls[0]
+    assert len(calls) == 2 * 4, '每个二级行业 1 次 + 3 次重试（callApi 有界）'
+    assert replaced == [], '零行时不得替换正式表'
 
 
 # ---------------------------- T2：index_basic 分批 ----------------------------
@@ -264,3 +265,173 @@ def test_stock_company_fetches_bse(monkeypatch):
     assert B.tsAStockBasic.stock_company(Pro(), 'default') is True
     assert ex == ['SZSE', 'SSE', 'BSE'], '北交所上市公司原来漏抓'
     assert written == [(1, 'replace'), (1, 'append'), (1, 'append')]
+
+
+# ====================== 第二轮（用户裁决：全部按建议来）======================
+def _frame(codes, day, **extra):
+    d = {'ts_code': list(codes), 'trade_date': [day] * len(codes)}
+    d.update({k: [v] * len(codes) for k, v in extra.items()})
+    return pd.DataFrame(d)
+
+
+def test_fetchMissingCodes_fills_only_missing_and_dedupes(monkeypatch):
+    calls = []
+
+    class Pro:
+        def index_daily(self, **kw):
+            calls.append(kw)
+            return _frame([kw['ts_code']], kw['trade_date']) if kw['ts_code'] != 'BAD' else _frame(['OTHER'], kw['trade_date'])
+    base = _frame([f'{i:06d}.SH' for i in range(100)], '20261218')
+    codes = [f'{i:06d}.SH' for i in range(103)]            # 100 已有 + 3 缺
+    monkeypatch.setattr(H.time, 'sleep', lambda s: None)
+    out = tsSHelper.fetchMissingCodes(Pro(), 'index_daily', base, '20261218', codes, label='t', sleep=0)
+    assert [c['ts_code'] for c in calls] == ['000100.SH', '000101.SH', '000102.SH']
+    assert len(out) == 103 and out['ts_code'].is_unique
+
+
+def test_fetchMissingCodes_stops_on_daily_quota(monkeypatch):
+    class Pro:
+        def index_daily(self, **kw):
+            raise Exception(NEW['day'])
+    base = _frame(['a', 'b'], '20261218')
+    out = tsSHelper.fetchMissingCodes(Pro(), 'index_daily', base, '20261218', ['a', 'b', 'c'], label='t', sleep=0)
+    assert len(out) == 2, '配额用完：返回已补的部分（这里一个没补），不抛异常'
+
+
+def test_getDataWithLastDateCapped_fills_when_cap_hit(monkeypatch):
+    today = datetime.datetime.now().strftime('%Y%m%d')
+    monkeypatch.setattr(tsSHelper, 'getLastDateAndDelete', staticmethod(lambda **kw: today))
+    monkeypatch.setattr(tsSHelper, 'fetchTradeDateData', staticmethod(lambda pro, api, day, **extra: (_frame([f'{i:04d}' for i in range(1000)], day), '')))
+    fills, writes = [], []
+    monkeypatch.setattr(tsSHelper, 'fetchMissingCodes', staticmethod(lambda pro, api, df, day, codes, label=None: fills.append((len(df), len(codes))) or df))
+    monkeypatch.setattr(H.DB, 'select_to_list', lambda sql, db: [{'ts_code': f'{i:04d}'} for i in range(1500)])
+    monkeypatch.setattr(H.DB, 'safe_to_sql', lambda df, table, db, **kw: writes.append(len(df)))
+    monkeypatch.setattr(H.time, 'sleep', lambda s: None)
+    assert tsSHelper.getDataWithLastDateCapped(object(), 'index_weekly', 'astock_index_weekly', 'default', cap=1000, codes_sql='SELECT ts_code FROM astock_index_basic') is True
+    assert fills == [(1000, 1500)] and writes == [1000]
+
+
+def test_getDataWithLastDateCapped_passes_extra_and_stops_on_quota(monkeypatch):
+    today = datetime.datetime.now().strftime('%Y%m%d')
+    monkeypatch.setattr(tsSHelper, 'getLastDateAndDelete', staticmethod(lambda **kw: today))
+    seen = []
+    monkeypatch.setattr(tsSHelper, 'fetchTradeDateData', staticmethod(lambda pro, api, day, **extra: (seen.append(extra) or (None, NEW['hour']))))
+    monkeypatch.setattr(H.time, 'sleep', lambda s: pytest.fail('小时配额用完不该继续'))
+    tsSHelper.getDataWithLastDateCapped(object(), 'dc_index', 'astock_market_concept', 'default', cap=5000, extra={'idx_type': '概念板块'})
+    assert seen == [{'idx_type': '概念板块'}]
+
+
+def test_index_daily_fills_when_day_hits_cap(monkeypatch):
+    from finhack.collector.tushare import astockindex as I
+    today = datetime.datetime.now().strftime('%Y%m%d')
+    monkeypatch.setattr(tsSHelper, 'getLastDateAndDelete', staticmethod(lambda *a, **k: today))
+    monkeypatch.setattr(tsSHelper, 'deleteStrictly', staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(I.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(I.DB, 'select_to_list', lambda sql, db: [{'ts_code': f'{i:05d}.SH'} for i in range(10200)])
+    fills, writes = [], []
+    monkeypatch.setattr(tsSHelper, 'fetchMissingCodes', staticmethod(lambda pro, api, df, day, codes, label=None: fills.append((len(df), len(codes))) or df))
+    monkeypatch.setattr(I.DB, 'safe_to_sql', lambda df, table, db, **kw: writes.append(len(df)))
+
+    class Pro:
+        def index_daily(self, **kw):
+            return _frame([f'{i:05d}.SH' for i in range(10000)], kw['trade_date'])
+    I.tsAStockIndex.index_daily(Pro(), 'default')
+    assert fills == [(10000, 10200)] and writes == [10000]
+
+
+def test_index_classify_uses_sw2021_and_allows_shrink(monkeypatch):
+    from finhack.collector.tushare import astockindex as I
+    calls, saved = [], {}
+    monkeypatch.setattr(tsSHelper, 'callApi', staticmethod(lambda pro, api, **kw: (calls.append(kw) or (_frame([kw['level']], '20261218'), ''))))
+    monkeypatch.setattr(I.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(tsSHelper, 'replaceWithData', staticmethod(lambda api, table, db, data, min_records=100, allow_shrink=False: saved.update(data=data, shrink=allow_shrink) or True))
+    assert I.tsAStockIndex.index_classify(object(), 'default') is True
+    assert [(c['level'], c['src']) for c in calls] == [('L1', 'SW2021'), ('L2', 'SW2021'), ('L3', 'SW2021')]
+    assert len(saved['data']) == 3 and saved['shrink'] is True
+
+
+def test_index_member_uses_index_member_all_with_legacy_columns(monkeypatch):
+    from finhack.collector.tushare import astockindex as I
+    calls, written = [], []
+    monkeypatch.setattr(I.DB, 'select_to_df', lambda sql, db: pd.DataFrame({'index_code': ['801011.SI', '801012.SI']}))
+    monkeypatch.setattr(I.DB, 'get_adapter', lambda db: None)
+    monkeypatch.setattr(I.time, 'sleep', lambda s: None)
+
+    def fake(pro, api, **kw):
+        calls.append((api, kw))
+        return pd.DataFrame({'l1_code': ['801010.SI'], 'l1_name': ['农林牧渔'], 'l2_code': [kw['l2_code']], 'l2_name': ['x'],
+                             'l3_code': ['801011.SI'], 'l3_name': ['y'], 'ts_code': ['000001.SZ'], 'name': ['平安银行'],
+                             'in_date': ['20210730'], 'out_date': [None], 'is_new': ['Y']}), ''
+    monkeypatch.setattr(tsSHelper, 'callApi', staticmethod(fake))
+    monkeypatch.setattr(I.DB, 'safe_to_sql', lambda df, table, db, **kw: written.append((table, df)))
+    monkeypatch.setattr(tsSHelper, 'replaceTable', staticmethod(lambda table, db: True))
+    assert I.tsAStockIndex.index_member(object(), 'default') is True
+    assert calls == [('index_member_all', {'l2_code': '801011.SI', 'is_new': 'N'}), ('index_member_all', {'l2_code': '801012.SI', 'is_new': 'N'})]
+    df = written[0][1]
+    assert {'index_code', 'con_code', 'isnew', 'l3_code', 'ts_code', 'in_date'} <= set(df.columns)
+    assert df['index_code'].iloc[0] == '801011.SI' and df['con_code'].iloc[0] == '000001.SZ'
+
+
+def test_concept_first_run_replaces_with_dc_index_snapshot(monkeypatch):
+    from finhack.collector.tushare import astockmarket as MK
+    calls, saved = [], {}
+    monkeypatch.setattr(MK.DB, 'select_to_df', lambda sql, db: pd.DataFrame(columns=['code', 'name', 'src']))   # 老表没有 trade_date
+    monkeypatch.setattr(tsSHelper, 'latestTradeDate', staticmethod(lambda db='default', fallback_days=1: '20261218'))
+    monkeypatch.setattr(tsSHelper, 'callApi', staticmethod(lambda pro, api, **kw: (calls.append((api, kw)) or (_frame([f'DC{i}' for i in range(576)], '20261218'), ''))))
+    monkeypatch.setattr(tsSHelper, 'replaceWithData', staticmethod(lambda api, table, db, data, min_records=100, allow_shrink=False: saved.update(n=len(data), shrink=allow_shrink, table=table) or True))
+    assert MK.tsAStockMarket.concept(object(), 'default') is True
+    assert calls == [('dc_index', {'idx_type': '概念板块', 'trade_date': '20261218'})]
+    assert saved == {'n': 576, 'shrink': True, 'table': 'astock_market_concept'}
+
+
+def test_concept_detail_per_board_for_latest_day(monkeypatch):
+    from finhack.collector.tushare import astockmarket as MK
+    monkeypatch.setattr(tsSHelper, 'latestTradeDate', staticmethod(lambda db='default', fallback_days=1: '20261218'))
+    monkeypatch.setattr(MK.DB, 'table_exists', lambda *a, **k: False)
+    deletes, writes = [], []
+    monkeypatch.setattr(tsSHelper, 'deleteStrictly', staticmethod(lambda *a, **k: deletes.append(a[0]) or True))
+
+    def fake(pro, api, **kw):
+        if api == 'dc_index':
+            return _frame(['DC1', 'DC2'], '20261218'), ''
+        return _frame([f"{kw['ts_code']}_c1", f"{kw['ts_code']}_c2"], '20261218'), ''
+    monkeypatch.setattr(tsSHelper, 'callApi', staticmethod(fake))
+    monkeypatch.setattr(MK.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(MK.DB, 'safe_to_sql', lambda df, table, db, **kw: writes.append((table, len(df))))
+    assert MK.tsAStockMarket.concept_detail(object(), 'default') is True
+    assert deletes == [] and writes == [('astock_market_concept_detail', 2), ('astock_market_concept_detail', 2)]
+
+
+def test_report_rc_dedupes_before_write(monkeypatch):
+    from finhack.collector.tushare import astockother as O
+    today = datetime.datetime.now().strftime('%Y%m%d')
+    monkeypatch.setattr(tsSHelper, 'getLastDateAndDelete', staticmethod(lambda *a, **k: today))
+    monkeypatch.setattr(O.time, 'sleep', lambda s: None)
+
+    class Pro:
+        def report_rc(self, **kw):
+            return pd.DataFrame({'ts_code': ['000001.SZ'] * 3, 'report_date': ['20261218'] * 3, 'org_name': ['A', 'A', 'B'],
+                                 'report_title': ['t1', 't1', 't2'], 'op_rt': [1, 2, 3]})
+    written = []
+    monkeypatch.setattr(O.DB, 'safe_to_sql', lambda df, table, db, **kw: written.append(df))
+    O.tsAStockOther.report_rc(Pro(), 'default')
+    assert len(written) == 1 and len(written[0]) == 2 and list(written[0]['op_rt']) == [2, 3], '同票/同日/同机构/同标题只留最后一条'
+
+
+def test_fund_company_force_allows_shrink(monkeypatch):
+    from finhack.collector.tushare import fund as F
+    seen = []
+    monkeypatch.setattr(tsSHelper, 'getDataAndReplace', staticmethod(lambda pro, api, table, db, **kw: seen.append(kw)))
+    F.tsFund.fund_company(object(), 'default')
+    F.tsFund.fund_company(object(), 'default', force=True)
+    assert seen == [{'allow_shrink': False}, {'allow_shrink': True}]
+
+
+def test_run_no_longer_schedules_index_weekly_and_hk_daily():
+    import inspect
+    import os
+    from finhack.collector.tushare import astockindex as I
+    assert 'getDataWithLastDateCapped' in inspect.getsource(I.tsAStockIndex.__dict__['index_weekly'].func)   # 挂了 tsMonitor，取底层函数
+    run_src = open(os.path.join(os.path.dirname(I.__file__), 'tushare_collector.py'), encoding='utf-8').read()
+    active = [l for l in run_src.splitlines() if "self.mTread(tsAStockIndex, 'index_weekly'" in l or "self.mTread(tsHStock, 'hk_daily'" in l]
+    assert active and all(l.strip().startswith('#') for l in active), 'index_weekly / hk_daily 应已停采（注释掉）'

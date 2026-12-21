@@ -54,8 +54,10 @@ class tsFund:
             return False
     
     @tsMonitor
-    def fund_company(pro,db):
-        tsSHelper.getDataAndReplace(pro,'fund_company','fund_company',db)
+    def fund_company(pro,db,force=False):
+        """公募基金公司（一次给全量，真值 ~215 行）。force=True 跳过「新 < 旧 50%」保护——2026-12-21 核查 T6：
+        库里是 15,279 行错数据（end_date 2065），不 force 永远被保护逻辑拦住；纠正一次后正常增量即可。"""
+        tsSHelper.getDataAndReplace(pro,'fund_company','fund_company',db, allow_shrink=force)
 
     @tsMonitor
     def fund_manager(pro, db):

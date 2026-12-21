@@ -135,6 +135,14 @@ class tsAStockIndex:
                         time.sleep(15); continue
                     Log.logger.error(f"index_daily {day} 重试耗尽, 跳过: {msg}")
                     df = None; break
+            if df is not None and len(df) >= 10000:   # 【2026-12-21 核查 T3】撞单日上限：清单里没有当日数据的指数逐个补
+                try:
+                    _codes = [r['ts_code'] for r in DB.select_to_list("SELECT ts_code FROM astock_index_basic", db)]
+                except Exception as _e:
+                    _codes = []
+                    Log.logger.warning(f"index_daily {day}: 取指数清单失败({_e})，只写按日取到的 {len(df)} 行")
+                if _codes:
+                    df = tsSHelper.fetchMissingCodes(pro, 'index_daily', df, day, _codes, label=f"index_daily {day}")
             if df is not None and not df.empty:
                 df = df.drop_duplicates(subset=['ts_code', 'trade_date'], keep='first')
                 with tsAStockIndex._lock:
@@ -188,7 +196,10 @@ class tsAStockIndex:
 
     @tsMonitor
     def index_weekly(pro,db):
-        tsSHelper.getDataWithLastDate(pro,'index_weekly','astock_index_weekly',db)
+        """指数周线：单次上限 1000 行，按日取不全（库里每周正好 1000 行）→ 按日取 + 缺的指数逐个补。
+        【2026-12-21 核查 T4】生产只用 1d/1m、save 不导出周线，run() 已停采（每天省 ~17 分钟配额）；要采单独调用本函数。"""
+        tsSHelper.getDataWithLastDateCapped(pro, 'index_weekly', 'astock_index_weekly', db, cap=1000,
+                                            codes_sql="SELECT ts_code FROM astock_index_basic")
 
     @tsMonitor
     def index_monthly(pro,db):
@@ -271,7 +282,20 @@ class tsAStockIndex:
     
     @tsMonitor
     def index_classify(pro,db):
-        tsSHelper.getDataAndReplace(pro,'index_classify','astock_index_classify',db)
+        """申万行业分类。原来无参调用拿到的是接口默认的 SW2014 旧版（库里 28+104+227=359 行全是 SW2014）；
+        现按官方现行 SW2021 版分 L1/L2/L3 取（2026-12-21 核查 T20），三级合并后整表替换（新旧版行数不同，允许缩放）。"""
+        api, table = 'index_classify', 'astock_index_classify'
+        import pandas as pd
+        parts = []
+        for lv in ('L1', 'L2', 'L3'):
+            df, why = tsSHelper.callApi(pro, api, level=lv, src='SW2021')
+            if df is None:
+                Log.logger.warning(f"{api}: {lv} 取数失败，本次不替换（{str(why).split('。')[0][:80]}）")
+                return False
+            parts.append(df)
+            time.sleep(0.2)
+        data = pd.concat(parts, ignore_index=True)
+        return bool(tsSHelper.replaceWithData(api, table, db, data, min_records=100, allow_shrink=True))
     
     # @tsMonitor
     # def index_member(pro,db):
@@ -448,41 +472,36 @@ class tsAStockIndex:
             Log.logger.warning(f"删除临时表 {table}_tmp 时出错: {str(e)}")
         # 不需要获取engine对象，直接使用db连接名
         # engine = DB.get_db_engine(db)
-        sql='select * from astock_index_classify'
-        data=DB.select_to_df(sql,db)
+        # 【2026-12-21 核查 T12b】老接口 index_member 换成官方现行的 index_member_all（申万 2021 版，按二级行业一次给全三级，
+        # 2000 行/次；老接口/老分类都是 SW2014 旧版）。字段与老表对齐：index_code=三级代码、con_code=股票、isnew=是否最新。
+        sql = "select index_code from astock_index_classify where level='L2' and src='SW2021'"
+        data = DB.select_to_df(sql, db)
+        l2_list = data['index_code'].to_list()
+        n_rows = 0
+        for l2_code in l2_list:
+            df, why = tsSHelper.callApi(pro, 'index_member_all', l2_code=l2_code, is_new='N')
+            if df is None:
+                if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
+                    Log.logger.warning("astock_index_member:触发最多访问。\n" + str(why))
+                    return
+                Log.logger.warning(f"astock_index_member: {l2_code} 取数失败，跳过: {str(why)[:80]}")
+                continue
+            if not df.empty:
+                df = df.rename({'is_new': 'isnew'}, axis='columns')
+                df['index_code'] = df['l3_code']
+                df['con_code'] = df['ts_code']
+                df = df.drop_duplicates(subset=['l3_code', 'ts_code', 'in_date'], keep='first')
+                DB.safe_to_sql(df, table + "_tmp", db, index=False, if_exists='append', chunksize=5000)
+                n_rows += len(df)
+            time.sleep(0.12)
 
-        index_code_list=data['index_code'].to_list()
-        for index_code in index_code_list:
-            try_times=0
-            while True:
-                try:
-                    df = pro.index_member(index_code=index_code, fields="index_code,index_name,con_code,con_name,in_date,out_date,is_new")   # 原 fileds= 拼错，fields 失效
-                    df = df.rename({'is_new':'isnew'}, axis='columns')
-                    if(not df.empty):
-                        #df.to_sql('astock_index_member_tmp', engine, index=False, if_exists='append', chunksize=5000)
-                        DB.safe_to_sql(df, table+"_tmp", db, index=False, if_exists='append', chunksize=5000)
-                    break
-                except Exception as e:
-                    if tsSHelper.rate_limit_kind(e) in ("day", "hour"):
-                        Log.logger.warning("astock_index_member:触发最多访问。\n"+str(e))   # staticmethod 里没有 self.func 
-                        return
-                    if tsSHelper.rate_limit_kind(e) == "minute":
-                        Log.logger.warning("astock_index_member:触发限流，等待重试。\n"+str(e))
-                        time.sleep(15)
-                        continue
-                    else:
-                        if try_times<10:
-                            try_times=try_times+1;
-                            Log.logger.error("astock_index_member:函数异常，等待重试。\n"+str(e))
-                            time.sleep(15)
-                            continue
-                        else:                        
-                            info = traceback.format_exc()
-                            alert.send('astock_index_member','函数异常',str(info))
-                            Log.logger.error(info)
-                            return False   # 【2026-12-21 核查】原来没有 break/return：持续报错时 while True 空转到 12 小时线程上限
+        if n_rows == 0:   # 一个二级行业都没取到（无权限/全失败）：不能拿空 _tmp 去替换正式表
+            Log.logger.error(f"astock_index_member: {len(l2_list)} 个二级行业一行都没取到，{table} 不替换")
+            return False
         if not tsSHelper.replaceTable(table, db):
             return False
+        Log.logger.info(f"astock_index_member: 完成（{len(l2_list)} 个二级行业 / {n_rows} 行，index_member_all / SW2021）")
+        return True
 
     # @tsMonitor
     # def daily_info(pro,db):
