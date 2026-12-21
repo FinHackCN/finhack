@@ -89,10 +89,20 @@ def _ensure_mysql_database(conn: str = _CONN, log=print) -> str:
         return f'自动建库失败：{str(e)[:160]}（手动：在 MySQL 里执行 CREATE DATABASE，再导入 database/finhack_structure.sql）'
 
 
+def _unreachable_reason() -> str:
+    """dbMonitor 咽掉的最近一次异常 → 一句原因（没有就写「不可达」）。"""
+    from finhack.library.monitor import last_db_error
+    e = last_db_error()
+    return (str(e)[:200] if e else '不可达（连接被拒 / 超时 / 认证失败）')
+
+
 def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
     """把 `database/finhack_structure.sql` 里缺失的表建出来。返回 {'created': [...], 'missing_before': [...]}。
 
     only：只管这些表（如 ['factors_analysis']）。同一 (conn, only) 进程内只做一次；MySQL 不可达时返回 {'error': …}。
+    【2026-12-22 文档走查】DB 层的方法失败时不抛异常（dbMonitor 咽掉后返回空结果 / None），所以这里不看异常、看结果：
+    探测 `SELECT 1` 要真的拿到一行；每条建表语句执行后要真的查到表——查不到就说「自动建表失败」并带上原因。
+    修前：全新环境里连不上库，照样逐表打印「已自动建好」6 次。
     """
     only = tuple(sorted(only)) if only else ()
     key = (conn, only)
@@ -111,26 +121,35 @@ def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
         _why = _ensure_mysql_database(conn, log=log)            # 【v19】库不存在（1049）先建库；建不了不阻断
         if _why:
             log(f"【finhack】{_why}")
+        # 探测：真库失败时 dbMonitor 不抛异常、只返回空结果（所以要看返回值）；也兼容会抛异常的适配器 / 测试桩
         try:
-            DB.select_to_df('SELECT 1', conn)                   # 不可达时 DB 层已经打过「怎么办」，这里不再逐表撞 6 次
-        except Exception:
-            return {'created': [], 'missing_before': [], 'error': f'MySQL 连接 {conn} 不可达'}   # 不记 _DONE：连接恢复后下次再试
-        created, missing = [], []
+            probe = DB.select_to_df('SELECT 1', conn)
+        except Exception as e:
+            return {'created': [], 'missing_before': [], 'error': f'MySQL 连接 {conn} 不可达：{str(e)[:160]}'}
+        if probe is None or getattr(probe, 'empty', True):
+            # 不记 _DONE：连接恢复后下次再试
+            return {'created': [], 'missing_before': [], 'error': f'MySQL 连接 {conn} 不可达：{_unreachable_reason()}'}
+        created, missing, failed = [], [], []
         for table, stmt in stmts:
             if only and table not in only:
                 continue
-            try:
-                if _table_exists(table, conn):
-                    continue
-            except Exception:
-                pass
+            if _table_exists(table, conn):
+                continue
             missing.append(table)
             try:
                 DB.exec(stmt, conn)
-                created.append(table)
-                log(f"【finhack】框架库缺表 {table}：已按 database/finhack_structure.sql 自动建好")
             except Exception as e:
+                failed.append(table)
                 log(f"【finhack】框架库缺表 {table}，自动建表失败：{str(e)[:160]}"
                     f"（手动：mysql -u root -p <库> < {path}）")
-        _DONE[key] = True
-        return {'created': created, 'missing_before': missing}
+                continue
+            if _table_exists(table, conn):                      # 以「查得到表」为准，不以「exec 没抛异常」为准
+                created.append(table)
+                log(f"【finhack】框架库缺表 {table}：已按 database/finhack_structure.sql 自动建好")
+            else:
+                failed.append(table)
+                log(f"【finhack】框架库缺表 {table}，自动建表失败：{_unreachable_reason()}"
+                    f"（手动：mysql -u root -p <库> < {path}）")
+        if not failed:
+            _DONE[key] = True
+        return {'created': created, 'missing_before': missing, 'failed': failed}

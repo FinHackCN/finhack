@@ -44,8 +44,11 @@ def _warm(dc, adj='none'):
 
 
 def _reloads(fake, code):
-    """data_interface 上「按当日窗口重载 code」的调用次数。"""
-    return [c for c in fake.calls if c['codes'] == [code] and str(c['start']).startswith('2024-01-16')]
+    """data_interface 上「为 code 补 01-16 这一天」的调用次数。
+    【2026-12-22 B5】补齐可能来自两条路径：撮合快照的单日窗口自愈（B01b，start=01-16），或 get_klines 窗口取数
+    时的逐标的补齐（B5，整月窗口）——两者都算，且都只应发生一次。"""
+    return [c for c in fake.calls if c['codes'] == [code]
+            and str(c['start']) <= '2024-01-16' and str(c['end']) >= '2024-01-16']
 
 
 def _quotes(dc, codes, adj='none'):

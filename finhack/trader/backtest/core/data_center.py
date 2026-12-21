@@ -2313,6 +2313,98 @@ class DataCenter:
             logger.debug(f"[快照自愈] 逐标的当日bar自愈跳过（不影响撮合）: {e}")
             return klines_df, klines_df.index.get_level_values('time')
 
+    def _heal_stale_code_rows(self, month_df: pd.DataFrame, codes: List[str], market: str, freq: str,
+                              adj_type: str, cache_key: str, cached_df: pd.DataFrame,
+                              query_end, fields: List[str]) -> pd.DataFrame:
+        """日线月缓存的逐标的新鲜度自愈（B5，2026-12-22 文档走查）。
+
+        month_df 是本次请求在最后一个月命中的行。逐个标的比「它的最后一行日期」与整月缓存里
+        不晚于 query_end 的最新日期：落后的（它的行停在旧日期）按整月窗口直连数据接口重载，
+        并入月缓存与本次返回。按 (cache_key, 标的, 参照日, 口径) 去抖：停牌 / 已退市的标的重载后
+        没有新行，同一参照日不再重载。参照日只保留最近 5 个（去抖表不无限增长）。
+
+        任何异常都原样返回（不影响取数）；行情文件读不出来（UserFacingError）照常上抛。
+        """
+        try:
+            t_all = cached_df.index.get_level_values('time')
+            visible = cached_df[t_all <= pd.Timestamp(query_end)]
+            if visible.empty:
+                return month_df
+            ref_ts = visible.index.get_level_values('time').max()
+            # 参照日是回测当日、而当日 bar 按收盘守卫还不可见（盘前 / 盘中）：别的标的之所以有当日行，是别的路径
+            # 按整日加载写回的；这时不把它当「可见的最新日期」去补别人——用当日之前的最新日期做参照，
+            # 避免开盘前无谓重载（与撮合快照自愈的可见性预检同一把尺子）。
+            _bt = self._get_backtest_time()
+            if _bt is not None and ref_ts.date() == _bt.date() and not self._bar_of_date_may_be_visible(ref_ts.date(), _bt):
+                _vt = visible.index.get_level_values('time')
+                earlier = visible[_vt.date < ref_ts.date()] if hasattr(_vt, 'date') else visible[pd.Series(_vt).dt.date.values < ref_ts.date()]
+                if earlier.empty:
+                    return month_df
+                ref_ts = earlier.index.get_level_values('time').max()
+            ref_date, ref_s = ref_ts.date(), str(ref_ts.date())
+            t_level = month_df.index.get_level_values('time')
+            c_level = month_df.index.get_level_values('code').astype(str)
+            last_by_code = pd.Series(t_level, index=c_level).groupby(level=0).max()
+            stale = []
+            for c in dict.fromkeys(str(x) for x in codes):
+                if c in last_by_code.index and last_by_code[c].date() < ref_date:
+                    stale.append(c)
+            if not stale:
+                return month_df
+
+            adj = self._normalize_adj_type(adj_type)
+            if not hasattr(self, '_stale_row_checked'):
+                self._stale_row_checked = {}
+            checked = self._stale_row_checked.setdefault(ref_s, set())
+            if len(self._stale_row_checked) > 5:
+                for k in sorted(self._stale_row_checked)[:-5]:
+                    self._stale_row_checked.pop(k, None)
+            with self._kline_cache_lock:
+                todo = [c for c in stale if (cache_key, c, adj) not in checked]
+                checked.update((cache_key, c, adj) for c in todo)
+            if not todo:
+                return month_df
+
+            month_start = ref_ts.replace(day=1, hour=0, minute=0, second=0)
+            load_end = (pd.Timestamp(query_end).normalize() + pd.Timedelta(days=1)
+                        - pd.Timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+            want = list(dict.fromkeys(list(fields or []) + ['open', 'high', 'low', 'close', 'volume', 'amount']))
+            qc = todo if market != 'cn_future' else [_normalize_future_code(c) for c in todo]
+            try:
+                fresh = self.data_interface.get_klines(
+                    codes=qc, market=market, freq=freq,
+                    start_date=month_start.strftime('%Y-%m-%d %H:%M:%S'), end_date=load_end,
+                    fields=want, adj_type=adj_type, use_cache=True)
+            except UserFacingError:
+                raise
+            except Exception as e:
+                logger.debug(f"[逐标的自愈] 重载失败（沿用缓存快照）: {e}")
+                return month_df
+            if fresh is None or not isinstance(fresh, pd.DataFrame) or fresh.empty:
+                return month_df
+            if not hasattr(fresh.index, 'names') or 'time' not in (getattr(fresh.index, 'names') or []):
+                if {'time', 'code'} <= set(fresh.columns):
+                    fresh = fresh.set_index(['time', 'code'])
+                else:
+                    return month_df
+            fresh = fresh[~fresh.index.duplicated(keep='last')]
+            self._write_back_to_cache(fresh, market, freq, requested_codes=None, adj_type=adj_type,
+                                      create_if_missing=False)
+            cols = [c for c in month_df.columns if c in fresh.columns]
+            stopped = {c: str(last_by_code[c].date()) for c in todo}
+            logger.info(f"[逐标的自愈] {cache_key}：{len(todo)} 只标的的日线行停在旧日期"
+                        f"（如 {todo[0]} 停在 {stopped[todo[0]]}，缓存里最新可见 {ref_s}），已直连补齐 {len(fresh)} 行")
+            if not cols:
+                return month_df
+            merged = pd.concat([month_df, fresh[cols]])
+            merged = merged[~merged.index.duplicated(keep='last')].sort_index()
+            return merged
+        except UserFacingError:
+            raise
+        except Exception as e:
+            logger.debug(f"[逐标的自愈] 跳过（沿用缓存快照）: {e}")
+            return month_df
+
     def _get_quotes_from_cache(self, codes: Union[str, List[str]], market: str,
                                 freq: str, time: datetime, fields: List[str],
                                 adj_type: str) -> Optional[pd.DataFrame]:
@@ -2723,6 +2815,15 @@ class DataCenter:
                 month_df = month_df.set_index(['time', 'code'])
             else:
                 month_df = month_df[month_df.index.get_level_values('code').isin(codes)]
+
+            # 【2026-12-22 文档走查 B5】日线：逐标的的新鲜度。上面的滞后检查按「整月最大时间」判定——
+            # 只要有一只标的的行到了最新可见日，整月就算新鲜，其余标的的行可以停在很多天以前
+            # （谁触发重载谁的行才更新）。实测 ma_cross 回测：601727.SH 在 09-30 取「前收盘」拿到 09-05 的、
+            # 600895.SH 在 09-23 拿到 09-10 的——涨跌停价算错，真实可成交的订单被拒；策略按窗口取数读到的一样是旧行。
+            # 这里只对请求窗口的最后一个月做：请求标的的最后一行早于缓存里可见的最新日期 → 直连补齐。
+            if freq.endswith('d') and month_end_dt >= end_time and not month_df.empty:
+                month_df = self._heal_stale_code_rows(month_df, codes, market, freq, adj_type,
+                                                      cache_key, cached_df, query_end, fields)
 
             if not month_df.empty:
                 all_data.append(month_df)

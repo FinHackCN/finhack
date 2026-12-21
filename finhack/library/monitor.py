@@ -33,6 +33,25 @@ def clear_db_error():
     """一次可能吞异常的数据库调用开始前清掉上一条的记录（dbMonitor 自己会清；适配器内部吞异常的路径要显式清）。"""
     _last_error.value = None
 
+
+# 【2026-12-22 文档走查】「环境缺东西」这类确定性错误：重试没有用、每条 SQL 都会再撞一次，原来每次都打整段 traceback
+# （全新环境里一次 trainer run 刷了 78 段、两千多行），而且 downstream 拿到的 last_db_error() 是英文原文，没法照着做。
+# 这里认出已知的几种，写清「缺什么、怎么办」，每个方法只提示一次；其余错误的行为不变。
+_ENV_HINTS = (
+    ("'cryptography' package is required",
+     "缺 cryptography 包：PyMySQL 连 MySQL 8 的默认认证（caching_sha2_password）需要它。"
+     "在 finhack 所在的环境里执行 pip install cryptography（2026-12-22 起锁文件已含；装的是更早的 requirements 就重跑一次 pip install -e .）"),
+)
+_env_hinted = set()
+
+
+def env_hint(error_msg: str):
+    """已知的环境问题 → 一句「缺什么、怎么办」；不是则返回 None。"""
+    for key, hint in _ENV_HINTS:
+        if key in error_msg:
+            return hint
+    return None
+
 class tsMonitor:
     """
     Tushare API调用监视器
@@ -139,6 +158,27 @@ class dbMonitor:
                         Log.logger.info(f"{func_name}: {str(e)}")
                         _last_error.value = e
                         return False
+
+                    # 环境缺东西（如 cryptography）：重试没有用——一句「缺什么、怎么办」，每个方法只提示一次，不打 traceback
+                    hint = env_hint(str(e))
+                    if hint:
+                        err = RuntimeError(f"{hint}（原始错误：{str(e)[:160]}）")
+                        _last_error.value = err
+                        if func_name == 'get_connection':
+                            raise err from e          # 让外层方法也走到这里，按同一个原因收尾
+                        if (func_name, hint) not in _env_hinted:
+                            _env_hinted.add((func_name, hint))
+                            Log.logger.error(f"{func_name}: 数据库操作没有执行——{hint}")
+                        if func_name.startswith('select'):
+                            if func_name == 'select_to_df':
+                                import pandas as pd
+                                return pd.DataFrame()
+                            elif func_name == 'select_one':
+                                return None
+                            return []
+                        if func_name in ['to_sql', 'safe_to_sql']:
+                            return 0
+                        return None
                     
                     # 数据库锁定或连接错误需要重试
                     retry_needed = (

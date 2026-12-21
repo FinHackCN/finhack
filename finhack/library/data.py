@@ -549,26 +549,33 @@ class DataInterface:
             logger.warning(f"预加载复权因子数据失败: {e}")
     
     def _start_cache_cleanup(self):
-        """启动缓存清理任务"""
+        """启动缓存清理任务（每个项目实例一个守护线程，按 cleanup_interval 清过期缓存）。
+
+        【2026-12-22 文档走查】等待改用 Event.wait，两点：
+        ① shutdown() 时能真正停下——原来是 `while True` 的守护线程，接口关了它还在跑，每个项目实例留一个；
+        ② 不受 `time.sleep` 被替换的影响——有的测试会把 time.sleep 整体换成空函数（tests/test_v19_data_safety.py
+          的采集器用例），存活的清理线程就变成忙等：全量测试跑到那里时进程里有二十几个这样的线程，
+          主线程十分钟才走完一段本来 0.2 秒的代码。Event.wait 不走 time.sleep。
+        """
+        self._cleanup_stop = threading.Event()
+
         def cleanup_task():
-            while True:
+            while not self._cleanup_stop.wait(self.cache_config['cleanup_interval']):
                 try:
-                    time.sleep(self.cache_config['cleanup_interval'])
-                    
                     total_cleaned = 0
                     total_cleaned += self.kline_cache.cleanup_expired()
                     total_cleaned += self.factor_cache.cleanup_expired()
                     total_cleaned += self.reference_cache.cleanup_expired()
                     total_cleaned += self.calendar_cache.cleanup_expired()
                     total_cleaned += self.metadata_cache.cleanup_expired()
-                    
+
                     if total_cleaned > 0:
                         logger.debug(f"清理过期缓存条目: {total_cleaned}")
-                        
+
                 except Exception as e:
                     logger.error(f"缓存清理任务异常: {e}")
-        
-        cleanup_thread = threading.Thread(target=cleanup_task, daemon=True)
+
+        cleanup_thread = threading.Thread(target=cleanup_task, daemon=True, name='finhack-cache-cleanup')
         cleanup_thread.start()
     
     def _generate_cache_key(self, *args) -> str:
@@ -3246,7 +3253,9 @@ class DataInterface:
         }
     
     def shutdown(self):
-        """关闭数据接口"""
+        """关闭数据接口（缓存清理线程一并停下）"""
+        if getattr(self, '_cleanup_stop', None) is not None:
+            self._cleanup_stop.set()
         self.thread_pool.shutdown(wait=True)
         self.clear_cache()
         logger.info("数据接口已关闭")

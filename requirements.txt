@@ -43,6 +43,8 @@ cloudpickle==3.1.1
     #   dask
 contourpy==1.3.1
     # via matplotlib
+cryptography==46.0.3
+    # via -r requirements.in
 cycler==0.12.1
     # via matplotlib
 dask==2025.2.0
@@ -108,7 +110,8 @@ lxml==6.1.0
     # via tushare
 # 【2026-12-09】补声明：trainer/lightgbm 是核心训练路径的顶层 import，此前未声明（全新环境装完即缺）。
 # 版本对齐生产环境。mysql-connector / mysql-connector-python / mysql-connector-repackaged 三个包
-# 全仓无任何 import（MySQL 访问只用 pymysql），已从依赖中移除。
+# 全仓无任何 import（MySQL 访问只用 pymysql），已从依赖中移除。PyMySQL 连 MySQL 8 的默认认证还需要 cryptography
+# （2026-12-22 补进：此前靠别的包顺带装上，全新环境里没有，入库全部失败），锁在与生产一致的 46.0.3。
 lightgbm==4.6.0
     # via -r requirements.in
 markupsafe==3.0.2

@@ -175,6 +175,42 @@ class Trainer:
                                         vector_list=vector_list, start_date=start_date, end_date=pred_date)
         if df is None or df.empty:
             return None, None, None, None, pd.DataFrame(), data_path
+        # 【2026-12-22 文档走查 B6】特征因子不存在 / 训练段整行没有值：原来照样训练——10 个特征一个都不存在时
+        # 也「成功」产出一个常数模型（IC=0.0000、0 个交易日）并入库，只有一条预测段的 WARNING。
+        # 这是「缺前置数据」，按退出码表应是 4：说清缺哪些、怎么补。
+        from finhack.library.user_error import UserFacingError
+        feats = [c for c in dict.fromkeys(list(matrix_list) + list(vector_list))
+                 if c not in ('open', 'close', 'high', 'low')]
+        if feats:
+            missing_cols = [c for c in feats if c not in df.columns]
+            if missing_cols:
+                more = f' 等 {len(missing_cols)} 个' if len(missing_cols) > 8 else ''
+                raise UserFacingError(
+                    f'特征因子在因子库里不存在：{", ".join(missing_cols[:8])}{more}（{market}/{freq}，{start_date}～{pred_date}）。'
+                    f'先计算这些因子：finhack factor run market={market} freq={freq} task_list=<清单名>（因子名要和清单里的一致）；'
+                    f'已有哪些因子用 finhack factor list market={market} 看')
+            try:
+                _t = df.index.get_level_values('time')
+                seg = df[(_t >= pd.to_datetime(start_date)) & (_t < pd.to_datetime(end_date))]
+                if not seg.empty:
+                    _barren = float(seg[feats].isna().all(axis=1).mean())
+                    if _barren > 0.5:
+                        # loadFactors 对不存在的因子会补一列全 NaN：整列一个值都没有的，点名说「因子库里没有它」
+                        dead = [c for c in feats if float(df[c].isna().mean()) >= 0.999]
+                        if dead:
+                            more = f' 等 {len(dead)} 个' if len(dead) > 8 else ''
+                            what = (f'{", ".join(dead[:8])}{more} 在因子库里没有任何值（因子名不对，或还没算）')
+                        else:
+                            what = (f'训练区间 {start_date}～{end_date} 内 {_barren:.0%} 的行特征整行没有值'
+                                    f'（因子在因子库里，但这段没算出来，或日期落在因子覆盖范围之外）')
+                        raise UserFacingError(
+                            f'{what}。先计算 / 补算：finhack factor run market={market} freq={freq} '
+                            f'task_list=<清单名> start_date={start_date} end_date={end_date}（因子名要和清单里的一致）；'
+                            f'已有哪些因子用 finhack factor list market={market} 看')
+            except UserFacingError:
+                raise
+            except Exception as _e:                                   # 统计失败不影响训练
+                Log.logger.debug(f'训练段特征缺失率统计失败: {_e}')
         # 【走查 B15】预测段原始特征大面缺失 → ffill 会产生「冻结预测」，先告警（不改变数据，只让人知道）
         try:
             barren = self.pred_segment_barren_ratio(df, matrix_list + vector_list, end_date)

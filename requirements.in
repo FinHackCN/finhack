@@ -11,13 +11,16 @@ Requests
 SQLAlchemy
 alphalens_reloaded
 cloudpickle
+# 【2026-12-22】PyMySQL 连 MySQL 8 的默认认证（caching_sha2_password / sha256_password）需要 cryptography。
+# 生产环境是别的包顺带装上的，全新环境里没有它：训练 / 回测 / 因子分析的记录全部入不了库（刷几十段 traceback）。
+cryptography
 dask
 empyrical_reloaded
 filelock
 gplearn
 grpcio
 loguru
-# trainer/lightgbm 的顶层 import（核心训练路径）；MySQL 访问只用 PyMySQL，
+# trainer/lightgbm 的顶层 import（核心训练路径）；MySQL 访问只用 PyMySQL（它连 MySQL 8 的默认认证还需要 cryptography，见上面），
 # mysql-connector / mysql-connector-python / mysql_connector_repackaged 全仓无人 import，已移除
 lightgbm
 matplotlib

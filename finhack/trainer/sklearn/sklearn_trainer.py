@@ -198,12 +198,25 @@ class SklearnTrainer(Trainer):
         except Exception as ex:
             db_ok = False
             print("auto_train 入库降级（run 标 degraded）: " + str(ex))
+        # 【2026-12-22 文档走查】DB 层失败时不抛异常（dbMonitor 咽掉后返回 None）：以「查得到这一行」为准（与 lgb 版同口径）
+        db_why = ''
+        if db_ok:
+            from finhack.library.monitor import last_db_error
+            row = DB.select_to_df("SELECT hash FROM auto_train WHERE hash='%s'" % md5, 'finhack')
+            if row is None or row.empty:
+                db_ok = False
+                e = last_db_error()
+                db_why = str(e)[:200] if e else 'auto_train 里查不到这一行'
+                print("auto_train 入库失败（run 标 degraded）：" + db_why)
         recorder.sync_model_row(md5, run_id=run_id, config=run_cfg, code_ver=recorder.code_version())
-        self.score(md5, market, freq, algorithm)
+        self.score(md5, market, freq, algorithm, shift=shift, end_date=end_date)
         recorder.finish_run(run_id, status='ok' if db_ok else 'degraded')
         out = {'model_id': md5, 'cached': False, 'run_id': run_id}
         if not db_ok:
-            out['warning'] = 'auto_train 入库失败：模型文件已保存，但模型注册表无此记录（daily/回测按 hash 找不到）'
+            out['warning'] = ('模型与预测已生成，但训练记录没有写进 MySQL（%s）：dashboard 的模型管理页看不到这次训练，'
+                              '按 model_id 找模型记录的回测 / 日更也会找不到；修好数据库后同参数重跑并加 replace=true 即可补上记录'
+                              % (db_why or '见上面的报错'))
+            print('【finhack】' + out['warning'])
         return out
 
     def train(self, x_train, y_train, x_valid, y_valid, data_path=DATA_DIR, md5='test',
@@ -258,8 +271,9 @@ class SklearnTrainer(Trainer):
             warn_empty_pred(market, freq, '预测段的预测值全部为空')
         return meta
 
-    def score(self, md5='test', market='cn_stock', freq='1d', algorithm='ridge'):
-        """score = pred 与未来 shift 日收益的日均横截面 spearman IC（与 lgb 版同语义）。"""
+    def score(self, md5='test', market='cn_stock', freq='1d', algorithm='ridge', shift=None, end_date=None):
+        """score = pred 与未来 shift 日收益的日均横截面 spearman IC（与 lgb 版同语义）。
+        shift / end_date：库里没有这个模型时（入库失败）用本次训练的参数照样评分（与 lgb 版同口径）。"""
         pred_file = DATA_DIR + f'/preds/ml_{algorithm}_' + md5 + '_pred.pkl'
         # 【2026-12 审查修复】md5 拼 SQL 前过白名单；非法 id 打印后返回 False，不抛
         from finhack.trainer.recorder import assert_model_id
@@ -274,9 +288,12 @@ class SklearnTrainer(Trainer):
         df_preded = pd.read_pickle(pred_file).set_index(['time', 'code'])
         model = DB.select_to_df('select * from auto_train where hash="' + md5 + '"', 'finhack')
         if model is None or model.empty:
-            return False
-        shift = int(model.iloc[0]['shift'])
-        end_date = str(model.iloc[0]['end_date'] or '')
+            if shift is None or end_date is None:
+                return False
+            print(f"score: auto_train 里没有 {md5}（训练记录未入库？）——按本次训练的 shift={shift} / end_date={end_date} 评分")
+        else:
+            shift = int(model.iloc[0]['shift'])
+            end_date = str(model.iloc[0]['end_date'] or '')
         s_date = end_date if len(end_date) == 8 else '20200101'
         e_year = int(s_date[:4]) + 3
         e_date = str(e_year) + s_date[4:]

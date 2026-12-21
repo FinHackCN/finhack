@@ -11,6 +11,32 @@
 
 ---
 
+## cleanroom-walkthrough — 2026-12-22（全新环境按快速开始走一遍暴露的六个问题；快照于 `versions/cleanroom-walkthrough-20261222/`）
+
+**改了什么:** ① `requirements.in/.txt` 补 `cryptography`（钉 46.0.3，与生产一致），`finhack/library/monitor.py` 认出「环境缺东西」的
+数据库错误并只说一句「缺什么、怎么办」；② `finhack/library/schema.py` 的框架表自动补建以「`SELECT 1` 真的拿到一行、建表后真的
+查得到表」为准；③ `lightgbm_trainer.py` / `sklearn_trainer.py` 入库后回查 `auto_train`，失败时 run 标 degraded 并输出中文说明，
+`score()` 在库里没有记录时按本次训练的参数照样评分；④ `finhack/trader/backtest/core/data_center.py` 的日线月缓存加逐标的新鲜度
+自愈：请求标的的行停在旧日期时直连补齐（按缓存键 × 标的 × 参照日 × 口径去抖）；⑤ `finhack/trainer/trainer.py` 的
+`getTrainData` 在装配数据前校验特征因子：因子里没有这些列、或训练区间内整行缺失超过一半 → `UserFacingError`（退出码 4）；⑥ `finhack/library/data.py` 的缓存清理线程等待改用
+`threading.Event.wait`，`shutdown()` 时停下。
+
+**为什么:** 干净 venv + 新 HOME + `git archive` 检出（Python 3.11 / 3.12 / 3.13）按 README / 快速开始原样走：`trainer run` 刷 78 段
+`RuntimeError: 'cryptography' package is required…`、训练记录入不了库；紧接着打印「自动建库失败」却对 6 张表逐个说「已自动建好」；
+命令仍 rc=0、没有一句「记录没进库」，IC 评分也跟着没了。三处的根因相同——`@dbMonitor` 把异常咽成空结果，`try/except DB.exec`
+永远不触发。回测数字与文档对不上（ma_cross 80.78% → 54.98%）则定位到两件事：`c2afdc8` 把 A 股涨跌停价的取整改成四舍五入
+（正确的修复，文档数字按修复后重生成）；以及涨跌停校验取「前收盘」走 `get_klines`，月缓存的新鲜度按整月最大时间判定，
+601727.SH 在 09-30 拿到 09-05 的收盘、600895.SH 在 09-23 拿到 09-10 的——涨停价算错，真实可成交的订单被拒
+（B01b 当年只修了撮合快照的当日 bar，没修这条窗口取数的路径）。⑤则是在验证脚本把 trainer 排在 factor run 之前时
+撞出来的：10 个特征一个都不存在，训练照样「成功」。⑥则是修完前五项跑分支全量时撞出来的：卡在
+`test_v19_data_safety.py` 的采集器用例十分钟——那个用例把 time.sleep 换成空函数，存活的清理线程忙等把主线程饿死；
+未修的 main 上同样卡（是既有问题，不是前五项引入的）。
+
+**判定规则:** `tests/test_cleanroom_walkthrough_20261222.py` 19 例全绿（同一文件放到未修的 main d5a208b 上 15 红）；
+干净 venv 按新锁文件重装后 `trainer run` 0 traceback、`auto_train` 有记录、IC 评分打印；特征因子没算时 `trainer run` 退出码 4；ma_cross 回测里不再出现
+「委托价 X 超过涨停价 Y」且 X 其实低于真实涨停价的误拒。回测结果会随 ④ 再次变化（补齐了此前读不到的行），文档数字以修复后为准。
+效果不好按回滚流程恢复（快照目录里各 `.before` 还原 + `pip install -e .` + 重启 dashboard）。
+
 ## wiki-sync-action — 2026-12-21（wiki 改为推送后自动同步；纯新增，不改运行行为，无快照——回滚 = 删三个新文件并还原文档规范页）
 
 **改了什么:** 新增 `script/wiki_sync.py`（仓库 `docs/` → GitHub wiki：页名 = 文件名、图片指向 main 的 `docs/assets/`、相对链接换成
