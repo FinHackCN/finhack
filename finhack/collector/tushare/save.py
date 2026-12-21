@@ -55,7 +55,9 @@ class TushareSaver:
             'futures_trade_cal': [
                 {'output_path': 'market/reference/cn_future/cn_future_calendar.csv'}
             ],
-            'hk_tradecal': [
+            # 【2026-12-21 提前跑 update_all 时发现】原来键写成 'hk_tradecal'，但采集器 hstock.hk_tradecal 实际写的是
+            # 'hstock_tradecal' → 每晚「表 hk_tradecal 不存在，跳过」，hk_stock_calendar.csv 停在 2026-07-30。
+            'hstock_tradecal': [
                 {'output_path': 'market/reference/hk_stock/hk_stock_calendar.csv', 'add_exchange': 'hk'}
             ]
         }
@@ -343,6 +345,90 @@ class TushareSaver:
         Log.logger.info(f"表 {table_name} 导出前去重：{n0} → {len(out)} 行（去掉 {n0 - len(out)} 行完全重复的）")
         return out
 
+    @staticmethod
+    def _dedup_calendar(df, table_name):
+        """日历表导出前按 cal_date 收敛成一日期一行。
+
+        【2026-12-21】生产 hstock_tradecal 在 2020-07-11~2026-10-01 每日约 4900 行重复（12-13 前「删除失败照常追加」
+        老 bug 的产物；键名对上后 SELECT * 直出会写出 979 万行 csv）。规则：同一 cal_date 内 is_open / pretrade_date
+        各取众数，且众数占比必须 > 50%；没有多数（生产有 3 个日期 is_open 两派平票）就不替用户赌——丢掉该日并 warning。
+        干净表（一日期一行）原样返回。"""
+        if df.empty or 'cal_date' not in df.columns or df['cal_date'].is_unique:
+            return df
+        def _mode(s):
+            """返回 (众数, 占比)；无多数（占比 ≤ 50%）时众数为 None。"""
+            vc = s.astype(str).value_counts()
+            top, share = vc.index[0], vc.iloc[0] / len(s)
+            return (top if share > 0.5 else None), share
+        keep, dropped = [], []
+        for day, g in df.groupby('cal_date', sort=True):
+            row = g.iloc[0].to_dict()          # 其余列取首行（生产表只有三列，is_open/pretrade_date 之外无歧义列）
+            bad = []
+            for col in ('is_open', 'pretrade_date'):
+                if col not in g.columns:
+                    continue
+                vals = g[col].astype(str)
+                if vals.nunique() == 1:
+                    row[col] = vals.iloc[0]
+                    continue
+                val, share = _mode(vals)
+                if val is None:
+                    bad.append(f'{col} 众数占比 {share:.0%}')
+                else:
+                    row[col] = g.loc[vals == val, col].iloc[0]
+            if bad:
+                dropped.append((day, '、'.join(bad)))
+            else:
+                keep.append(row)
+        for day, why in dropped:
+            Log.logger.warning(f"表 {table_name} 日历 {day} 同日取值打架且无多数（{why}），该日不导出——请在库里核对")
+        out = pd.DataFrame(keep, columns=df.columns)
+        Log.logger.info(f"表 {table_name} 日历导出前收敛：{len(df)} 行 → {len(out)} 行（{df['cal_date'].nunique()} 个日期，丢弃 {len(dropped)} 个）")
+        return out
+
+    @staticmethod
+    def _merge_calendar_with_existing(new_df, output_file, table_name):
+        """与磁盘上已有的日历 csv 按 cal_date 合并：本次数据优先，保留 csv 里本次没有的日期。
+
+        存量文件读不出来 → 不合并、原样返回 new_df（照旧覆盖），并 warning。
+        存量缺列（生产旧文件只有 cal_date/is_open 两列，契约 CALENDAR_COLUMNS 是四列）：只要 cal_date 还在，
+        缺的列用空值补齐后合并（exchange 由调用方 add_exchange 统一补过；pretrade_date 旧段无从得知，留空），
+        不能因为老文件瘦就把 2010~2020-07 这段历史丢掉——回测引擎 get_trading_calendar 只用 cal_date/is_open。
+        存量有本次没有的列（口径变了）→ 不合并、覆盖，并 warning。
+        合并结果按 cal_date 升序；比本次最大日期更晚的旧行也保留（日历通常含未来日期，本次取数偶发截短时不应丢）。"""
+        try:
+            old = pd.read_csv(output_file, dtype=str)
+        except Exception as e:
+            Log.logger.warning(f"表 {table_name}：存量日历 {output_file} 读取失败（{str(e)[:60]}），按本次数据覆盖")
+            return new_df
+        new_cols, old_cols = set(new_df.columns), set(old.columns)
+        if 'cal_date' not in old_cols or not new_cols:
+            Log.logger.warning(f"表 {table_name}：存量日历缺 cal_date 列（{sorted(old_cols)}），按本次数据覆盖")
+            return new_df
+        extra = old_cols - new_cols
+        if extra:
+            Log.logger.warning(f"表 {table_name}：存量日历多出本次没有的列 {sorted(extra)}（口径变了），按本次数据覆盖")
+            return new_df
+        missing = new_cols - old_cols
+        if missing:
+            Log.logger.info(f"表 {table_name}：存量日历缺列 {sorted(missing)}，旧段补齐后合并（exchange 用本次的交易所，其余留空）")
+            for c in missing:
+                old[c] = new_df[c].iloc[0] if c == 'exchange' and c in new_df.columns and new_df[c].nunique() == 1 else pd.NA
+        new_str = new_df.astype(str)
+        old = old[new_str.columns.tolist()].copy()
+        old['cal_date'] = old['cal_date'].astype(str)
+        keep_old = old[~old['cal_date'].isin(new_str['cal_date'])]
+        merged = (pd.concat([keep_old, new_str], ignore_index=True)
+                  .drop_duplicates('cal_date', keep='first')
+                  .sort_values('cal_date', kind='stable')
+                  .reset_index(drop=True))
+        if len(merged):
+            Log.logger.info(f"表 {table_name} 日历合并：本次 {len(new_str)} 行 + 存量独有 {len(keep_old)} 行 → {len(merged)} 行"
+                            f"（范围 {merged['cal_date'].iloc[0]} ~ {merged['cal_date'].iloc[-1]}）")
+        else:
+            Log.logger.warning(f"表 {table_name} 日历合并后为空")
+        return merged
+
     def _process_calendar_table(self, table_name, output_configs):
         """处理单个交易日历表，支持多个输出位置"""
         try:
@@ -361,6 +447,10 @@ class TushareSaver:
             if df.empty:
                 Log.logger.warning(f"表 {table_name} 没有数据")
                 return False
+            df = self._dedup_calendar(df, table_name)
+            if df.empty:
+                Log.logger.warning(f"表 {table_name} 日历收敛后为空，跳过")
+                return False
             
             # 处理各个输出配置
             for config in output_configs:
@@ -377,13 +467,19 @@ class TushareSaver:
                 if 'add_exchange' in config:
                     processed_df['exchange'] = config['add_exchange']
                 
+                # 【2026-12-21】与磁盘上已有的日历按 cal_date 合并、本次数据优先：表的数据起点可能晚于 csv 里既有的
+                # 历史段（hstock_tradecal 自 2020-07 起，旧 csv 有 2010 起），直接覆盖会让回测引擎的
+                # get_trading_calendar 丢掉更早的交易日。只在存量文件列集合与本次一致（忽略列序）时合并，否则照旧覆盖。
+                if os.path.exists(output_file):
+                    processed_df = self._merge_calendar_with_existing(processed_df, output_file, table_name)
+                
                 # 保存数据到CSV
                 self._save_csv(processed_df, output_file, header=True)
                 
                 Log.logger.info(f"已保存交易日历数据到 {output_file}")
             
             return True
-            
+        
         except Exception as e:
             Log.logger.error(f"处理交易日历表 {table_name} 时发生错误: {str(e)}")
             Log.logger.error(traceback.format_exc())
