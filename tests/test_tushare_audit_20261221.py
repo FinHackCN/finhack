@@ -167,7 +167,7 @@ def test_index_member_bounded_retries_and_no_empty_replace(monkeypatch):
     replaced = []
     monkeypatch.setattr(tsSHelper, 'replaceTable', staticmethod(lambda table, db: replaced.append(table) or True))
     assert I.tsAStockIndex.index_member(Pro(), 'default') is False
-    assert len(calls) == 2 * 4, '每个二级行业 1 次 + 3 次重试（callApi 有界）'
+    assert len(calls) == 2 * 2 * 4, '每个二级行业 Y/N 各 1 次 + 各 3 次重试（callApi 有界）'
     assert replaced == [], '零行时不得替换正式表'
 
 
@@ -366,10 +366,11 @@ def test_index_member_uses_index_member_all_with_legacy_columns(monkeypatch):
     monkeypatch.setattr(I.DB, 'safe_to_sql', lambda df, table, db, **kw: written.append((table, df)))
     monkeypatch.setattr(tsSHelper, 'replaceTable', staticmethod(lambda table, db: True))
     assert I.tsAStockIndex.index_member(object(), 'default') is True
-    assert calls == [('index_member_all', {'l2_code': '801011.SI', 'is_new': 'N'}), ('index_member_all', {'l2_code': '801012.SI', 'is_new': 'N'})]
-    df = written[0][1]
+    assert calls == [('index_member_all', {'l2_code': '801011.SI', 'is_new': 'Y'}), ('index_member_all', {'l2_code': '801011.SI', 'is_new': 'N'}),
+                    ('index_member_all', {'l2_code': '801012.SI', 'is_new': 'Y'}), ('index_member_all', {'l2_code': '801012.SI', 'is_new': 'N'})], 'Y=现行、N=历史，两次都取才是全量'
+    df = pd.concat([w[1] for w in written])
     assert {'index_code', 'con_code', 'isnew', 'l3_code', 'ts_code', 'in_date'} <= set(df.columns)
-    assert df['index_code'].iloc[0] == '801011.SI' and df['con_code'].iloc[0] == '000001.SZ'
+    assert len(df) == 2 and df['index_code'].iloc[0] == '801011.SI' and df['con_code'].iloc[0] == '000001.SZ'
 
 
 def test_concept_first_run_replaces_with_dc_index_snapshot(monkeypatch):

@@ -478,14 +478,22 @@ class tsAStockIndex:
         data = DB.select_to_df(sql, db)
         l2_list = data['index_code'].to_list()
         n_rows = 0
+        import pandas as pd
         for l2_code in l2_list:
-            df, why = tsSHelper.callApi(pro, 'index_member_all', l2_code=l2_code, is_new='N')
-            if df is None:
-                if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
-                    Log.logger.warning("astock_index_member:触发最多访问。\n" + str(why))
-                    return
-                Log.logger.warning(f"astock_index_member: {l2_code} 取数失败，跳过: {str(why)[:80]}")
-                continue
+            # is_new 是结果过滤不是「要不要历史」：Y=现行成分、N=已剔除的历史成分，两次都取才是全量（生产实跑：只取 N 时 2100 行、0 个现行成分）
+            parts = []
+            for is_new in ('Y', 'N'):
+                df, why = tsSHelper.callApi(pro, 'index_member_all', l2_code=l2_code, is_new=is_new)
+                if df is None:
+                    if tsSHelper.rate_limit_kind(why) in ("day", "hour"):
+                        Log.logger.warning("astock_index_member:触发最多访问。\n" + str(why))
+                        return
+                    Log.logger.warning(f"astock_index_member: {l2_code} is_new={is_new} 取数失败，跳过: {str(why)[:80]}")
+                    continue
+                if not df.empty:
+                    parts.append(df)
+                time.sleep(0.12)
+            df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
             if not df.empty:
                 df = df.rename({'is_new': 'isnew'}, axis='columns')
                 df['index_code'] = df['l3_code']
