@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import logging
@@ -79,6 +80,9 @@ class DefaultKline:
             self.logger.info(f"将处理所有市场: {markets_to_process}")
         else:
             markets_to_process = [self.market]
+        # 【2026-12-21 全面测试 r2 B11，用户裁决 A】显式给错的 year / freq / market 原来只是「没有处理任何数据」的 WARNING + rc=0
+        # 「缓存完成」（经 /api/run/kline_cache 触发时任务显示成功）。先校验再干活，拼错直接 UserFacingError（退出码 4）。
+        self._validate_args(markets_to_process)
         
         # 遍历每个市场
         total_processed = False
@@ -127,6 +131,29 @@ class DefaultKline:
         self.logger.info(f"K线数据缓存完成，总耗时: {elapsed:.2f}秒")
         self.logger.info("=" * 80)
         
+    def _validate_args(self, markets):
+        """显式给出的 market / freq / year 必须是框架认识、该市场支持的值，否则 UserFacingError（CLI 退出码 4、不出 traceback）。
+
+        只管「参数拼错」：market=freq=year 不给或 all = 按磁盘上有什么处理什么；已登记市场但磁盘上没数据、
+        该年份没数据 → 仍是 WARNING（那是「没事可做」）。用户自定义市场（磁盘上有、市场表里没有）显式指定也不拦，
+        频率无从对照则跳过。（全面测试 2026-12-20 r2 B11）"""
+        from finhack.library.market_context import MARKET_CONFIG, get_market_config
+        from finhack.library.user_error import UserFacingError
+        if self.year is not None and not re.fullmatch(r'[0-9]{4}', str(self.year).strip()):
+            raise UserFacingError(f"kline cache 的 year={self.year!r} 不合法：须为 4 位数字年份（如 2026）；"
+                                  f"不带 year 则处理磁盘上所有年份")
+        if self.market != 'all':
+            base = os.path.join(DATA_DIR, 'market/kline/codebased')
+            if self.market not in MARKET_CONFIG and not os.path.isdir(os.path.join(base, self.market)):
+                raise UserFacingError(f"kline cache 的 market={self.market!r} 不认识：不在框架市场表里，磁盘上也没有该市场的行情目录。"
+                                      f"可用: {', '.join(sorted(MARKET_CONFIG))} 或 all")
+        if self.freq != 'all':
+            for m in markets:
+                supported = get_market_config(m).get('freq_support', []) if m in MARKET_CONFIG else None
+                if supported is not None and self.freq not in supported:
+                    raise UserFacingError(f"kline cache 的 freq={self.freq!r} 不是市场 {m} 支持的频率（支持: {', '.join(supported) or '无'}）；"
+                                          f"不带 freq 则处理该市场所有频率")
+
     def _codebased_dir(self, market, freq):
         return os.path.join(DATA_DIR, f"market/kline/codebased/{market}/{freq}")
 
@@ -223,8 +250,8 @@ class DefaultKline:
                 self.logger.warning(f"删除恢复标记失败: {e}")
             try:
                 csv_files_to_process = [f for f in os.listdir(source_dir) if f.endswith('.csv')]
-            except PermissionError as e:
-                self.logger.error(f"无法读取目录 {source_dir}: {e}")
+            except OSError as e:      # 含 FileNotFoundError：该年份目录不存在（r2 B12：原来只接 PermissionError，直接 traceback）
+                self.logger.warning(f"{market}/{freq} {year} 年目录不存在或读不了（{source_dir}: {e}），跳过")
                 return False
             if os.path.exists(target_file):
                 # 旧目标文件可能是残缺产物，删除后由本次全量重建顶替
@@ -242,8 +269,8 @@ class DefaultKline:
             # 获取所有CSV文件
             try:
                 csv_files_to_process = [f for f in os.listdir(source_dir) if f.endswith('.csv')]
-            except PermissionError as e:
-                self.logger.error(f"无法读取目录 {source_dir}: {e}")
+            except OSError as e:      # 含 FileNotFoundError：该年份目录不存在（r2 B12：原来只接 PermissionError，直接 traceback）
+                self.logger.warning(f"{market}/{freq} {year} 年目录不存在或读不了（{source_dir}: {e}），跳过")
                 return False
         
         if not csv_files_to_process:
