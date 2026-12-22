@@ -168,10 +168,11 @@ class preCheck():
             uncheck = []
         print("检测因子函数变动---End---")
 
-        if not uncheck or uncheck.empty:
-            return check_list
-        else:
-            return check_list+uncheck['factor_name'].tolist()
+        try:                                   # 第二次调用时 factors_list 里已有记录：uncheck 是 DataFrame，不能直接 not
+            uncheck_names = [] if (uncheck is None or uncheck.empty) else uncheck['factor_name'].tolist()
+        except Exception:  # noqa: BLE001
+            uncheck_names = []
+        return check_list + uncheck_names
 
 
     #检查计算类型

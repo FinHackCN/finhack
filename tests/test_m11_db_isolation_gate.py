@@ -34,11 +34,17 @@ def _fresh(name):
 
 
 def _outside_temp_dir():
-    """仓库树的上一级目录：不在临时目录下，用来证明「相对路径落在临时目录之外」会被拦。"""
-    d = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    """临时目录之外的一个**全新空目录**（仓库树内、按进程号命名，用完即删）：用来证明「相对路径落在临时目录之外」会被拦。
+    【2026-12-22 净室走查】原来用「仓库树的上一级目录」——那是本机上一个真实存在的目录，里面可能早就有 data/db/tushare.sqlite
+    （finhack-wt-r2 的上一级 /mnt/ssd2/finhack-dev 就有 8 月的旧文件），用例自己的前置断言 `assert not exists` 直接假红。"""
+    import shutil
     import tempfile
-    if os.path.realpath(d).startswith(os.path.realpath(tempfile.gettempdir()).rstrip(os.sep) + os.sep):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.realpath(repo).startswith(os.path.realpath(tempfile.gettempdir()).rstrip(os.sep) + os.sep):
         pytest.skip('仓库树本身位于临时目录下，无法构造「临时目录之外的相对路径」')
+    d = os.path.join(repo, f'.m11_probe_{os.getpid()}')
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
     return d
 
 
@@ -63,6 +69,8 @@ def test_gate_blocks_cwd_relative_sqlite_shaped_like_live_conf(tmp_path, monkeyp
         DB.get_adapter('tushare')
     assert not os.path.exists(target), '硬闸必须在落盘之前拦截'
     assert not os.path.exists(os.path.join(outside, 'data', 'db')), '硬闸拦截后不得留下任何目录'
+    import shutil
+    shutil.rmtree(outside, ignore_errors=True)
 
 
 def test_gate_blocks_non_loopback_mysql_shaped_like_live_conf(tmp_path, monkeypatch):
@@ -89,6 +97,8 @@ def test_gate_blocks_absolute_sqlite_outside_temp(tmp_path, monkeypatch):
     DB = _fresh('o')
     with pytest.raises(ValueError, match='硬闸'):
         DB.get_adapter('o')
+    import shutil
+    shutil.rmtree(outside, ignore_errors=True)
 
 
 def test_gate_allows_memory_tmp_sqlite_and_loopback_mysql(tmp_path, monkeypatch):

@@ -159,11 +159,15 @@ class TestPreCheck:
         assert _cli(['factor', 'list'], proj).returncode == 0
         # 框架库指到一个连不上的端口：既不碰任何真库，也覆盖「库不可用 → 一句说明、返回空清单」的路径
         conf = proj / 'data' / 'config' / 'db.conf'
-        conf.write_text(conf.read_text(encoding='utf-8').replace('port=3307', 'port=1'), encoding='utf-8')
+        original = conf.read_text(encoding='utf-8')
+        conf.write_text(original.replace('port=3307', 'port=1'), encoding='utf-8')
         env = {'PYTHONPATH': ROOT + os.pathsep + str(proj / 'data' / 'cache')}
-        r = subprocess.run([sys.executable, "-c", code], cwd=str(proj), env={**dict(os.environ), **env,
-                              'FINHACK_LOG_LEVEL': 'ERROR'},
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240)
+        try:
+            r = subprocess.run([sys.executable, "-c", code], cwd=str(proj), env={**dict(os.environ), **env,
+                                  'FINHACK_LOG_LEVEL': 'ERROR'},
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240, errors='replace')
+        finally:
+            conf.write_text(original, encoding='utf-8')      # 还原：后面的用例还要用这个项目
         assert r.returncode == 0, r.stderr[-1200:]
         assert re.search(r'FILES \d+ True', r.stdout) and re.search(r'NAMES \d+ True', r.stdout)      # 递归到 cn_stock/x1d，且读到 vwap
         assert 'CHANGED list 0' in r.stdout and '框架库（db.conf [finhack]）不可用' in r.stdout        # 库不可用：一句说明、空清单、不抛
@@ -173,6 +177,42 @@ class TestPreCheck:
         from finhack.factor.default import preCheck
         with pytest.raises(ModuleNotFoundError, match='indicatorEngine'):
             preCheck.preCheck._indicator_compute()
+
+    def test_second_call_with_existing_records_does_not_crash(self, proj):
+        """dashboard 保存前每次都调预检：第一次写入 factors_list，第二次 uncheck 查到 DataFrame——
+        修后曾在这里 `not uncheck` 上抛「truth value of a DataFrame is ambiguous」（干净环境 server 第二次调用实测）。用假的 DB 桩走两遍。"""
+        code = textwrap.dedent('''
+            import pandas as pd
+            from finhack.factor.default import preCheck
+            class FakeDB:
+                calls = []
+                def select_to_df(self, sql, tag):
+                    FakeDB.calls.append(sql)
+                    if sql.strip() == 'select 1':
+                        return pd.DataFrame({'1': [1]})
+                    if 'select md5' in sql:
+                        return pd.DataFrame({'md5': ['old'] * 1})      # 已有记录、md5 不同 → 走 update
+                    if 'check_type=0' in sql:
+                        return pd.DataFrame({'factor_name': ['MA_5_0']})   # 第二次：非空 DataFrame
+                    return pd.DataFrame()
+                def exec(self, sql, tag):
+                    FakeDB.calls.append(sql)
+                    return 1
+            preCheck.DB = FakeDB()
+            r1 = preCheck.preCheck.checkIndicatorsChange()
+            r2 = preCheck.preCheck.checkIndicatorsChange()
+            print('R1', len(r1), 'R2', len(r2), 'MA_5_0' in r2)
+        ''')
+        assert _cli(['factor', 'list'], proj).returncode == 0
+        env = {**dict(os.environ), 'PYTHONPATH': ROOT + os.pathsep + str(proj / 'data' / 'cache'), 'FINHACK_LOG_LEVEL': 'ERROR',
+               'FINHACK_DB_FALLBACK_SQLITE': '1'}                 # 框架库不可用时回退内存库：这里只用假的 DB 桩，别把时间花在连库重试上
+        env.pop('FINHACK_CONFIG_DIR', None)
+        r = subprocess.run([sys.executable, '-c', code], cwd=str(proj), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=300, errors='replace')
+        assert r.returncode == 0, r.stderr[-1500:]
+        out = r.stdout + r.stderr                  # 框架把 stdout 重定向到日志（stderr），两边合起来看
+        assert 'ambiguous' not in out
+        assert 'R1' in out and 'R2' in out and 'True' in out
 
     def test_no_top_level_import_of_removed_module(self):
         src = open(os.path.join(ROOT, 'finhack', 'factor', 'default', 'preCheck.py'), encoding='utf-8').read()
