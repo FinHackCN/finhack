@@ -131,7 +131,12 @@ MODULES = {
                                'loss': '损失函数', 'device': 'cpu / gpu（没有 GPU 的机器写 device=cpu）'},
                     'example': 'finhack trainer run --vendor=lightgbm market=cn_stock freq=1d start_date=20190101 '
                                'valid_date=20220101 end_date=20231231 loss=l2 device=cpu matrix_list=alpha101_001,alpha101_002'},
-            'auto': {'desc': '自动训练（按配置扫描多组参数）', 'example': 'finhack trainer auto --vendor=lightgbm'},
+            'auto': {'desc': '自动训练（lightgbm）：每轮从因子库随机抽 min_f～max_f 个因子、按相关性去冗余后训练一个模型，累计 max_models 个后结束并打汇总',
+                     'params': {'max_models': '最多训练几个模型（默认 10；0 = 不限，一直跑到手动停止）',
+                                'min_f': '每轮最少抽几个因子', 'max_f': '每轮最多抽几个因子', 'process': '并行进程数',
+                                'replace': 'true 时同参数模型也重训'},
+                     'example': 'finhack trainer auto --vendor=lightgbm max_models=5',
+                     'exit': '0 至少训练/命中一个且无失败；1 全部失败'},
         },
     },
     'helper': {

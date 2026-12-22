@@ -400,4 +400,6 @@ class TestNoDirectCallsLeft:
     def test_fourteen_call_sites_use_replace_table_helper(self):
         import finhack.collector as pkg
         sites = [p for p, who in _calls_named(pkg.__file__, 'replaceTable') if who == 'tsSHelper']
-        assert len(sites) == 14, sites
+        # 【2026-12-22 净室走查】14 → 15：85be508（tushare 采集器核查）在 astockindex.py 里新增了一处经统一入口的整表替换调用
+        # （index_basic 按分类分批 replaceWithData），是走 helper 的正确写法；计数断言只在该提交后一直红着没人更新。
+        assert len(sites) == 15, sites

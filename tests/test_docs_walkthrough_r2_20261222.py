@@ -292,3 +292,73 @@ class TestDockerSh:
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
         assert r.returncode == 0 and '操作已取消' in r.stdout
         assert not log.exists() or 'run --name' not in log.read_text(encoding='utf-8')   # 取消了就不该碰 docker
+
+
+# =========================================================================== 第二批（S1.4 其余步骤集 + S1.5 Web 走查）
+#  B12  `finhack trainer auto` 是 while True 无限随机训练、永不退出；文档却写「按 trainlist/ 批量训练」且没有代码读 trainlist
+#  F13  dashboard 训练后提示「新模型已自动评估（RankIC=?）」——evaluate 接口返回平铺的 rank_ic，页面读的是 r.summary.rank_ic
+#  F14  dashboard 没有 favicon：每次打开控制台多一条「GET /favicon.ico 404」
+#  F15  回测记录的 server 列写死作者机器名 'woldy-PC'；模板带死目录 factorlist/trainlist/
+class TestTrainerAutoBounded:
+    def test_auto_ends_after_max_models_and_summarises(self, monkeypatch, capsys):
+        import types
+        import finhack.trainer.lightgbm.lightgbm_trainer as LT
+        import pandas as pd
+
+        def fake_list_factors(market=None, freq=None):
+            return [f'f{i}' for i in range(20)]
+
+        def fake_loadFactors(matrix_list=None, market=None, freq=None):
+            cols = {c: [float(i) for i in range(len(matrix_list))][:30] for c in matrix_list}
+            for i, c in enumerate(matrix_list):           # 彼此不相关：都能进特征
+                cols[c] = [((i + 1) * (j % 7)) + (j % 3) * 0.1 for j in range(30)]
+            return pd.DataFrame(cols)
+
+        def fake_wrapper(market, freq, s, v, e, matrix_list, vector_list, label, shift, param, loss, filter_name, replace, result_q=None):
+            if result_q is not None:
+                result_q.put('ok')
+
+        monkeypatch.setattr(LT.factorManager, 'list_factors', fake_list_factors)
+        monkeypatch.setattr(LT.factorManager, 'loadFactors', fake_loadFactors)
+        monkeypatch.setattr(LT, '_start_train_wrapper', fake_wrapper)
+        import multiprocessing
+        class FakeProc:                                   # 同步「子进程」：start() 里直接跑 target，把结果放进队列
+            def __init__(self, target=None, args=()):
+                self.target, self.args = target, args
+            def start(self):
+                self.target(*self.args)
+            def is_alive(self):
+                return False
+            def join(self, timeout=None):
+                pass
+        import queue
+        monkeypatch.setattr(multiprocessing, 'Process', FakeProc)
+        monkeypatch.setattr(multiprocessing, 'Queue', queue.Queue)       # 同进程里 get_nowait 立刻可见（mp.Queue 有异步 feeder）
+        monkeypatch.setattr(LT.global_var, 'args', types.SimpleNamespace(
+            process=1, max_models=3, market='cn_stock', freq='1d', min_f=4, max_f=6, start_date='20200101', valid_date='20220101',
+            end_date='20231231', label='abs', shift=5, param='', loss='mse', filter_name='', replace=False))
+        rc = LT.LightgbmTrainer().auto()
+        out = capsys.readouterr().out
+        assert rc == 0 and '自动训练结束：启动 3 个模型' in out and '新训练 3' in out
+
+    def test_zero_means_unlimited_is_documented(self):
+        import finhack.core.cli_spec as C
+        spec = C.MODULES['trainer']['actions']['auto']
+        assert 'max_models' in spec['params'] and '0 = 不限' in spec['params']['max_models']
+        conf = open(os.path.join(TPL, 'data', 'config', 'args.conf'), encoding='utf-8').read()
+        assert '\nmax_models=10\n' in conf
+        assert not os.path.exists(os.path.join(TPL, 'data', 'config', 'factorlist', 'trainlist'))     # 没有代码读它
+
+
+class TestDashboardSmallFixes:
+    def test_evaluate_toast_reads_flat_rank_ic(self):
+        html = open(os.path.join(ROOT, 'finhack', 'widgets', 'dashboard', 'dashboard.html'), encoding='utf-8').read()
+        assert "r.rank_ic!=null?r.rank_ic.toFixed(4)" in html and 'r.summary?.rank_ic' not in html
+
+    def test_favicon_declared(self):
+        html = open(os.path.join(ROOT, 'finhack', 'widgets', 'dashboard', 'dashboard.html'), encoding='utf-8').read()
+        assert '<link rel="icon" href="data:,">' in html
+
+    def test_no_author_machine_name_in_backtest_record(self):
+        src = open(os.path.join(ROOT, 'finhack', 'trader', 'default', 'default_trader.py'), encoding='utf-8').read()
+        assert "'woldy-PC'" not in src and 'gethostname()' in src

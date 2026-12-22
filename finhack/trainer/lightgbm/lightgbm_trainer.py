@@ -25,23 +25,39 @@ class LightgbmTrainer(Trainer):
     ds_b = DEFAULT_DS_B
 
     def auto(self):
+        """自动训练（随机特征子集搜索）：每一轮从因子库随机抽 min_f～max_f 个因子，按相关性（|ρ|≤0.7）去冗余后训练一个模型，
+        多进程并行（process=）；累计启动 max_models 个训练后结束，并打一行汇总。
+        【2026-12-22 净室走查 B12】原来 `while True` 无限随机训练、永不退出（干净环境实跑 30 分钟不结束、模型一个接一个），
+        文档却写「按 trainlist/ 批量训练多组」——trainlist/ 目录没有任何代码读。现在默认 10 个模型后结束；
+        max_models=0 保持旧行为（一直跑到手动停止）。"""
         args = global_var.args
-        max_processes = int(args.process)
-        from multiprocessing import Process, current_process
-        processes = []
+        max_processes = max(1, int(getattr(args, 'process', 1) or 1))
+        max_models = int(getattr(args, 'max_models', 10) or 0)
+        from multiprocessing import Process, Queue
+        q = Queue()
+        done = {'ok': 0, 'cached': 0, 'fail': 0}
+        started, skipped_rounds = 0, 0
+        running = []
+        market, freq = getattr(args, 'market', 'cn_stock'), getattr(args, 'freq', '1d')
         while True:
-            processes = [p for p in processes if p.is_alive()]
-            if len(processes) < max_processes:
+            running = [p for p in running if p.is_alive()]
+            while True:
                 try:
-                    flist = factorManager.list_factors(market=getattr(args, 'market', 'cn_stock'),
-                                                       freq=getattr(args, 'freq', '1d'))
+                    done[q.get_nowait()] += 1
+                except Exception:  # noqa: BLE001
+                    break
+            if max_models and started >= max_models and not running:
+                break
+            want_more = (not max_models) or started < max_models
+            if want_more and len(running) < max_processes:
+                try:
+                    flist = factorManager.list_factors(market=market, freq=freq)
                     import random
                     random.shuffle(flist)
                     n = random.randint(int(args.min_f), int(args.max_f))
+                    n = min(n, max(1, len(flist) - 2))
                     factor_list = [flist.pop() for _ in range(n)]
-                    df = factorManager.loadFactors(matrix_list=factor_list + ['open', 'close'],
-                                                    market=getattr(args, 'market', 'cn_stock'),
-                                                    freq=getattr(args, 'freq', '1d'))
+                    df = factorManager.loadFactors(matrix_list=factor_list + ['open', 'close'], market=market, freq=freq)
                     corr = df.corr(numeric_only=True)
                     new_factor_list = []
                     for f in factor_list:
@@ -49,22 +65,44 @@ class LightgbmTrainer(Trainer):
                             continue
                         if all(abs(corr[f][f2]) <= 0.7 for f2 in new_factor_list):
                             new_factor_list.append(f)
+                    if not new_factor_list:
+                        skipped_rounds += 1
+                        if skipped_rounds > 20:
+                            print("自动训练：连续 20 轮抽不到可用特征（因子库太小？），结束")
+                            break
+                        continue
                     p = Process(target=_start_train_wrapper, args=(
-                        getattr(args, 'market', 'cn_stock'), getattr(args, 'freq', '1d'),
-                        args.start_date, args.valid_date, args.end_date,
+                        market, freq, args.start_date, args.valid_date, args.end_date,
                         new_factor_list, [], args.label, int(args.shift),
                         json.loads(args.param) if getattr(args, 'param', '') else {},
-                        args.loss, getattr(args, 'filter_name', ''), getattr(args, 'replace', False)))
+                        args.loss, getattr(args, 'filter_name', ''), getattr(args, 'replace', False), q))
                     p.start()
-                    processes.append(p)
+                    running.append(p)
+                    started += 1
+                    print(f"自动训练：第 {started}/{max_models or '∞'} 个模型启动，特征 {len(new_factor_list)} 个：{new_factor_list[:5]}{'…' if len(new_factor_list) > 5 else ''}", flush=True)
                 except Exception as ex:
                     print("auto error: " + str(ex))
                     traceback.print_exc()
+                    skipped_rounds += 1
+                    if skipped_rounds > 20:
+                        break
             else:
-                for p in processes:
-                    p.join(timeout=0.1)
+                for p in running:
+                    p.join(timeout=0.5)
                     if not p.is_alive():
                         break
+                if not running and not want_more:
+                    break
+        for p in running:
+            p.join()
+        while True:
+            try:
+                done[q.get_nowait()] += 1
+            except Exception:  # noqa: BLE001
+                break
+        print(f"自动训练结束：启动 {started} 个模型，新训练 {done['ok']}、命中缓存 {done['cached']}、失败 {done['fail']}。"
+              f"模型文件在 data/models/，训练记录在 auto_train 表；dashboard「模型管理」页可见。", flush=True)
+        return 0 if (done['fail'] == 0 or done['ok'] + done['cached'] > 0) else 1
 
     def run(self):
         global_var.args = self.args
@@ -350,12 +388,17 @@ class LightgbmTrainer(Trainer):
 
 
 def _start_train_wrapper(market, freq, start_date, valid_date, end_date, matrix_list, vector_list,
-                         label, shift, param, loss, filter_name, replace):
+                         label, shift, param, loss, filter_name, replace, result_q=None):
+    """auto 的子进程：训练一个模型，结果（ok / cached / fail）放进 result_q 供父进程汇总。"""
     try:
-        LightgbmTrainer().start_train(
+        r = LightgbmTrainer().start_train(
             market=market, freq=freq, start_date=start_date, valid_date=valid_date, end_date=end_date,
             matrix_list=matrix_list, vector_list=vector_list, label=label, shift=shift,
             param=param, loss=loss, filter_name=filter_name, replace=replace)
+        if result_q is not None:
+            result_q.put('cached' if (isinstance(r, dict) and r.get('cached')) else 'ok')
     except Exception as ex:
         print(f"train wrapper error: {ex}")
         traceback.print_exc()
+        if result_q is not None:
+            result_q.put('fail')

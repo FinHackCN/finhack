@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>焚海 · 量化研究平台</title>
+<link rel="icon" href="data:,">   <!-- 没有 favicon 时浏览器会请求 /favicon.ico 得 404：每次打开控制台都多一条红字 -->
 <script src="/static/tailwind.play.js"></script>
 <script>
 tailwind.config={theme:{extend:{
@@ -3614,7 +3615,7 @@ function runTrain(){
   if(tr.mode==='rolling'){runTask('train_rolling',{factor_list:tr.factors.split(',').map(s=>s.trim()).filter(Boolean),market:tr.market,model_type:tr.model_type,freq:'1d',start_date:tr.start,end_date:tr.end,shift:Number(tr.shift),label:tr.label,loss:tr.loss,train_len:Number(tr.train_len),valid_len:Number(tr.valid_len),step:Number(tr.step),param:_p,processors:tr.processors,replace:!!tr.replace},async(t)=>{models.value=await api('models');const cached=t?.result?.cached;if(cached){toast('命中已有滚动模型（参数未变）· 勾选强制重训可重跑','warning');}else if(t?.result?.oos_ic!=null){toast('滚动训练完成：'+t.result.n_windows+' 窗，OOS RankIC='+t.result.oos_ic.toFixed(4)+'（模型管理页查看）','success');}else{toast('训练完成（模型管理页查看）','success');}});return;}
   runTask('train',{factor_list:tr.factors.split(',').map(s=>s.trim()).filter(Boolean),market:tr.market,model_type:tr.model_type,freq:'1d',start_date:tr.start,valid_date:tr.valid,end_date:tr.end,shift:Number(tr.shift),label:tr.label,loss:tr.loss,param:(tr.loss==='quantile'||tr.loss==='huber')?JSON.stringify({...JSON.parse(param),loss_alpha:Number(tr.loss_alpha)}):param,processors:tr.processors,replace:!!tr.replace},async(t)=>{models.value=await api('models');const cached=t?.result?.cached;if(cached){toast('命中已有模型（参数未变，未重训）· 如需重训勾选「强制重训」','warning');}else{toast('训练完成，模型已入库（模型管理页查看，不再强制跳页）','success');
     // S2-M2：训后自动评估（RankIC 回写模型行——原要手动逐个点评估）
-    try{const latest=models.value[0];if(latest&&latest.model_id){api(`model/evaluate?model_id=${latest.model_id}&market=${latest.market||tr.market}&freq=${latest.freq||'1d'}`).then(r=>{if(!r.error){api('models').then(ms=>{if(Array.isArray(ms))models.value=ms;});toast('新模型已自动评估（RankIC='+(r.summary?.rank_ic!=null?r.summary.rank_ic.toFixed(4):'?')+'）','info');}});}}catch(e){}}});}
+    try{const latest=models.value[0];if(latest&&latest.model_id){api(`model/evaluate?model_id=${latest.model_id}&market=${latest.market||tr.market}&freq=${latest.freq||'1d'}`).then(r=>{if(!r.error){api('models').then(ms=>{if(Array.isArray(ms))models.value=ms;});toast('新模型已自动评估（RankIC='+((r.summary&&r.summary.rank_ic!=null)?r.summary.rank_ic.toFixed(4):(r.rank_ic!=null?r.rank_ic.toFixed(4):'?'))+'）','info');   /* evaluate 返回的是平铺字段 rank_ic（没有 summary 层）：原来恒显示 ? */}});}}catch(e){}}});}
 // ===== M5：标签/处理器选项 + 日更/评估/对比/监控 =====
 const trOptions=ref({labels:[{name:'abs',desc:''}],processors:[]});
 function toggleProc(name){const i=tr.processors.indexOf(name);if(i>=0)tr.processors.splice(i,1);else tr.processors.push(name);}

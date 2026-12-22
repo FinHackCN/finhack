@@ -329,7 +329,7 @@ class DefaultTrader:
         str(context.performance.indicators.sqn),  \
         'filters_name',  \
         str(context.performance.win),  \
-        'woldy-PC',  \
+        __import__('socket').gethostname(),  \
         str(context.performance.trade_num),  \
         str(time.time()-t1),  \
         str(starttime),  \
