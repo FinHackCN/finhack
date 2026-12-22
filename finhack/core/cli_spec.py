@@ -152,6 +152,15 @@ MODULES = {
                             'params': {'port': '端口（默认 5555）'},
                             'example': 'finhack server run port=5055'}},
     },
+    'demo': {
+        'summary': '演示数据包：100 只 A 股 + 8 个指数 2019～2025 日线 + 列表 / 复权 / 分红 / 日历（只有行情，没有因子和模型）',
+        'actions': {'init': {'desc': '校验 sha256 后把演示数据包解压到项目的 data/market/，并按数据源接入规范逐文件校验',
+                            'params': {'source': '包的本地路径或 URL；不写 = 仓库自带 examples/demo-data/ 里的包，没有就从 GitHub Release 下载',
+                                       'force': 'true：项目里已有的同名文件也覆盖（默认只补缺的）',
+                                       'skip_verify': 'true：没有 .sha256 校验文件时也解压（默认不放行）'},
+                            'example': 'finhack demo init -p ~/fh_demo',
+                            'exit': '0 成功；2 用法错误；4 包不存在 / 校验不通过 / 下载失败 / 数据不合规范（消息写清怎么办）'}},
+    },
     'run': {
         'summary': '统一流程编排：一条命令串起 因子 → 分析 → 训练 → 回测',
         'actions': {'run': {'desc': '按 steps 顺序执行',

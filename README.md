@@ -99,9 +99,11 @@ python -m pytest tests -q              # 可选：仓库自带测试（零网络
 # 1) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
 finhack project create -p ~/my_project && cd ~/my_project
 
-# 2) 采行情 —— 没有 token 的路：先抓 50 只试跑，确认无误后去掉 limit 抓全市场（约 1 小时）
-pip install -e ".[akshare]"                        # 在仓库目录下装过就不用再装
-finhack collector run --vendor=akshare limit=50
+# 2) 行情数据 —— 最省事：仓库自带的演示数据包（100 只 A 股 + 8 个指数 2019～2025 日线，零网络、不用 token；数字与本页一致）
+finhack demo init
+#    自己采、没有 token 的路：先抓 50 只试跑，确认无误后去掉 limit 抓全市场（约 1 小时）
+#    pip install -e ".[akshare]"                   # 在仓库目录下装一次
+#    finhack collector run --vendor=akshare limit=50
 #    有 tushare token 的路：把 token 填进 data/config/ts.conf，然后——
 #    finhack collector run --vendor=tushare        # 全量采集：空库从 2000-01-04 起逐日补齐，要跑很久；积分低的 token 会有部分接口无权限（日志里写明）
 #    已有行情文件的话，直接拷到 data/market/kline/ 也可以（格式见 docs/数据格式.md）；
@@ -303,8 +305,8 @@ corrupt_policy=error        # error / warn / skip；环境变量 FINHACK_KLINE_C
 
 免费源（akshare）的三点：东方财富对单个 IP 限流，报 `Push2RateLimitError` 时等几分钟再跑，采集器支持断点续采；取股票列表失败时不会开始采集（退出码 3，不请求行情、不写文件）；一个项目里已经有 1000 只以上该市场的数据时默认拒绝重跑（防覆盖），确认要覆盖加 `overwrite=true`。
 
-**没有 token，五分钟跑通**：`pip install -e ".[akshare]"` → `finhack project create -p ~/p && cd ~/p` →
-`finhack collector run --vendor=akshare limit=50` → `finhack factor init market=cn_stock` → `finhack trader run --vendor=backtest strategy=ma_cross`。
+**五分钟跑通**：`finhack project create -p ~/p && cd ~/p` → `finhack demo init`（仓库自带的演示数据包；想自己采就 `pip install -e ".[akshare]"` 后
+`finhack collector run --vendor=akshare limit=50`）→ `finhack factor init market=cn_stock` → `finhack trader run --vendor=backtest strategy=ma_cross`。
 
 采集器用法、修补 / 统计 / 导出 / 对账命令、数据管理页，见 [docs/数据采集.md](docs/数据采集.md)。
 

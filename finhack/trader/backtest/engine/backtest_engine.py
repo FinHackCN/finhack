@@ -558,7 +558,8 @@ class BacktestEngine:
                 # 【v19】行情目录本身都不存在（新项目还没采过行情）= 零行情，按下面同一句指引处理，不能「跳过预校验」后跑一条空曲线
                 Log.logger.error(f"{tag} 行情目录不存在: {mdir}")
                 return ("回测区间 {0}～{1} 内 {2}/{3} 没有任何行情文件（行情目录 {4} 都还不存在——项目还没采过行情）。\n"
-                        "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
+                        "  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；\n"
+                        "  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
                         "  已有行情文件就拷到 data/market/kline/（格式见 docs/数据格式.md）；\n"
                         "  或者区间写错了：核对 start_time / end_time。"
                         ).format(str(start_date)[:10], str(end_date)[:10], market, frequency, mdir)
@@ -592,7 +593,8 @@ class BacktestEngine:
                 if not _has_any:
                     Log.logger.error(f"{tag} 回测区间内没有任何行情文件")
                     return ("回测区间 {0}～{1} 内 {2}/{3} 没有任何行情文件（{4} 与 timebased 目录下都没有这些年份的数据）。\n"
-                            "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
+                            "  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；\n"
+                        "  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n"
                             "  已有行情文件就拷到 data/market/kline/（格式见 docs/数据格式.md）；\n"
                             "  或者区间写错了：核对 start_time / end_time。"
                             ).format(str(start_date)[:10], str(end_date)[:10], market, frequency, cb_base0)

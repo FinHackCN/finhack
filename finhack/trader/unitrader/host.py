@@ -91,7 +91,8 @@ class UnitraderHost:
                 f"模拟盘区间 {self.ctx.start_time}~{self.ctx.end_time} 内 {self.ctx.market} 没有任何行情"
                 f"（{os.path.join(str(self.ctx.project_path), 'data', 'market', 'kline', 'codebased', self.ctx.market, self.ctx.freq)} "
                 f"下没有这些年份的 {self.ctx.freq} parquet）。\n"
-                "  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare），"
+                "  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；"
+                "  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare），"
                 "采完 finhack kline cache --market=<市场> --freq=<频率> 生成 parquet；\n"
                 "  或者区间写错了：核对 start_time / end_time。")
         self._klines = df

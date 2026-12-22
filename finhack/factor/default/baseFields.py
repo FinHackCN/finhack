@@ -198,7 +198,8 @@ def _kline_layout(market_data_dir, market, freq):
 
 NO_KLINE_HINT = ('【finhack】factor init 没有开始：data/market/kline/ 下没有 {market}/{freq} 的行情文件'
                  '（codebased / timebased 两个目录都是空的）。\n'
-                 '  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n'
+                 '  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；\n'
+                 '  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；\n'
                  '  已有行情文件就直接拷到 data/market/kline/（格式见 docs/数据格式.md），再重跑 finhack factor init')
 
 
