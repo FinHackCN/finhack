@@ -1,0 +1,80 @@
+name: seed-collect
+
+# 「新采数据」演示包 B：在 GitHub runner 上用 akshare 免费源（无需 token）现采 30 只 A 股 + 复权因子，
+# 按数据源接入规范校验后打包成 artifact。文档走查（docs-walkthrough.yml）与本地净室验证都可以拿它当「新数据」。
+# 东方财富对单个 IP 限流：失败自动重试 3 次（采集器断点续采，不会重抓）；某次失败不影响上一次成功保留的 artifact。
+# 手动触发：Actions → seed-collect → Run workflow（可改 limit / start_date）。
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 只抓前 N 只（默认 30）
+        default: '30'
+      start_date:
+        description: 开始日期 YYYYMMDD（默认 20190101）
+        default: '20190101'
+  schedule:
+    - cron: '0 2 * * 1'      # 每周一 02:00 UTC 重采一次，artifact 滚动更新
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装 finhack（含 akshare 免费源）
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . -q
+          pip install -e ".[akshare]" -q
+          finhack --version
+      - name: 新建项目并采集（限流自动重试，断点续采）
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '30' }}
+          START: ${{ github.event.inputs.start_date || '20190101' }}
+        run: |
+          set -u
+          finhack project create -p "$HOME/seed_b"
+          cd "$HOME/seed_b"
+          for i in 1 2 3; do
+            if finhack collector run --vendor=akshare limit="$LIMIT" with_adj=true start_date="$START"; then
+              echo "采集成功（第 $i 次）"; break
+            fi
+            rc=$?
+            echo "第 $i 次采集退出码 $rc（多为东方财富限流），5 分钟后续采"
+            [ "$i" = 3 ] && exit $rc
+            sleep 300
+          done
+          finhack check --target=data || true
+      - name: 按数据源接入规范校验
+        run: python script/validate_market_data.py "$HOME/seed_b" --freq 1d
+      - name: 打包 + sha256
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '30' }}
+          START: ${{ github.event.inputs.start_date || '20190101' }}
+        run: |
+          cd "$HOME/seed_b"
+          STAMP=$(date +%Y%m%d)
+          NAME="finhack-demo-akshare30-$STAMP"
+          mkdir -p "$HOME/$NAME"
+          cp -r data/market "$HOME/$NAME/data"
+          printf '%s\n' "# $NAME" "" "GitHub Actions（seed-collect.yml）用 akshare 免费源现采：$LIMIT 只 A 股日线（$START 起）+ 复权因子 + 股票列表 + 交易日历。" \
+            "放进项目：finhack demo init --source=$NAME.tar.gz；来源与许可见 docs/数据采集.md。" > "$HOME/$NAME/README.md"
+          (cd "$HOME" && find "$NAME" -type f | sort | xargs sha256sum > "$NAME.sha256.txt" && tar czf "$NAME.tar.gz" "$NAME" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+          cp "$HOME/$NAME.tar.gz" "$HOME/$NAME.tar.gz.sha256" "$HOME/$NAME.sha256.txt" "$GITHUB_WORKSPACE/"
+          ls -la "$GITHUB_WORKSPACE"/*.tar.gz*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: finhack-demo-akshare30
+          path: |
+            finhack-demo-akshare30-*.tar.gz
+            finhack-demo-akshare30-*.tar.gz.sha256
+            finhack-demo-akshare30-*.sha256.txt
+          retention-days: 90
+          if-no-files-found: error

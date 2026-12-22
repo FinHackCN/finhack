@@ -1,0 +1,12 @@
+.github/workflows/seed-collect.yml
+examples/demo-data/README.md
+examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz
+examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz.sha256
+finhack/core/loader/demo_loader.py
+finhack/demo/__init__.py
+finhack/demo/default/__init__.py
+finhack/demo/default/default_demo.py
+script/validate_market_data.py
+tests/test_demo_init.py
+tests/test_docs_walkthrough_r2b_20261222.py
+tests/test_seed_collect_workflow.py

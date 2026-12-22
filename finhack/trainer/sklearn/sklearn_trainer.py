@@ -29,6 +29,7 @@ from runtime.constant import DATA_DIR
 from finhack.library.db import DB
 from finhack.factor.default.factorManager import factorManager
 from finhack.trainer.trainer import Trainer, warn_empty_pred
+import runtime.global_var as global_var
 
 
 def _build_model(algorithm, param, loss='mse'):
@@ -119,6 +120,24 @@ def _build_model(algorithm, param, loss='mse'):
 
 
 class SklearnTrainer(Trainer):
+
+    def run(self):
+        """命令行入口 finhack trainer run --vendor=sklearn：原来没有这个方法（只有 functional.train 调的 start_train），
+        照文档「训练器必须用 --vendor 指定（lightgbm / sklearn）」跑 sklearn 就是 AttributeError 的 traceback（净室走查 B22）。
+        参数与 lightgbm 版同一套；算法用 algorithm=（ridge / lasso / 随机森林 …，见 MODEL_LOSS），默认 ridge。"""
+        global_var.args = self.args
+        args = self.args
+        return self.start_train(
+            market=getattr(args, 'market', 'cn_stock'),
+            freq=getattr(args, 'freq', '1d'),
+            start_date=args.start_date, valid_date=args.valid_date, end_date=args.end_date,
+            matrix_list=args.matrix_list.split(',') if getattr(args, 'matrix_list', '') else [],
+            vector_list=args.vector_list.split(',') if getattr(args, 'vector_list', '') else [],
+            label=getattr(args, 'label', 'abs'), shift=int(args.shift),
+            param=json.loads(args.param) if getattr(args, 'param', '') else {},
+            loss=getattr(args, 'loss', 'mse'), filter_name=getattr(args, 'filter_name', ''),
+            replace=getattr(args, 'replace', False),
+            algorithm=getattr(args, 'algorithm', None) or getattr(args, 'model_type', None) or 'ridge')
 
     def start_train(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                     end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,

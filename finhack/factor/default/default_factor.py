@@ -147,9 +147,20 @@ class DefaultFactor:
         stock300 = self.args.stock300.split(',')
 
         if method == "gplearn":
+            # 【2026-12-22 净室走查 B21】原来 while True 无限挖（永不退出），且 min_n / max_n 没登记 → 给了 stock25/stock300
+            # 也是 AttributeError 的 traceback（文档自己都写「直接进引擎会 AttributeError」）。现在默认只挖 max_rounds 轮
+            # （默认 1；0 = 不限），min_n / max_n 有默认值并登记进帮助。
+            max_rounds = int(getattr(self.args, 'max_rounds', 1) or 0)
+            rounds = 0
             while True:
-                min_n = int(self.args.min_n)
-                max_n = int(self.args.max_n)
+                if max_rounds and rounds >= max_rounds:
+                    print(f"因子挖掘结束：gplearn 跑了 {rounds} 轮（max_rounds={max_rounds}；0 = 不限）。结果在 factors_mining 表与因子库，dashboard「因子挖掘」页可见。", flush=True)
+                    break
+                rounds += 1
+                min_n = int(getattr(self.args, 'min_n', 5) or 5)
+                max_n = int(getattr(self.args, 'max_n', 20) or 20)
+                if max_n < min_n:
+                    min_n, max_n = max_n, min_n
                 # 已分析因子：MySQL factors_analysis；不可达则用 list_factors
                 try:
                     df_a = DB.select_to_df(
@@ -168,8 +179,9 @@ class DefaultFactor:
                 if df25 is None or df25.empty:
                     print("mining: 训练数据为空，跳过本轮"); continue
                 df25 = df25.reset_index()
-                df25['Y'] = df25.groupby('code', group_keys=False).apply(
-                    lambda x: x['close'].shift(-10) / x['open'].shift(-1))
+                # 【B21】groupby.apply 在标的池只有一只时返回的是转置后的 DataFrame（pandas 2.x），赋值直接
+                # 「Columns must be same length as key」；groupby.shift 保持索引，按 code 分组位移再相除。
+                df25['Y'] = df25.groupby('code')['close'].shift(-10) / df25.groupby('code')['open'].shift(-1)
                 df25 = df25.dropna(subset=['Y'])
 
                 df300 = factorManager.loadFactors(matrix_list=factor_list, code_list=stock300,
@@ -177,8 +189,7 @@ class DefaultFactor:
                 if df300 is None or df300.empty:
                     continue
                 df300 = df300.reset_index()
-                df300['Y'] = df300.groupby('code', group_keys=False).apply(
-                    lambda x: x['close'].shift(-10) / x['open'].shift(-1))
+                df300['Y'] = df300.groupby('code')['close'].shift(-10) / df300.groupby('code')['open'].shift(-1)
 
                 label = df25['Y']
                 train = df25.drop(columns=['time', 'code', 'Y'])

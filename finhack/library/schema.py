@@ -46,10 +46,25 @@ def structure_statements(sql: str):
 
 
 def _table_exists(table: str, conn: str) -> bool:
+    """按连接的方言查表在不在：MySQL / DuckDB 走 information_schema，SQLite 走 sqlite_master（B25）。
+    表名只允许字母数字下划线（都是 finhack_structure.sql 里的固定表名），拼进 SQL 不算注入面。"""
+    if not re.fullmatch(r'\w+', table or ''):
+        return False
     try:
-        r = DB.select_to_df(
-            "SELECT table_name FROM information_schema.tables "
-            f"WHERE table_schema=DATABASE() AND table_name='{table}'", conn)
+        from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
+        kind = str((getattr(DbAdapterFactory.get_adapter(conn), 'config', None) or {}).get('type', '')).lower()
+    except Exception:  # noqa: BLE001
+        kind = 'mysql'
+    try:
+        if kind == 'sqlite':
+            r = DB.select_to_df("SELECT name AS table_name FROM sqlite_master WHERE type='table' "
+                                f"AND name='{table}'", conn)
+        elif kind == 'duckdb':
+            r = DB.select_to_df(f"SELECT table_name FROM information_schema.tables WHERE table_name='{table}'", conn)
+        else:
+            r = DB.select_to_df(
+                "SELECT table_name FROM information_schema.tables "
+                f"WHERE table_schema=DATABASE() AND table_name='{table}'", conn)
         return r is not None and not r.empty
     except Exception:
         return False
@@ -96,6 +111,49 @@ def _unreachable_reason() -> str:
     return (str(e)[:200] if e else '不可达（连接被拒 / 超时 / 认证失败）')
 
 
+_SQLITE_LIKE = ('sqlite', 'duckdb')
+
+
+def _conn_is_sqlite_like(conn):
+    """连接配成 sqlite / duckdb 时，MySQL 方言的建表语句要转一下（B25）。探测不了就按 MySQL 处理。"""
+    try:
+        from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
+        adapter = DbAdapterFactory.get_adapter(conn)
+        return str((getattr(adapter, 'config', None) or {}).get('type', '')).lower() in _SQLITE_LIKE
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def to_sqlite_ddl(stmt):
+    """把 database/finhack_structure.sql 里的 MySQL CREATE TABLE 转成 SQLite / DuckDB 能执行的写法：
+    去掉 AUTO_INCREMENT、列级 COMMENT / COLLATE / CHARACTER SET、表级 ENGINE=… CHARSET=… COMMENT=…，
+    `DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` 只留 DEFAULT CURRENT_TIMESTAMP。
+    【2026-12-22 净室走查 B25】[finhack] 配成 sqlite 时自动补建框架表原来一律 `near "AUTO_INCREMENT": syntax error`：
+    因子分析 / 训练 / 回测记录一条都进不了库，命令却 rc 0。"""
+    import re as _re
+    out = stmt
+    out = _re.sub(r"\s+AUTO_INCREMENT", "", out)
+    out = _re.sub(r"\s+ON\s+UPDATE\s+CURRENT_TIMESTAMP", "", out, flags=_re.I)
+    out = _re.sub(r"\s+COMMENT\s+'(?:[^'\\\\]|\\\\.|'')*'", "", out, flags=_re.I)
+    out = _re.sub(r"\s+COLLATE\s+\w+", "", out, flags=_re.I)
+    out = _re.sub(r"\s+CHARACTER\s+SET\s+\w+", "", out, flags=_re.I)
+    # 表级选项：最后一个右括号之后的 ENGINE=… / DEFAULT CHARSET=… / COLLATE=… / COMMENT=…
+    m = _re.search(r"\)\s*(ENGINE|DEFAULT\s+CHARSET|COLLATE|COMMENT)\b", out, flags=_re.I)
+    if m:
+        out = out[:m.start()] + ")"
+    out = _re.sub(r"\s+DEFAULT\s+CURRENT_TIMESTAMP\s+DEFAULT\s+CURRENT_TIMESTAMP", " DEFAULT CURRENT_TIMESTAMP", out, flags=_re.I)
+    # 自增主键：`id` int NOT NULL AUTO_INCREMENT … PRIMARY KEY (`id`) → `id` INTEGER PRIMARY KEY AUTOINCREMENT
+    # （SQLite 只有这样写才会在不给 id 插入时自动编号；否则 NOT NULL 约束直接拒绝）
+    if _re.search(r"PRIMARY\s+KEY\s*\(\s*`?id`?\s*\)", out, flags=_re.I) and _re.search(r"`id`\s+int\s+NOT\s+NULL", out, flags=_re.I):
+        out = _re.sub(r"`id`\s+int\s+NOT\s+NULL", "`id` INTEGER PRIMARY KEY AUTOINCREMENT", out, count=1, flags=_re.I)
+        out = _re.sub(r",?\s*PRIMARY\s+KEY\s*\(\s*`?id`?\s*\)", "", out, count=1, flags=_re.I)
+    # UNIQUE KEY `名` (`列`(前缀)) USING BTREE → UNIQUE (`列`)：SQLite 的表内索引只认 UNIQUE(col)
+    out = _re.sub(r"UNIQUE\s+KEY\s+`?\w+`?\s*\(\s*`?(\w+)`?(?:\(\d+\))?\s*\)(?:\s+USING\s+\w+)?", r"UNIQUE (`\1`)", out, flags=_re.I)
+    # 普通索引 KEY `名` (…) / INDEX …：SQLite 不支持表内建索引，去掉（需要时单独 CREATE INDEX）
+    out = _re.sub(r",\s*(?:UNIQUE\s+)?(?:KEY|INDEX)\s+`?\w+`?\s*\([^)]*\)(?:\s+USING\s+\w+)?", "", out, flags=_re.I)
+    return out.strip()
+
+
 def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
     """把 `database/finhack_structure.sql` 里缺失的表建出来。返回 {'created': [...], 'missing_before': [...]}。
 
@@ -126,10 +184,26 @@ def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
             probe = DB.select_to_df('SELECT 1', conn)
         except Exception as e:
             return {'created': [], 'missing_before': [], 'error': f'MySQL 连接 {conn} 不可达：{str(e)[:160]}'}
+        if _conn_is_sqlite_like(conn) and (probe is None or getattr(probe, 'empty', True)):
+            # 【B25】sqlite / duckdb 的库文件还不存在时，适配器为了「读操作不落盘」直接回空表（B180）——这不是不可达，
+            # 是「库还没建」：把空文件建出来再探一次，后面的建表才有地方落。
+            try:
+                from finhack.library.config import Config
+                _path = str((Config.get_config('db', conn) or {}).get('path', '') or '')
+                if _path:
+                    _d = os.path.dirname(_path)
+                    if _d:
+                        os.makedirs(_d, exist_ok=True)
+                    open(_path, 'a').close()
+                    DbAdapterFactory_probe = DB.select_to_df('SELECT 1', conn)
+                    probe = DbAdapterFactory_probe
+            except Exception:  # noqa: BLE001
+                pass
         if probe is None or getattr(probe, 'empty', True):
             # 不记 _DONE：连接恢复后下次再试
             return {'created': [], 'missing_before': [], 'error': f'MySQL 连接 {conn} 不可达：{_unreachable_reason()}'}
         created, missing, failed = [], [], []
+        _sqlite_like = _conn_is_sqlite_like(conn)
         for table, stmt in stmts:
             if only and table not in only:
                 continue
@@ -137,7 +211,7 @@ def ensure_structure_tables(conn: str = _CONN, only=None, log=print) -> dict:
                 continue
             missing.append(table)
             try:
-                DB.exec(stmt, conn)
+                DB.exec(to_sqlite_ddl(stmt) if _sqlite_like else stmt, conn)
             except Exception as e:
                 failed.append(table)
                 log(f"【finhack】框架库缺表 {table}，自动建表失败：{str(e)[:160]}"

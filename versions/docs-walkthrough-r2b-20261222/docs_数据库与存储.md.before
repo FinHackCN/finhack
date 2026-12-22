@@ -1,0 +1,143 @@
+# 数据库与存储
+
+> **适用读者**：进阶用户与开发者 ｜ **前置**：已建项目
+
+> 面向使用者的说明：finhack 用哪几个库、各自干什么、怎么换、换了之后要注意什么。
+> 适配器层的实现细节见 `finhack/library/db_adpter/`，本文只写你能观察到的行为。
+> 文中的数字都是实测的（2026-12-13 / 12-14，NVMe 单机，5,370 行 × 11 列的全市场日线），机器不同绝对值会变，量级关系不会。
+
+读完本文你能：配好三个连接、把采集库换成 MySQL 或 DuckDB、知道什么时候该迁回 SQLite、在代码里正确使用 `DB` 接口的返回值、读懂整表替换失败与 SQLite 损坏自愈的日志。
+
+## 0. 一分钟版
+
+- **采集库**（行情、基础数据，`db.conf` 的 `[tushare]` 节）：新项目默认 **SQLite 单文件** `data/db/tushare.sqlite`，不用装、不用配。
+- **框架库**（因子分析、模型、训练记录等，`[finhack]` / `[finhackcn]` 节）：**MySQL**。`bash script/docker.sh` 一键起容器（只绑定 127.0.0.1），与新项目默认配置一致，并自动导入表结构 `database/finhack_structure.sql`；**用自建 MySQL 要先手动导一次表结构**（`mysql -u root -p <库> < database/finhack_structure.sql`）再改 `db.conf`。漏了也不要紧：库不存在会自动建，缺的表在训练 / 因子分析用到时按同一份 SQL 自动补建（`finhack/library/schema.py`，日志「框架库缺表 … 已自动建好」），但建议一次导齐。库名可以随便起（SQL 里的表名不带库名，按连接的默认库解析）。
+- **MySQL 连不上**：命令明确报错并说明怎么修，不再静默回退到内存库；确实需要旧行为时设环境变量 `FINHACK_DB_FALLBACK_SQLITE=1`。
+- **缓存**（`[redis]` 节）：Redis。不装也能跑回测，缓存自动降级成文件。
+- **DuckDB**：可以当采集库，但有三条绕不过去的限制（见第 3 节），所以不是默认。
+
+## 1. 各连接干什么
+
+| `db.conf` 里的节 | 默认 | 存什么 | 谁在读写 |
+|---|---|---|---|
+| `[tushare]` | sqlite，`data/db/tushare.sqlite` | 采集器采回来的全部数据：日线 / 周线 / 月线、复权因子、交易日历、股票列表、财务、指数、基金、期货……表名沿用 tushare 接口名（`astock_price_daily`、`astock_trade_cal`……） | 采集器写；`factor init`、dashboard、`finhack check` 读 |
+| `[finhack]` `[finhackcn]` | mysql，127.0.0.1:3307 | 框架自己的表：因子分析结果、模型与训练任务、自动训练配置等 | dashboard 与命令行读写 |
+| `[redis]` `[memcached]` | 127.0.0.1:6380 / 11211 | 运行时缓存 | 全部模块 |
+
+配置写法是 `key=value` 整行，取值不要带引号、不要加行内注释（文件按整行解析）。
+
+## 2. 换采集库后端
+
+把 `[tushare]` 节改掉即可，代码不用动——三个适配器同名方法、同一套返回形状。
+
+```ini
+# SQLite（默认）
+[tushare]
+type=sqlite
+db=tushare
+path=data/db/tushare.sqlite
+
+# 换成 MySQL（与 [finhack] 同一个容器也行）
+[tushare]
+type=mysql
+host=127.0.0.1
+port=3307
+user=root
+password=finhack
+db=tushare
+charset=utf8mb4
+
+# 换成 DuckDB
+[tushare]
+type=duckdb
+db=tushare
+path=data/db/tushare.duckdb
+```
+
+`finhack` 的部署形态是「调度器同时跑多个采集任务写库，dashboard / 因子计算同时在读」。SQLite（WAL 模式）和 MySQL 都撑得住这种读写并存；**DuckDB 撑不住**，原因见下。
+
+## 3. DuckDB 的三条限制（都实测过）
+
+1. **同一时间只允许一个进程打开库文件。** 别的进程连只读都打不开，撞上是立即失败。实测：一个进程写库期间，另一个进程的查询 4,770 次尝试 0 次成功；把写入修到每批几十毫秒之后，采集在写时另一进程的查询仍有约九成撞锁。同条件 SQLite 读 154 次 0 失败。
+   撞锁时日志里会出现一行 `DuckDB 库文件 … 正被另一个进程（PID …）打开，等了 1 秒仍未释放`——适配器先快速重试 1 秒，仍不行就按「这次查询失败」返回空结果。看到它就是有另一个进程在用这个库，等它结束，或者把 `type` 改回 `sqlite`。
+2. **库文件格式不向下兼容。** 用 DuckDB 2.x 写过的库，1.x（含生产环境在用的 1.3.2）打不开，报 `Trying to read a database file with version number 999`；1.x 内部互通（1.3.2 与 1.5.4 互读实测通过）。所以依赖里把 `duckdb` 钉在 `1.3.2`；自己升级前先确认两边版本。
+3. **「先删再写」会让文件只增不减。** 采集器每天重写当天的数据，240 轮（一年）后 DuckDB 文件 +77.7%，`CHECKPOINT` 不回收，要导出重建才能缩回去；SQLite 同条件 +1.7%。起点小（同样的数据 55 MB 对 161 MB），所以两年内总体积仍占优，但会一直涨。
+
+DuckDB 的强项是整表扫描、聚合、转 DataFrame：129 万行的表全量转 DataFrame 0.33 秒（SQLite 4.04 秒）。如果你的用法是「一个人、一次一个进程、主要做分析」，它很合适；当采集库则不合适。
+
+## 4. 已经用 DuckDB 建了库的项目：迁回 SQLite
+
+2026-12-13 之前新建的项目默认库是 DuckDB。迁回 SQLite 一条命令：
+
+```bash
+python script/migrate_duckdb_to_sqlite.py <项目目录>              # 迁移并改写 db.conf
+python script/migrate_duckdb_to_sqlite.py <项目目录> --dry-run    # 先看会迁哪些表、各多少行
+```
+
+- 旧库只读打开，一个字节不改；旧的 `.duckdb` 文件迁完还在，确认后自己删。
+- 目标 `.sqlite` 默认放在旧库旁边、同名换后缀；目标已经有内容就停下来，不覆盖。
+- 每张表搬完核对行数、每列非空个数、数值列的和，对不上就报失败（退出码 2），`db.conf` 不动。
+- 只给 `ts_code` / `trade_date` / `end_date` 建普通索引，不删重复行。
+- 改写 `db.conf` 前先备份成 `db.conf.bak-<时间戳>`，只动 `[tushare]` 段的 `type` / `path` 两行。
+- 采集任务要停掉再迁（否则撞锁，见第 3 节第 1 条）。
+
+## 5. 写入与读取的行为（`DB` 接口的契约）
+
+写代码直接调 `finhack.library.db.DB` 时，下面这些是三个适配器共同的约定：
+
+| 接口 | 成功 | 失败 |
+|---|---|---|
+| `DB.safe_to_sql(df, 表, 连接, index=False, if_exists='append')` | 返回写入的行数 | 拿不到写入锁或出错：返回 0，记一条 ERROR（不抛） |
+| `DB.delete(sql, 连接)` | 返回 `True` | SQL 出错、拿不到锁：返回 `False`，记 ERROR；**要删的表不存在也算 `True`**（没有旧数据，目的已达到）；`raise_on_fail=True` 时改成抛异常 |
+| `DB.select / select_to_list / select_to_df / select_one` | 字典列表 / 字典列表 / DataFrame / 一行字典（没行时 `None`） | 出错返回空结果并记 ERROR（不抛）——「没查到」和「查错了」在返回值上分不开，要看日志 |
+| `DB.get_table_columns(表, 连接)` | 列名列表 | 表不存在或出错返回空列表并记 ERROR；三个适配器各自实现 |
+| `DB.replace_table(目标表, 临时表, 连接)` | 返回**目标表名** | 返回**空串**，记一条 ERROR（`整表替换失败：<连接>/<表> 没有更新（原因）；现在还在用的表：…`）并把失败登记下来（`DB.pop_replace_failures()`） |
+
+- `select_one` 在三个适配器上都返回 dict / `None`；`select` 返回列表；`select_to_df` 没有行时也带回列名。`finhack check` 的数据库一节三种后端都能查。
+- **整表替换**（采集器把写完的临时表换成正式表）按事实判成败：目标表在、临时表已不在才算成功。MySQL 上两个名字在一条 `RENAME` 里一起改（原子操作，不会出现「旧表已删、新表没上位」的中间态）；上次中途断掉留下的 `_old` 表先改回原名再继续。采集结束时如果有表替换失败，命令以退出码 3 结束并列出「有 N 张表这次没有更新」——这些表里仍是上一次的数据，新数据留在 `*_tmp` 表里，排除日志里的数据库报错后重跑即可。
+- 适配器底层的 `exec_sql` 失败会被 `dbMonitor` 记成一条 ERROR 并返回 `None`，所以**别拿它的返回值当成败判据**——需要判断的调用都走上面表里的接口。
+
+`safe_to_sql` 的细节：
+
+- 列类型跟着 DataFrame 走：`float64` 存 8 字节浮点、`int64` 存 8 字节整数（三个适配器一致）；`NaN` / `None` 存 NULL，不变 0 也不变空串。
+- 不修改你传进来的 DataFrame。
+- 表里缺的列自动补上（`ALTER TABLE ADD COLUMN`）。
+- 整批一个事务：一批里有一行放不下，整批都不落库。
+- `if_exists='replace'` 删表重建，`'fail'` 表已存在时报错，`'append'` 追加。
+
+「先删当天、再追加」的采集路径靠 `DB.delete` 的返回值判断删没删：删没执行就不写这一天，检查点不前移。
+
+### SQLite 库文件损坏时的自愈
+
+只有**确证损坏**（`database disk image is malformed`）才会触发：把 `db` / `-wal` / `-shm` 整组挪到 `<库名>.corrupt.<时间戳>` 备查（`-wal` 里可能有尚未 checkpoint 的已提交事务，必须跟着一起挪、不能删），再新建一个空库；挪不动（文件被占用 / 没权限）就什么都不动——宁可不可用，也不替用户删数据。锁冲突、磁盘 IO 错误（`disk i/o error`）不算损坏，不动任何文件。看到 `.corrupt.` 文件就知道发生过什么，修复后可以从里面找回数据。
+
+## 6. 性能参考
+
+同一批全市场日线（5,370 行 × 11 列）经 `DB.safe_to_sql` 写入、经 `DB.select_*` 读出，各取 5～7 次的中位数；DuckDB 两列分别是修复之后与修复之前（2026-12-14 之前）的值：
+
+| | SQLite | DuckDB（修之后） | DuckDB（修之前） |
+|---|---|---|---|
+| 先删当天、再写一批 | 0.75 秒 | **0.09 秒** | 30.6 秒 |
+| `select_to_list` 取一天的全市场截面（5,370 行） | 11 毫秒 | 20 毫秒 | 4,950 毫秒 |
+| `select_to_df` 取同一截面 | 10 毫秒 | 13 毫秒 | — |
+| 小表点查（一次完整调用，含新建连接） | 0.76 毫秒 | 8.7 毫秒 | 9.35 毫秒 |
+| `select_one` | 0.35 毫秒 | 7.9 毫秒 | — |
+| 129 万行全表转 DataFrame | 4.04 秒 | 0.33 秒 | 同 |
+| 采集在写时另一进程读 | 正常 | 约九成撞锁 | 全部撞锁 |
+| 同数据体积 | 161 MB | 55 MB | 同 |
+| 先删再写一年后的文件体积 | +1.7% | +77.7% | 同 |
+
+MySQL 没有进这张表：生产没用它做采集库，只在测试容器（`mysql:latest`，127.0.0.1:3307）上量过同一条 `SELECT COUNT(*)`：`select_one` 约 1.0 毫秒（同一查询 SQLite 0.1 毫秒、DuckDB 8.8 毫秒，都是一次完整调用含新建连接）。
+
+DuckDB 的大批量写入和大表扫描确实更快，但每次调用多付约 8 毫秒的连接开销，而且采集任务在写时别的进程读不了。
+选型结论不变：finhack 的采集负载（每天一批、逐日先删再写、按代码 / 日期点查、采集的同时有人在读）用 SQLite；
+DuckDB 留给「单进程、重分析」的场景。
+
+## 7. 相关文件
+
+- 适配器：`finhack/library/db_adpter/`（`sqlite_adapter.py` / `mysql_adapter.py` / `duckdb_adapter.py`，统一入口 `finhack/library/db.py` 的 `DB`）
+- 框架表自愈与自动建库：`finhack/library/schema.py`
+- 失败重试与日志：`finhack/library/monitor.py` 的 `dbMonitor`
+- 新项目模板：`finhack/widgets/templates/empty_project/data/config/db.conf`
+- 迁移脚本：`script/migrate_duckdb_to_sqlite.py`
+- 测试：`tests/test_duckdb_adapter_native_write.py`、`test_duckdb_adapter_query.py`、`test_db_adapter_failure_semantics.py`、`test_duckdb_lock_conflict.py`、`test_migrate_duckdb_to_sqlite.py`、`test_v20_table_replace.py`

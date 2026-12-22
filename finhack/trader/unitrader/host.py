@@ -87,14 +87,27 @@ class UnitraderHost:
         if df is None or df.empty:
             # 【v19 2026-12-16】原来是一行 RuntimeError 的 traceback；现在说清缺什么、怎么办，命令行退出码 4
             from finhack.library.user_error import UserFacingError
+            # 【2026-12-22 净室走查 B24】行情 CSV 在、只是 parquet 缓存没建（手工拷入 / demo init 放进来的数据就是这样），
+            # 原来一律说「先采行情」，把人引向采集；现在先看区间那几年有没有 CSV，有就只让他转缓存。
+            import glob as _glob
+            base = os.path.join(str(self.ctx.project_path), 'data', 'market', 'kline', 'codebased', self.ctx.market, self.ctx.freq)
+            try:
+                _y0, _y1 = int(str(self.ctx.start_time)[:4]), int(str(self.ctx.end_time)[:4])
+            except Exception:  # noqa: BLE001
+                _y0 = _y1 = 0
+            _csv_years = [y for y in range(_y0, _y1 + 1) if _glob.glob(os.path.join(base, str(y), '*.csv'))]
+            _where = (f"（{base} 下没有 {self.ctx.start_time}~{self.ctx.end_time} 这些年份的 {self.ctx.freq} parquet 缓存）")
+            if _csv_years:
+                _how = (f"  行情 CSV 已在（{_csv_years[0]}～{_csv_years[-1]} 年目录有文件），只差 parquet 缓存——模拟盘只读缓存：\n"
+                        f"    finhack kline cache --market={self.ctx.market} --freq={self.ctx.freq}\n"
+                        f"  然后重跑本命令。")
+            else:
+                _how = ("  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；"
+                        "  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare），"
+                        "采完 finhack kline cache --market=<市场> --freq=<频率> 生成 parquet；\n"
+                        "  或者区间写错了：核对 start_time / end_time。")
             raise UserFacingError(
-                f"模拟盘区间 {self.ctx.start_time}~{self.ctx.end_time} 内 {self.ctx.market} 没有任何行情"
-                f"（{os.path.join(str(self.ctx.project_path), 'data', 'market', 'kline', 'codebased', self.ctx.market, self.ctx.freq)} "
-                f"下没有这些年份的 {self.ctx.freq} parquet）。\n"
-                "  最省事：finhack demo init（仓库自带的演示数据包，100 只 A 股 + 8 个指数 2019～2025；零网络、不用 token）；"
-                "  自己采：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare），"
-                "采完 finhack kline cache --market=<市场> --freq=<频率> 生成 parquet；\n"
-                "  或者区间写错了：核对 start_time / end_time。")
+                f"模拟盘区间 {self.ctx.start_time}~{self.ctx.end_time} 内 {self.ctx.market} 没有任何行情{_where}。\n" + _how)
         self._klines = df
         self._klines_loaded = True
 

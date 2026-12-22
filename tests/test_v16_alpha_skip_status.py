@@ -125,7 +125,9 @@ class TestComputeAlpha:
         _write_pkl(d22 / 'a_001.pkl', '2022-12-30')     # 2022 已存在 → 跳过；2023 不存在 → 去算
         monkeypatch.setattr(FM.factorManager, 'loadFactorsAuto', staticmethod(lambda *a, **k: iter(())))
         r = _compute(start='20220101', end='20231231')
-        assert r['status'] == 'empty'
+        # 【2026-12-22 净室走查 B20】第二个区间连基础字段都没有 = 无事可做，不再算「空结果」：2022 已是最新 + 2023 无数据 → skipped。
+        # 原来落 empty，在 summarize_alpha 里被当失败：重跑已算过的清单（默认窗口到「今天」越过行情末日）退出码 3、提示去 factor init。
+        assert r['status'] == 'skipped'
 
     def test_force_switch_recomputes(self, lib, monkeypatch):
         from finhack.factor.default import alphaEngine as A, factorManager as FM
@@ -149,7 +151,7 @@ class TestComputeAlpha:
         import inspect
         from finhack.factor.default import alphaEngine as A
         src = inspect.getsource(A.alphaEngine.computeAlpha)
-        assert src.count('skipped_ranges += 1') == 2
-        assert 'skipped_ranges == len(time_ranges)' in src
+        assert src.count('skipped_ranges += 1') == 2 and src.count('nodata_ranges += 1') == 1
+        assert 'skipped_ranges + nodata_ranges == len(time_ranges)' in src      # B20：无数据区间与已最新同样算无事可做
         assert '"status": "skipped"' in src
         assert '"status": "empty", "result": pd.DataFrame(), "error": last_error' in src

@@ -11,6 +11,34 @@
 
 ---
 
+## docs-walkthrough-r2 · 第二～四批 — 2026-12-22（S1.4 其余步骤集 + S1.5 Web 走查 + seed 包与 demo init；快照于 `versions/docs-walkthrough-r2-20261222/`）
+
+**改了什么:** ① `finhack trainer auto` 由 `while True` 无限随机训练改为累计 `max_models`（`args.conf [trainer]` 默认 10；`0` = 不限）后结束并打汇总行，
+`cli_spec` 登记参数与退出码，文档按真实行为改写，删模板里没有任何代码读的死目录 `factorlist/trainlist/`；② dashboard 训练后提示
+「新模型已自动评估（RankIC=?）」改读 `/api/model/evaluate` 平铺返回的 `rank_ic`，并声明 `data:` favicon（原来每次打开控制台一条 `GET /favicon.ico 404`）；
+③ 回测记录的 `server` 列由写死的作者机器名改为主机名；④ 既有计数断言 14→15（85be508 新增一处走统一入口的调用）、m11 闸测试改用仓库内按进程号命名的全新目录；
+⑤ 新增 `finhack demo init`（`finhack/demo/`、`demo_loader`、`cli_spec` 登记）：按 `.sha256` 校验 → 安全解压（拒绝 `..` / 符号链接 / 多顶层）→
+按数据源接入规范校验器逐文件验包（0 错误才拷贝）→ 放进项目 `data/market/`（已有文件默认不覆盖）；`source=` 可给本地包或 URL，不写则用仓库自带的
+`examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz`（6.0 MB：100 只 A 股 + 8 个指数 2019～2025 日线 + 列表 / 复权 / 分红 / 日历，
+指数从采集库补到 2025-12-31、去掉生产文件里每行重复两遍的问题），再没有就从 Release 下载；`project create` 的下一步、`finhack -h`、四处「缺行情」提示都先推荐它；
+⑥ `factor run` 重跑：窗口越过行情末日（默认到「今天」）时无数据区间不再被当成失败（82 个已存在被跳过 + 19 个算不出原来汇总成「全部失败」退出码 3）；
+⑦ `factor mining --method=gplearn` 由无限循环改为 `max_rounds`（默认 1）有界，`min_n` / `max_n` 有默认值并登记，标的池只有一只时 `groupby.apply` 转置导致赋值崩溃改为 `groupby.shift`；
+⑧ `SklearnTrainer` 补 `run()`（`trainer run --vendor=sklearn` 原来是 AttributeError），`algorithm=` 登记；⑨ `finhack run --steps=…,trader` 不写日期时不再把空串塞给 trader，
+`YYYYMMDD` 自动转成 trader 要的 `YYYY-MM-DD`；⑩ 模拟盘只读 parquet：行情 CSV 在、缓存没建时提示 `finhack kline cache` 而不是「先采行情」；
+⑪ `finhack/library/schema.py`：框架表自动建表按连接方言转换 DDL（sqlite / duckdb 认 `INTEGER PRIMARY KEY AUTOINCREMENT`、不认 `AUTO_INCREMENT` / `UNIQUE KEY` / `COMMENT`）、
+按方言查表是否存在、库文件不存在时先建空文件再探；⑫ 新增 `.github/workflows/seed-collect.yml`（runner 上 akshare 免费源现采 30 只 → 校验 → 打包上传 artifact，限流重试 3 次）与
+`script/validate_market_data.py`（规范校验器的命令行入口）。
+
+**为什么:** 干净环境按文档跑其余步骤集（因子 / 训练 / 回测 / 外部引擎 / 模拟盘 / 存储 / 数据源 / 扩展 / 开发）与 Web 15 页：`trainer auto` 30 分钟不结束、模型一个接一个，
+文档却写「按 trainlist 批量训练」；`factor run` 已算过的清单重跑退出码 3 还提示去 factor init；`factor mining` 与 `trainer run --vendor=sklearn` 都是 traceback；
+`finhack run --steps=factor,trader` 不写日期 102 段 traceback；模拟盘在只有 CSV 的项目里把人引向采集；用户照「已有行情文件」那条路拷数据时没有一份可用的演示数据可拷——
+`demo init` + 随仓库的 seed 包把这条路变成零网络、不用 token 的三条路之一。Web 走查抓到 RankIC=? 与 favicon 404。
+
+**判定规则:** `tests/test_docs_walkthrough_r2_20261222.py` 23 例 + `tests/test_docs_walkthrough_r2b_20261222.py` 10 例 + `tests/test_demo_init.py` 15 例 +
+`tests/test_seed_collect_workflow.py` 5 例全绿（第一批同一文件在未修的 006daef 上 13 红）；分支全量 2749 passed / 0 failed（第四批前）；干净环境实跑：
+`trainer auto max_models` 结束并汇总、`factor mining` 1 轮结束、`sklearn` 训练出 IC、`run --steps` rc 0、模拟盘缺缓存 rc 4 且指向 `kline cache`、
+`demo init` 760 个文件校验 0 错误。效果不好按回滚流程恢复（快照目录各 `.before` 还原 + 删除 NEW_FILES.txt 里的新文件 + 重启 dashboard）。
+
 ## docs-walkthrough-r2 — 2026-12-22（按文档逐条实跑第一批：模板示例模块、自定义模块帮助、指标预检、WARNING 下的结果行、compute、docker.sh；快照于 `versions/docs-walkthrough-r2-20261222/`）
 
 **改了什么:** ① 模板 `testmodule/default/default_testmodule.py` 从 2023 遗留（十几个死方法、引用私有模型 id、import 已删除的

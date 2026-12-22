@@ -197,8 +197,16 @@ def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
     with _BT_LOCK:
         old_argv = sys.argv
         sys.argv = ['finhack', 'trader', 'run', f'--vendor={vendor}', f'--project_path={proj}',
-                    f'market={market}', f'freq={freq}', f'start_time={start_date}', f'end_time={end_date}',
+                    f'market={market}', f'freq={freq}',
                     f'strategy={strategy}', f'cash={cash}', f'account_type={account_type}']
+        # 【2026-12-22 净室走查 B23】不给日期就别传空串：finhack run --steps=…,trader 不写日期时原来把 start_time=/end_time=
+        # 原样塞给 trader run → 「无法解析日期」一段 traceback。现在不传，trader 自己用 args.conf [trader] 的默认区间。
+        for _k, _v in (('start_time', start_date), ('end_time', end_date)):
+            if _v:
+                _v = str(_v).strip()
+                if len(_v) == 8 and _v.isdigit():          # 因子 / 训练那头是 YYYYMMDD，trader run 要 YYYY-MM-DD
+                    _v = f'{_v[:4]}-{_v[4:6]}-{_v[6:]}'
+                sys.argv.append(f'{_k}={_v}')
         for _k, _v in kwargs.items():
             sys.argv.append(f'{_k}={_v}')
         try:

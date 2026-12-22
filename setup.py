@@ -80,7 +80,7 @@ setup(
         # 必须在 `pip install -e .` 之后装（同上：它们的依赖声明没有上限）。引擎包各自迭代快，这里不钉版本。
         #   pip install -e ".[rqalpha]"        rqalpha（实测可用）
         #   pip install -e ".[backtrader]"     backtrader（实测可用）
-        #   pip install -e ".[zipline]"       zipline-reloaded（pip 包名与 import 名不同；未实测）
+        #   pip install -e ".[zipline]"       zipline-reloaded（pip 包名与 import 名不同；实测可用：Python 3.13 + zipline-reloaded 3.2.1）
         #   pip install -e ".[veighna]"       vnpy + vnpy_portfoliostrategy（未实测）
         #   pip install -e ".[freqtrade]"     freqtrade（未实测）
         #   pip install -e ".[nautilus]"      nautilus_trader（未实测）

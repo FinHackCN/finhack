@@ -1141,6 +1141,7 @@ class alphaEngine():
 
             all_results = []  # 收集各时间区间的计算结果，用于跨区间合并
             skipped_ranges = 0   # 【B131】「已存在 / 已不旧于依赖字段」而跳过的区间数：这是没事可做，不是失败
+            nodata_ranges = 0    # 【2026-12-22 净室走查 B20】区间里一行依赖数据都没有（如默认窗口到「今天」、行情只到 2025）也不是失败
 
             # 遍历时间区间
             for i, (range_start, range_end) in enumerate(time_ranges):
@@ -1182,10 +1183,23 @@ class alphaEngine():
                 # 统一 freq 感知加载：loadFactorsAuto 内部按 freq 自动 chunk(1m)/全量(1d)。
                 # 1d/1m 都走 _process_alpha_df（去重→列替换→eval→结果处理→存盘），消除双路径。
                 # （_prep / _prep_cols 已在区间循环之前算好——静态预检要先于任何数据加载，B132）
+                # 【B20】区间内连基础字段 close 都没有（默认窗口到「今天」而行情只到 2025）：无事可做，不是失败。
+                # 不能靠「加载了多少行」判断——按回看窗口加载时上一年的尾bar 会进来，算出来的却全是区间外的。
+                try:
+                    _base_here = factorManager.inspectFactor('close', market=market, freq=freq,
+                                                            start_date=range_start, end_date=range_end, only_exists=True)
+                except Exception:  # noqa: BLE001
+                    _base_here = None
+                if not (_base_here or {}).get('exists') and not factorManager.skipDisabled():   # FINHACK_FACTOR_FORCE=1 时照旧去算
+                    nodata_ranges += 1
+                    Log.logger.info(f"时间区间 {range_start} - {range_end} 没有基础字段数据，这个区间无事可做")
+                    continue
+                _loaded_rows = 0
                 for _chunk_df in factorManager.loadFactorsAuto(
                             matrix_list=[s.replace('$', '', 1) for s in _prep_cols],
                             code_list=code_list, market=market, freq=freq,
                             start_date=adjusted_start_date, end_date=range_end):
+                    _loaded_rows += int(len(_chunk_df)) if _chunk_df is not None else 0
                     _r = alphaEngine._process_alpha_df(_chunk_df, _prep, alpha_name,
                                                        range_start, range_end, market, freq)
                     if _r is not None and not _r.empty:
@@ -1423,7 +1437,7 @@ class alphaEngine():
                 final_result = pd.concat(all_results)
                 Log.logger.info(f"Alpha因子 {alpha_name} 全部区间完成: {len(all_results)} 个区间, 合并后数据量: {len(final_result)}, 总耗时: {computation_time:.2f} 秒")
                 return {"name": alpha_name, "status": "ok", "result": final_result}
-            elif skipped_ranges and skipped_ranges == len(time_ranges):
+            elif skipped_ranges and skipped_ranges + nodata_ranges == len(time_ranges):
                 # 【B131】每个区间都是「已是最新」被跳过的：没有可算的东西。原来落到下面的 empty（所有区间均无有效结果），
                 # 被 summarize_alpha 当成失败——输入没有变化的那天（周末 / 节假日 / 当天第二次运行）公式清单全是「失败」，
                 # 命令行退出码 3、还提示「检查基础字段是否已入库」。

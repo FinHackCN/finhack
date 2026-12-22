@@ -1,0 +1,307 @@
+# 命令行参考
+
+> **适用读者**：所有用户 ｜ **前置**：已安装
+
+读完这一页，你能查到 `finhack` 的每个模块、动作、参数、必填项、示例、退出码，以及「写错了会看到什么」。
+
+`finhack` 只有一条命令行：`finhack {module} {action} [参数…]`，共 10 个模块：`project` / `collector` / `check` / `kline` / `factor` / `trader` / `trainer` / `server`，外加两个不在全局帮助里的 `run`（统一流程编排）与 `helper`（辅助工具）。**框架命令都要在项目目录下执行**，或用 `-p /path`（`--project_path=/path`、`project_path=/path` 三种写法等价）指定项目；不在项目目录里会提示「当前目录非项目目录」并以退出码 1 结束。
+
+每个动作的帮助以命令自己的输出为准：`finhack <模块> <动作> -h` 打印的就是这个动作的参数、必填项、示例与退出码。
+
+- [约定](#约定)
+- [写错了会看到什么](#写错了会看到什么)
+- [project](#project)
+- [collector](#collector)
+- [check](#check)
+- [kline](#kline)
+- [factor](#factor)
+- [trainer](#trainer)
+- [trader](#trader)
+- [server](#server)
+- [run 与 helper](#run-与-helper)
+- [testmodule（模板示例模块）](#testmodule模板示例模块)
+
+## 约定
+
+**帮助分三层**：
+
+```bash
+finhack -h                    # 全部命令
+finhack factor -h             # 这个模块有哪些动作、每个动作的参数与示例
+finhack factor run -h         # 某个动作：参数、必填项、退出码、示例
+```
+
+**参数写法**（三种等价，按出现顺序后者覆盖前者；优先级高于配置文件）：
+
+```bash
+key=value      --key=value      --key value
+finhack trader run --vendor=backtest market=cn_stock strategy=ma_cross
+finhack trader run --vendor backtest --strategy ma_cross        # 同上
+```
+
+`--key value`（空格写法）只对登记过的参数生效，所以模块、动作、`--vendor`、参数名写错时命令能列出「可用的是哪些」并退出码 2，而不是甩一段 traceback。调试参数解析：`FINHACK_CLI_DEBUG=1 finhack …`。
+
+**参数的默认值**在项目的 `data/config/args.conf`：读取顺序 `[global]` → `[<module>]` → `[<module>-<vendor>]` → `[<module>-<vendor>-<action>]`，后取的覆盖先取的；命令行最高。每个段就是这个模块「能配的全部参数」——没写进来的键代码里用默认值；`#` 开头的是示例，去掉 `#` 才生效。取值不要带引号、不要带尾随逗号、不要加行内注释。
+
+**全局参数**：`--vendor={vendor}`（模块的供给方：tushare / akshare / backtest / unitrader …）、`-p / --project_path`、`--section={section}`、`--log_level=DEBUG…ERROR`、`--background` 后台运行、`--version`。
+
+**退出码**（写脚本、配定时任务时按它判断）：
+
+| 退出码 | 含义 | 什么时候 |
+|---|---|---|
+| 0 | 成功 | 「部分失败」也是 0，汇总里写明：`factor run` 成功 82、失败 19；tushare 部分接口无权限 |
+| 1 | 一般失败 | 未归类的异常（带 traceback）；`project create` 时目录已存在；`factor init` 有失败的标的 |
+| 2 | 用法错误 / 没有开始 | 模块、动作、`--vendor` 写错；外部回测引擎没装（`trader run --vendor=rqalpha` 等，提示里给 pip 命令）；必填参数缺失；`factor run` 没写 `task_list` / 清单不存在 / 没有基础字段 / 一条指标都没落盘；新项目里 `trader run` 不带 `--vendor` |
+| 3 | 该做的事一件都没成功 | 采集一只都没成功 / 熔断中止 / token 为空或无效 / 取股票列表失败 / 修复没有开始或中止；**采集结束有表整表替换失败**；`factor init` 一行行情都没有；`factor run` 全部公式失败 |
+| 4 | 用户侧原因，消息写清「缺什么、怎么办」，不出 traceback | 行情文件在但读不出来（`corrupt_policy=error`，默认）；回测 / 模拟盘区间内一行行情都没有；`trainer run` 的训练数据为空；采集器写后校验未通过 |
+
+`run` 动作返回非 0 的整数才会成为进程退出码；`collector fix` 失败时自己以 3 结束。读到过读不出来的行情文件时，任何命令结束前都会在 stderr 汇总本次读到的坏文件（已补回 / 带着缺口 / 跳过各几个）。
+
+**日志**：控制台 + `data/logs/`。回测每个交易日都有一行 INFO，只想要结果就加 `--log_level=WARNING`，或把 `args.conf [trader] log_level` 改成 `WARNING`（项目配置会盖过环境变量 `FINHACK_LOG_LEVEL`）。
+
+## 写错了会看到什么
+
+全部是一个新建的空项目里跑出来的真实输出（路径换成了 `~/my_project`）：
+
+```bash
+$ finhack factorr
+【finhack】没有模块 'factorr'。
+你是不是想输入 'factor'？  finhack factor -h
+内置模块: project / collector / check / kline / factor / trader / trainer / helper / server / run
+自定义模块: 在项目目录下放 <模块名>/<vendor>/<vendor>_<模块名>.py（业务类，vendor 缺省 default），可选再加 loader/<模块名>_loader.py 做动作级前后处理，然后 finhack <模块名> run（本项目路径：…）
+（退出码 2）
+
+$ finhack factor rnu
+【finhack】factor 模块没有动作 'rnu'（没写动作时按 run 处理）。
+  你是不是想输入 'run'？  finhack factor run
+  可用动作: init / run / list / show / analys / analys_all / mining / compute / stop / calc / newlist / test / todb
+  查看参数与示例: finhack factor -h   /   finhack factor <动作> -h
+（退出码 2）
+
+$ finhack trader run --vendor=nope strategy=ma_cross
+【finhack】trader 模块没有供给侧 'nope'。
+  回测用 --vendor=backtest，模拟盘 / 实盘用 --vendor=unitrader；不写 --vendor 是旧版实盘宿主（读 strategy/ 目录）
+  内置的供给侧: backtest / backtrader / default / freqtrade / lean / nautilus / rqalpha / unitrader / veighna / zipline
+    例: finhack trader run --vendor=backtest
+  自定义供给侧: 在项目目录下放 trader/nope/nope_trader.py（本项目路径：…）
+（退出码 2）
+
+$ finhack factor show
+【finhack】factor show 需要参数 factor（因子名）
+  三种写法等价：--factor=值   factor=值   --factor 值
+  例: finhack factor show --factor=alpha101_001
+  更多: finhack factor show -h
+（退出码 2）
+
+$ finhack trader run                                  # 新项目里不带 --vendor
+【finhack】trader 不写 --vendor 时用的是旧版实盘宿主，它需要 strategy/<策略名>.py 与 args.conf [trader] 里的 benchmark 等完整配置，当前项目没有。
+  · 回测：    finhack trader run --vendor=backtest market=cn_stock strategy=buyhold start_time=2024-01-02 end_time=2024-06-28
+  · 模拟盘：  finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=buyhold …
+  · 确要用旧版宿主：把策略放到 strategy/<策略名>.py，并在 data/config/args.conf 的 [trader] 里补上 benchmark
+（退出码 2）
+
+$ finhack factor run task_list=alpha101               # 还没做 factor init
+【finhack】因子计算中止（退出码 2）：cn_stock/1d 在请求区间 20160101～20261216 内没有行情基础字段数据（缺：open, high, low, close, volume）。
+公式类因子（alpha）依赖行情的 open/high/low/close/volume 等基础字段 pkl，请先完成「行情 → 基础字段入库」：
+    finhack factor init market=cn_stock freq=1d
+（前提是行情已经在 data/market/kline/ 下：用 finhack collector run --vendor=akshare（免费）或 --vendor=tushare 采集，或拷入现成的行情文件）
+（退出码 2）
+
+$ finhack factor init market=cn_stock                  # 一行行情都没有
+【finhack】factor init 没有开始：data/market/kline/ 下没有 cn_stock/1d 的行情文件（codebased / timebased 两个目录都是空的）。
+  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；
+  已有行情文件就直接拷到 data/market/kline/（格式见 docs/数据格式.md），再重跑 finhack factor init
+（退出码 3）
+
+$ finhack trader run --vendor=backtest strategy=ma_cross start_time=2025-01-02 end_time=2025-01-31
+【finhack】回测区间 2025-01-02～2025-01-31 内 cn_stock/1d 没有任何行情文件（行情目录 …/data/market 都还不存在——项目还没采过行情）。
+  先采行情：finhack collector run --vendor=akshare limit=50（免费；有 token 用 --vendor=tushare）；
+  已有行情文件就拷到 data/market/kline/（格式见 docs/数据格式.md）；
+  或者区间写错了：核对 start_time / end_time。
+（退出码 4）
+```
+
+## 环境变量（临时开关与覆盖）
+
+几乎所有设置都在项目的 `data/config/*.conf` 里；下面这些是「临时开关」或「跨项目才知道的位置」，用环境变量设，
+不设就是默认行为（macOS / Linux 用 `VAR=值 finhack …`，Windows PowerShell 用 `$env:VAR=值`）：
+
+| 变量 | 取值 | 作用 | 不设时 |
+|---|---|---|---|
+| `FINHACK_LOG_LEVEL` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | 引擎库日志（loguru 往 stderr 的那份）的级别；链式脚本里用它掐掉海量 DEBUG | DEBUG |
+| `FINHACK_CLI_DEBUG` | 任意非 `0` / `false` / `no` / `off` 的值 | 打印命令行参数解析明细 `[append_args]` | 关 |
+| `FINHACK_PROJECT_PATH` | 目录 | 不在项目目录里启动时指认项目目录（函数式 API、`python -m finhack.trainer.daily` / `evaluate` 的自测块、Lean 桥的导出脚本）；目录得像个 finhack 项目（有 `.proj` 或 `data/config/constant.conf`） | 当前目录（像项目才用） |
+| `FINHACK_CONFIG_DIR` | 目录 | 独立 / 测试环境里标签引擎找不到项目配置目录时的兜底位置 | `/tmp/dummy` |
+| `FINHACK_CACHE_TYPE` | `file` / `redis` | 临时覆盖 `core.conf` 的 `[cache] type`（Redis 连不上本来就会降级成文件缓存并告警一次） | 按 core.conf |
+| `FINHACK_KLINE_CORRUPT_POLICY` | `error` / `warn` / `skip` | 临时覆盖「行情文件读不出来时怎么办」（见 [数据格式.md](数据格式.md)） | 按 core.conf（error） |
+| `DISABLE_TIMEBASED_EARLY_EXIT` | `1` | 关闭「按 timebased 目录判断某年是否新鲜、提前结束扫描」的优化，回退到完整扫描——怀疑行情读取漏数据时用来对照 | 优化开启 |
+| `FINHACK_FACTOR_FORCE` | `1` / `true` / `yes` / `on` | 因子 / 指标全部重算，不看「已存在 / 已最新」——改了公式写法或复权口径后用 | 关 |
+| `FINHACK_INDICATOR_NAN_RATE_MAX` | 0～1 | 时序指标输入的缺失率阈值，超过就告警并拒绝入库（`0` = 有一根缺失就拒绝，`1` = 从不拒绝；见 [因子.md](因子.md)） | 0.30 |
+| `FINHACK_LABEL_ENGINE` | `dsl` / `legacy` | 标签引擎：`legacy` 整体回退旧注册表（新标签 DSL 对拍期间的回退通道） | dsl |
+| `FINHACK_RULE_MODE` | `anachronistic` / `versioned` / `static10` | 回测涨跌停校验口径（命令行 `rule_mode=` 优先）：`anachronistic` = 撮合不按涨跌停约束（既有行为）、`versioned` = 按回测日期取当时真实规则（如创业板 2020-08-24 前 10%）、`static10` = 统一按 10% | anachronistic |
+| `FINHACK_DB_FALLBACK_SQLITE` | `1` | 框架库配置缺键 / 类型未知 / 构造失败时回退到内存 SQLite 的旧行为（默认是报错并说明怎么修，见 [数据库与存储.md](数据库与存储.md)） | 报错 |
+| `FINHACK_VENDOR_PY` / `FINHACK_VENDOR_PY_<引擎>` | 解释器路径 | 外部引擎（backtrader / zipline / veighna / freqtrade …）的子进程用哪个 Python；带引擎名的大写后缀优先，如 `FINHACK_VENDOR_PY_FREQTRADE` | 当前解释器 |
+| `FINHACK_LEAN_SRC` | 目录 | Lean（外部引擎，需自行编译）的源码目录，下面要有 `Launcher/bin/Debug` | `~/Lean` |
+| `DOTNET_ROOT` | 目录 | Lean 桥编译时 .NET 的位置 | `~/.dotnet` |
+| `ZIPLINE_ROOT` | 目录 | zipline 行情包（bundle）的存放位置 | `~/.zipline` |
+| `FINHACK_DC_TASKS_YAML` | 文件 | 调度器 finhack-dc 的任务清单路径（dashboard「定时任务」页读写；本机没装 finhack-dc 时该页本来就是灰的） | 框架内置的约定位置 |
+| `FH_DS_DEBUG` | 文件路径 | rqalpha 数据源的调试日志（追加写；排障用） | 关 |
+| `FINHACK_VENDOR_DUMP` | — | 框架内部用：多引擎对账时父进程告诉 `backtest` 子进程把结果落到哪（`<目录>/<名字>` 前缀）；用户不用设 | — |
+
+这些变量都是「读一次、不校验」：写错了多数情况下等同于没设（个别会提示一次），别指望它们报错。
+
+## project
+
+```bash
+finhack project create -p ~/my_project     # 新建项目（目标目录必须不存在；模板自带三份示例策略与 cn_stock 的基础指标库）
+finhack project create                     # 不指定路径：在当前目录下建 project_<时间戳>
+```
+
+建完会打印下一步提示（先采行情、策略放哪、两个策略目录的区别）。目录已存在 → 提示换路径，退出码 1；`finhack project renew` 未实现（退出码 1）。输出样例见 [快速开始.md](快速开始.md)。
+
+## collector
+
+采集器必须用 `--vendor` 指定数据源：`akshare`（免费，无需 token；先 `pip install -e ".[akshare]"`）或 `tushare`（token 填在 `data/config/ts.conf`）。
+
+```bash
+finhack collector run --vendor=akshare limit=50     # 先抓 50 只试跑
+finhack collector run --vendor=akshare              # 去掉 limit 抓全市场（约 1 小时）
+finhack collector run --vendor=tushare              # 全量采集（空库从 2000-01-04 起逐日补齐，要跑很久；之后每天只补新交易日）
+finhack collector fix --vendor=tushare              # 检测并补采「已采过的表」里缺的交易日（只报告；auto=true 才改库）
+finhack collector fix --vendor=tushare --start_date=20250601 --end_date=20250630
+finhack collector stop --vendor=tushare             # 停止本项目的采集任务
+finhack collector save --vendor=tushare             # 把采集库里的数据导出成 CSV
+finhack collector count --vendor=tushare            # 采集库统计（表、行数、起止日期）
+finhack collector reconcile --vendor=tushare table=astock_price_adj_factor api=adj_factor like=920%.BJ
+                                                    # 按代码与数据源对账（只报告；apply=true 才改库；since=YYYYMMDD 只看这一天之后）
+```
+
+| 动作 | 退出码 |
+|---|---|
+| `run` | 0 正常；3 一只都没成功 / 熔断中止 / token 为空或无效（tushare 开工前先探测）/ 取股票列表失败；**3 也用于「有表整表替换失败」**——结束时列出「有 N 张表这次没有更新」，这些表里仍是上一次的数据，新数据留在 `*_tmp` 表，排除日志里的数据库报错后重跑即可；4 写后校验未通过 |
+| `fix` | 0 完成；3 没有开始 / 中途中止（token 无效、额度用尽），原因见上一行 |
+| `stop` / `save` / `count` / `reconcile` | 0 成功；异常时非 0 |
+
+akshare 的常用参数（`args.conf [collector-akshare]`）：`start_date=20100101`、`limit=`（只抓前 N 只）、`with_adj=true`（连复权因子一起抓）、`request_interval=0.3`（两次请求的间隔）；`backfill` / `overwrite` / `output` 等在该节里以注释示例给出。输出形如：
+
+```text
+股票列表 5582 只
+交易日历 7400 行（2010-01-04 ~ 2026-12-14）
+进度 50/50  {'done': 50, 'empty': 0, 'skipped': 0, 'failed': 0, 'adj_rows': 50, 'db_rows': 0}
+akshare 完成: {'done': 50, …}
+```
+
+已知限制：`reconcile` / `count` 只看采集库；用 akshare 默认落文件的项目里，这两条命令没有东西可统计。三条数据路径、限流与断点续采、防覆盖护栏见 [数据采集.md](数据采集.md)。
+
+## check
+
+```bash
+finhack check                       # 体检全部（data, cache, factors）
+finhack check --target=data         # 只检查其中几项（data / cache / factors，逗号分隔）
+```
+
+输出一张健康度报告（0～100 分、数据异常、同步检查点、市场数据对比矩阵），落 `data/reports/check_report.{json,md,html}`，dashboard 的「数据管理」页读它。有采集库时统计库里的表；**没有采集库（或库是空的）时按文件口径**统计 `data/market/kline/` 的行情文件（矩阵标签变成「行情年目录数 / 行情记录数(估)」，记录数是抽样估算），股票列表按 `reference/<market>/<market>_list.csv` 数——文件口径不算「数据库状态异常」，不扣分。空项目里各项都是「-」，退出码 0。
+
+## kline
+
+```bash
+finhack kline cache market=cn_stock freq=1d year=2024    # 把某年 CSV 行情转成 parquet 缓存
+finhack kline cache market=cn_stock freq=1d              # 全部年份
+finhack kline stop                                       # 停止缓存任务
+```
+
+参数：`force=true` 已有缓存也重建；`append=true` 追加而不是重建。不带 `market` / `freq` 时处理全部市场与频率；没有任何行情时提示「没有处理任何数据」，退出码 0。
+
+## factor
+
+```bash
+finhack factor init market=cn_stock                        # 行情 → 基础字段（factor run 的前置）；可选 start_date/end_date/codes/process_num
+finhack factor run market=cn_stock task_list=alpha101      # 算因子：task_list 是 factorlist/alphalist/{market}/{freq}/ 下的文件名（必填）
+finhack factor list market=cn_stock                        # 因子库里全部因子名
+finhack factor show --factor=alpha101_047 start_date=20250101 end_date=20250110   # 看一段因子值与 describe
+finhack factor analys --factor=alpha101_047 start_date=20230101 end_date=20251231  # 单因子分析（IC/IR/Sharpe/分层/相关性 → MySQL + alphalens 全景）
+finhack factor analys_all start_date=20230101 end_date=20251231                  # 对因子库里全部因子各做一遍
+finhack factor mining --method=gplearn stock25=… stock300=… start_date=20230101 end_date=20251231   # 因子挖掘
+finhack factor mining --method=chatgpt --prompt=autoalpha --model=gpt-4-1106-preview            # LLM 挖掘（要自己的 API key）
+```
+
+- `factor init`：不写日期 = 全部历史；不带 `codes=` 时按项目的股票列表取标的，列表里没有行情文件的标的会被跳过并一句汇总。退出码：0 成功；1 有失败的标的；3 没有任何产出（没行情 / 没列表，打印 3 行指引）。
+- `factor run`：不写区间 = 有基础字段的年份全算；开算前先做静态预检（无论数据怎样都算不出的公式不加载）。退出码：0 有产出（部分失败也是 0，结束时按原因归类列出失败公式）；2 没有开始（缺 `task_list` / 清单不存在 / 没有基础字段 / 清单一条都解析不到）；3 全部公式失败。
+- `factor analys_all` 只分析真正的因子：`open` / `close` / `*_hfq` / `returns` 这些基础字段和 `pred_<模型id>` 也在因子库目录里，会被跳过并打一句「跳过 N 个非因子项」（要单独看用 `factor analys --factor=<名>`）。
+- `factor show` / `analys` 必须给 `factor`；`analys` 不给日期时取近三年，输出先是一行 `factor_name:…,IC=…,IR=…,Sharpe=…,score=…`（已入 MySQL `factors_analysis`），再是 alphalens 全景（分位收益、IC 序列、自相关）。排名类因子取值大量并列时 alphalens 的等频分箱会失败，框架自动改等宽 5 档并写明。
+- `factor mining` 的 `method` / `stock25` / `stock300` 必填，缺了会提示缺什么并退出码 2；不给 `stock25` / `stock300` 直接跑会 AttributeError。gplearn 0.4.2 与 scikit-learn ≥ 1.6 的 tags 协议不兼容，由框架入口处的兼容补丁解决（日志「tags 兼容补丁已应用」）。
+- 未实现 / 已下线：`factor compute`（单股因子计算）在当前版本没有实现——命令给一句说明、退出码 2，提示改用 `factor run … codes=<代码>`（只算一只）或 `factor show`（看值）；`factor calc` 是旧动作、已下线——命令按「动作不存在」处理（退出码 2、列出可用动作，并写明改用 `factor run task_list=`，公式写进清单）。
+
+公式语法、算子表、指标库、alpha101 里算不出来的 19 条，见 [因子.md](因子.md)。
+
+## trainer
+
+训练器必须用 `--vendor` 指定：`lightgbm` 或 `sklearn`。
+
+```bash
+finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
+    start_date=20190101 valid_date=20220101 end_date=20231231 loss=l2 device=cpu \
+    matrix_list=alpha101_001,alpha101_002,alpha101_003
+finhack trainer auto --vendor=lightgbm        # 自动批量训练
+```
+
+| 参数 | 含义 | 默认（args.conf [trainer]） |
+|---|---|---|
+| `matrix_list` | 用作特征的因子名（逗号分隔，必填） | — |
+| `start_date` / `valid_date` / `end_date` | 三段的切点：训练 `[start, valid)`、验证 `[valid, end)`、预测 `[end, end+3年)`——`end_date` 之后要有因子才算得出预测 | 20160101 / 20220101 / 20230101 |
+| `label` / `shift` | 标签（`abs` 未来第 shift 日收益等；清单见 dashboard「模型训练」页） | abs / 5 |
+| `loss` | lightgbm 损失 | mse |
+| `device` | gpu / cpu（无 GPU 的机器给 cpu） | gpu |
+| `process` | 并行进程数 | 1 |
+| `replace` | 同参数的模型已有缓存时跳过；`replace=true` 重训 | False |
+
+输出：`Saved model: …/data/models/lgb_model_<model_id>.txt`、`pred 入库为因子: pred_<model_id> (N 行)`、`score(IC)=… (N 个交易日)`；训练记录进 MySQL `auto_train`（框架表缺失时按 `database/finhack_structure.sql` 自动补建）。退出码：0 成功；训练数据为空（没做 `factor init` / 因子不存在 / 三个日期不在数据区间内）退出码 4，消息原样打印（写清依次检查什么）、不出 traceback。`score(IC)` 只对「同一天截面不少于 10 只」的交易日计算，标的太少时显示 `0 个交易日`。细节见 [模型训练.md](模型训练.md)。
+
+## trader
+
+策略按市场分目录存放：`strategies/{market}/{strategy}.py`（不带 `--vendor` 的旧版实盘宿主读的是 `strategy/`，两个目录的区别见 [回测与策略.md](回测与策略.md)）。
+
+```bash
+# 回测（vendor=backtest）
+finhack trader run --vendor=backtest strategy=ma_cross start_time=2024-01-02 end_time=2025-12-31 cash=1000000
+finhack trader run --vendor=backtest strategy=ml_topn model_id=<model_id> top_n=5 hold_days=5 universe=600036.SH,000001.SZ
+finhack trader show --id=<instance_id>                      # 看一份已落盘回测的绩效摘要与最近成交（必填）
+
+# 模拟盘（vendor=unitrader；channel=paper 为本地模拟盘，其余 channel 对接交易网关）
+finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=ma_cross start_time=2025-09-01 end_time=2025-12-31
+#   paper_match=legacy（默认，当日收盘成交）| bar_replay（按下一根 bar 回放）
+
+# 外部回测引擎（rqalpha、backtrader 实测可用，需先 pip install 对应包；其余已注册、未验证，见 docs/回测与策略.md）
+finhack trader run --vendor=rqalpha market=cn_stock strategy=ma_cross
+
+# 其它
+finhack trader auto                                         # 自动交易（多进程）——涉及真实通道，确认配置后再用
+```
+
+回测常用参数（`args.conf [trader]`）：`market`、`strategy`、`freq`、`start_time` / `end_time`、`cash`（默认 1000000）、`benchmark`（缺省取 `MARKET_CONFIG`，cn_stock 是 000300.SH）、`universe`、手续费 `open_tax=0 close_tax=0.001 open_commission=0.0003 close_commission=0.0003 min_commission=5`、滑点 `slip=0.005 sliptype=pricerelated|fixed`、`order_volume_ratio=0.1`（单笔成交不超过当日成交量的 10%）、`rule_list=delist,stop,st,100,limit,slip,volume_ratio,cost,volume_num,t1`（回测规则清单）、`log_level`。策略自己的参数直接跟在命令后面（`fast=10 max_positions=5`），也可以用 `params='{json}'` 打底、命令行覆盖。
+
+退出码：0 成功（结果落 `data/backtest/<instance_id>.pkl`，日志「回测结果已保存: …」；`<instance_id>` 就是 `trader show --id=` 要的值）；4 区间内一行行情都没有；行情文件在但读不出来。结束时打印「回测绩效 - 总收益 …」「基准收益率 …」「超额收益 …」三行。模拟盘退出码 4 的情形相同，产物在 `data/paper/{run_id}/`。细节见 [回测与策略.md](回测与策略.md)、[模拟盘与实盘.md](模拟盘与实盘.md)。
+
+## server
+
+```bash
+finhack server run port=5055                   # 起 Flask server + dashboard；浏览器打开 http://localhost:5055/dashboard
+```
+
+默认端口取 `args.conf [server] port`（模板 5555）。页面说明见 [Web界面.md](Web界面.md)。dashboard 的回测在 server 进程内跑，**改了框架代码要重启 server 才生效**；重启挑没有回测在跑的时候（页面上的「运行回测」会被打断）。
+
+## run 与 helper
+
+这两个模块在 `finhack -h` 的全局帮助里没有列，但都登记了帮助：
+
+```bash
+finhack run --steps=factor,trader market=cn_stock task_list=alpha101 strategy=buyhold
+#   统一流程编排：一条命令串起 因子 → 分析 → 训练 → 回测（steps = factor,analyze,train,trader，逗号分隔）
+finhack helper run --vendor=struct           # 辅助工具（内置：struct）
+```
+
+`finhack run -h` / `finhack helper -h` 看全部参数。
+
+## testmodule（模板示例模块）
+
+`finhack testmodule run` 跑的是项目里 `testmodule/default/default_testmodule.py`——一个最小模块，演示怎么加自己的命令（见 [架构与扩展.md](架构与扩展.md)）。参数 `testarg1=… testarg2=…`。
