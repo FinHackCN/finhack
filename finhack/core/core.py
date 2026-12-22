@@ -346,6 +346,13 @@ class Core:
 
     def refresh_runtime(self):
         project_path=self.project_path
+        # 【2026-12-22 净室走查 B187】项目里的 data/cache/ 被手删（或拷项目时没拷缓存目录）时，原来任何 finhack 命令都是
+        # _atomic_write 的 FileNotFoundError traceback、退出码 1。runtime 包每次命令都按配置重新生成，目录不在就建出来。
+        _rt = os.path.join(project_path, 'data', 'cache', 'runtime')
+        os.makedirs(_rt, exist_ok=True)
+        if not os.path.exists(os.path.join(_rt, '__init__.py')):
+            with open(os.path.join(_rt, '__init__.py'), 'w') as _f:
+                _f.write('')
         # 【W4 2026-12-15 CI #8】路径写进生成的 .py 必须用 repr()：原来直接 '"' + path + '"'——Windows 路径里的反斜杠
         # 成了转义序列（D:\a\_temp → \a 是响铃、\_ 是非法转义 SyntaxWarning），BASE_DIR 变成另一个字符串，
         # 后面日志目录打不开、整个命令一启动就 traceback。POSIX 路径不含反斜杠，repr 与原来等价。

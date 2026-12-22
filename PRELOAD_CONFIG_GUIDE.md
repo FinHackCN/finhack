@@ -1,251 +1,43 @@
-# 预加载历史数据配置指南
+# 回测取数与「预加载」：真实参数与提速办法
 
-## 概述
+> **适用读者**：跑全市场 / 分钟级回测觉得慢、内存吃紧的用户 ｜ **前置**：读过 [回测与策略.md](docs/回测与策略.md) 第 4、6 节
+>
+> 2026-12 之前的本页描述的是 2023 版引擎的 `preload_data` / `preload_extra_months` 两个开关——当前代码里**没有**这两个参数，照着配不会生效。本页按当前实现重写。
 
-在回测系统中，计算技术指标（如MA、MACD等）需要足够的历史数据。为了确保有足够的历史数据，系统支持配置额外预加载前几个月的数据。
+## 1. 引擎是怎么取数的
 
-## 配置项说明
+内置引擎（`--vendor=backtest`）在 `finhack trader run` 开跑时做三件事（`finhack/trader/backtest/engine/backtest_engine.py`）：
 
-### `preload_data` (bool)
-- **默认值**: `true`
-- **说明**: 是否启用预加载功能
-  - `true`: 启用预加载，在回测开始时加载历史数据
-  - `false`: 禁用预加载，使用按需加载策略（启动更快，但可能缺少历史数据）
+1. **预校验**（`_precheck_data`）：按 `market` / `freq` / `universe` / 区间扫 `data/market/kline/`，报告 universe 覆盖率、区间内有没有行情、基准有没有入库、坏文件；缺口大时在日志开头用 WARNING 列出来（`[数据预校验]`）。
+2. **按标的加载区间内的行情**：策略给了 `self.universe` 就只加载这些标的；没给就按市场股票列表全量加载（`strategies/{市场}/{策略}.py` 的 `initialize` 里也能用 `self.get_stock_list()` 现取）。日线按年份读 CSV 或整年 parquet（单年份超过 100 个代码时自动走 parquet），分钟线读 timebased 目录的 `*_merged.csv` / parquet。
+3. **按需取因子 / 参考数据**：策略里的 `get_quotes` / `get_klines` 走 `DataInterface`（`finhack/library/data.py`），带进程内缓存与 Redis / 文件缓存（`core.conf [cache] type`）。
 
-### `preload_extra_months` (int)
-- **默认值**: `1`（减少内存占用）
-- **说明**: 额外预加载前几个月的数据
-  - 设置为 `0`: 只预加载当前月的数据（约25GB内存）
-  - 设置为 `1`: 预加载当前月 + 前1个月的数据（约50GB内存）
-  - 设置为 `3`: 预加载当前月 + 前3个月的数据（约100GB内存）
-  - 设置为 `6`: 预加载当前月 + 前6个月的数据（约175GB内存）
+所以「预加载多少」由 **`universe` 的大小** 和 **区间长短** 决定，没有单独的「预加载月数」开关。
 
-**⚠️ 内存警告**: 1分钟数据占用内存巨大，全市场（5000+股票）每月约25GB。
-建议根据可用内存调整：
-- 32GB内存：设置 `preload_extra_months: 0`
-- 64GB内存：设置 `preload_extra_months: 1`
-- 128GB内存：设置 `preload_extra_months: 3`
-- 256GB+内存：可设置 `preload_extra_months: 6`
+## 2. 能调的参数（命令行 `key=value` 或 `data/config/args.conf [trader]`）
 
-## 推荐配置
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `universe` | 空 = 策略 / 市场默认 | 回测的标的池（逗号分隔）。**全市场几千只时最有效的提速手段就是给它几十只**；不填就按策略里的 `self.universe`，再没有就全量 |
+| `freq` | `1d` | `1m` 分钟级回测读 timebased merged 文件，内存与耗时都高一个量级；日线回测别写成 `1m` |
+| `market` / `start_time` / `end_time` | — | 决定扫哪些年份目录；区间越短越快（预校验也会先告诉你区间内有没有数据） |
+| `benchmark` | `MARKET_CONFIG`（cn_stock 000300.SH） | 基准行情单独加载；没入库时不算基准 / 跟踪误差 / 信息比率（日志 WARNING） |
+| `log_level` | `INFO` | 每个交易日都有一行 INFO；只想要结果用 `WARNING`（绩效四行不受影响） |
 
-根据策略使用的技术指标类型，推荐不同的配置：
+其它回测规则参数（手续费、滑点、`rule_list`、涨跌停口径 `rule_mode` / `FINHACK_RULE_MODE`）见 [回测与策略.md §6](docs/回测与策略.md) 与 [命令行参考.md](docs/命令行参考.md) 的「环境变量」表。
 
-### 低内存配置（32GB内存）
-```yaml
-data:
-  preload_data: true
-  preload_extra_months: 0  # 只加载当前月，约25GB内存
-```
+## 3. 提速：三件按性价比排序的事
 
-### 中等内存配置（64GB内存）
-```yaml
-data:
-  preload_data: true
-  preload_extra_months: 1  # 加载2个月，约50GB内存
-```
+1. **把 parquet 缓存建起来**：`finhack kline cache --market=<市场> --freq=1d` 把年份 CSV 转成整年 parquet——单年份标的多时引擎自动走 parquet，比逐个读 CSV 快得多；采集器采完会自动转，手工拷入 / `finhack demo init` 放进来的要自己转一次（模拟盘只读缓存，必须转）。
+2. **给策略一个 universe**：`strategies/cn_stock/ma_cross.py` 的写法是 `self.universe = [...]`；或命令行 `universe=600036.SH,000001.SZ`。
+3. **缩小区间**：先跑一年确认逻辑，再放大到全区间。
 
-### 高内存配置（128GB内存）
-```yaml
-data:
-  preload_data: true
-  preload_extra_months: 3  # 加载4个月，约100GB内存
-```
+## 4. 内存与「按年读取」的两个开关
 
-### 超高内存配置（256GB+内存）
-```yaml
-data:
-  preload_data: true
-  preload_extra_months: 6  # 加载7个月，约175GB内存
-```
+- 分钟级回测的内存主要是 timebased merged 文件：一个月全市场约几 GB，按机器内存决定区间长短；日线可以忽略。
+- 怀疑行情读取漏数据时，用 `DISABLE_TIMEBASED_EARLY_EXIT=1` 关掉「按 timebased 目录判断某年是否新鲜、提前结束扫描」的优化，回退到完整扫描做对照（[命令行参考.md](docs/命令行参考.md)「环境变量」）。
+- 行情文件读不出来（损坏 / 列数不对）时默认报错并点名文件（`corrupt_policy=error`）；要带着缺口继续跑用 `FINHACK_KLINE_CORRUPT_POLICY=warn` / `skip`，见 [数据格式.md](docs/数据格式.md)。
 
-### 快速测试（不关心历史数据准确性）
-```yaml
-data:
-  preload_data: false  # 禁用预加载，启动更快
-```
+## 5. 外部引擎
 
-## 配置方式
-
-### 方式1：通过配置文件（推荐）
-
-在回测配置文件中添加：
-
-```yaml
-data:
-  data_source: "file"
-  cache_enabled: true
-  preload_data: true
-  preload_extra_months: 1  # 根据内存容量调整（0-3）
-
-trade:
-  market: "cn_stock"
-  start_time: "2024-01-02 00:00:00"
-  end_time: "2024-01-10 23:59:59"
-  frequency: "1m"
-  strategy: "MyStrategy"
-
-account:
-  initial_cash: 1000000.0
-```
-
-### 方式2：通过代码配置
-
-```python
-from finhack.trader.backtest.core.context import Context
-
-# 创建配置字典
-config = {
-    'data': {
-        'preload_data': True,
-        'preload_extra_months': 6  # 预加载前6个月的数据
-    }
-}
-
-# 创建上下文
-context = Context(config)
-```
-
-### 方式3：直接修改配置对象
-
-```python
-from finhack.trader.backtest.core.context import Context, DataConfig
-
-# 创建上下文
-context = Context()
-
-# 修改配置
-context.data_config.preload_data = True
-context.data_config.preload_extra_months = 6
-```
-
-## 使用示例
-
-### 示例1：使用默认配置（预加载前1个月）
-
-```python
-# 默认配置：preload_extra_months = 1
-# 这意味着在回测开始时，系统会自动加载：
-# - 当前月的数据
-# - 前1个月的数据
-#
-# 总共2个月的数据，约50GB内存
-# 如需更多历史数据，可手动增加配置（需确保内存充足）
-```
-
-### 示例2：禁用预加载（快速启动）
-
-```python
-config = {
-    'data': {
-        'preload_data': False  # 禁用预加载
-    }
-}
-context = Context(config)
-```
-
-### 示例3：预加载前6个月数据（长期策略）
-
-```python
-config = {
-    'data': {
-        'preload_data': True,
-        'preload_extra_months': 6  # 预加载前6个月
-    }
-}
-context = Context(config)
-```
-
-## 工作原理
-
-### 1分钟频率回测
-
-在1分钟频率的回测中：
-
-1. **回测开始时**：
-   - 系统检查 `preload_data` 配置
-   - 如果启用，预加载第一个交易日及其前N个月的数据
-   - 例如：回测从2024-01-02开始，配置 `preload_extra_months=3`
-   - 系统会加载：2024-01月、2023-12月、2023-11月、2023-10月
-
-2. **进入新月份时**：
-   - 系统检测到进入新月份
-   - 自动加载该月份及其前N个月的数据
-   - 确保每个月都有足够的历史数据
-
-### 日线频率回测
-
-日线频率回测不受此配置影响，因为日线数据量较小，加载速度快。
-
-## 注意事项
-
-### 1. 启动时间 vs 数据完整性
-
-- **启用预加载** (`preload_data: true`)：
-  - ✅ 优点：有完整的历史数据，技术指标计算准确
-  - ❌ 缺点：启动时间较长（需要加载更多数据）
-
-- **禁用预加载** (`preload_data: false`)：
-  - ✅ 优点：启动速度快
-  - ❌ 缺点：早期交易日可能缺少历史数据，导致技术指标计算不准确
-
-### 2. 内存占用
-
-额外的预加载会显著增加内存占用（全市场5000+股票，1分钟频率）：
-- 1个月数据：约25GB内存
-- 2个月数据：约50GB内存
-- 4个月数据：约100GB内存
-- 7个月数据：约175GB内存
-
-**注意**：系统已优化数据类型（float64→float32），以上数字为优化后的估算。
-
-如果内存有限，建议：
-1. **减少预加载月数**：设置 `preload_extra_months: 0` 或 `1`
-2. **使用按需加载**：设置 `preload_data: false`
-3. **减少股票池**：只加载关注的股票，而非全市场
-4. **增加物理内存**：或使用内存更大的服务器
-
-### 3. 磁盘I/O
-
-预加载会一次性读取大量数据，可能会对磁盘造成压力。如果使用SSD，影响较小；如果使用HDD，可能需要等待较长时间。
-
-## 故障排查
-
-### 问题1：仍然看到"数据被过滤"警告
-
-**原因**：某些股票的数据开始时间晚于回测开始时间。
-
-**解决方案**：
-- 这是正常的，这些股票可能是新上市或数据缺失
-- 系统会自动排除这些股票，不影响回测运行
-
-### 问题2：预加载耗时过长
-
-**原因**：配置的额外月数太多，或股票池太大。
-
-**解决方案**：
-- 减少 `preload_extra_months` 的值
-- 减少股票池的大小
-- 或者使用更快的存储（SSD）
-
-### 问题3：内存不足
-
-**原因**：预加载的数据量超过了可用内存。
-
-**解决方案**：
-- 减少 `preload_extra_months` 的值
-- 禁用预加载 (`preload_data: false`)
-- 减少股票池的大小
-
-## 总结
-
-通过合理配置 `preload_data` 和 `preload_extra_months`，可以在内存占用和数据完整性之间找到平衡：
-
-| 内存容量 | 推荐配置 | 加载月数 | 估算内存占用 |
-|---------|---------|---------|------------|
-| 32GB | `preload_extra_months: 0` | 1个月 | ~25GB |
-| 64GB | `preload_extra_months: 1` | 2个月 | ~50GB |
-| 128GB | `preload_extra_months: 3` | 4个月 | ~100GB |
-| 256GB+ | `preload_extra_months: 6` | 7个月 | ~175GB |
-
-**注意**：系统会根据可用内存自动调整预加载策略。如果检测到可用内存不足，会自动减少预加载月数。
+`--vendor=rqalpha` / `backtrader` / `zipline` 等在子进程里跑，取数同样走 `DataInterface`；子进程用哪个解释器由 `FINHACK_VENDOR_PY` / `FINHACK_VENDOR_PY_<引擎>` 决定（引擎包装在别的环境里时用），zipline 的行情包位置由 `ZIPLINE_ROOT` 决定（默认 `~/.zipline`）。

@@ -336,7 +336,7 @@ tests/                        仓库自带测试（pytest，零网络）
 docs/                         文档（见下）
 script/                       docker.sh（一键 MySQL / Redis）、migrate_duckdb_to_sqlite.py 等
 database/                     MySQL 表结构
-examples/                     示例（如：把免费源的数据写进项目库）
+examples/                     可运行示例：run_backtest.py（Python 跑回测）、data_interface_examples.py（读行情 / 复权 / 日历）、write_db_from_free_source.py（接免费源写库）；demo-data/ 演示数据包
 versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 
 <你的项目>/                   finhack project create 生成
@@ -375,7 +375,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 | [docs/架构与扩展.md](docs/架构与扩展.md) | 一条 `finhack` 命令从入口到执行怎么走、模块 / vendor / 项目模板的加载、怎么加自己的模块与数据源 |
 | [docs/常见问题.md](docs/常见问题.md) | 安装、采集、因子、训练、回测、Web 界面的常见问题 |
 | [docs/模拟盘三张表schema.md](docs/模拟盘三张表schema.md) / [模拟盘上线检查单.md](docs/模拟盘上线检查单.md) | 模拟盘委托 / 成交 / 快照三张表的字段与状态机；上线前检查单 |
-| [PRELOAD_CONFIG_GUIDE.md](PRELOAD_CONFIG_GUIDE.md) | 回测开始时预加载多少历史数据的配置 |
+| [PRELOAD_CONFIG_GUIDE.md](PRELOAD_CONFIG_GUIDE.md) | 回测取数与「预加载」：真实的 `universe` / `freq` / 缓存参数与提速办法 |
 | [CHANGELOG.md](CHANGELOG.md) | 每次行为性改动的记录：改了什么、怎么判定、怎么回滚 |
 
 2023-12 的旧 wiki（Python 3.9 / `pip install finhack` / 手改端口那一版）已下线：旧页名保留为跳转，内容与 `docs/` 同步（见上「文档」一节的 wiki 链接）。

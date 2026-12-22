@@ -158,3 +158,14 @@ class TestB25SqliteDdl:
         assert S._table_exists('factors_analysis', 'finhack') is True
         assert S._table_exists('nope_table', 'finhack') is False
         assert S._table_exists("x'; drop table y", 'finhack') is False            # 表名只允许字母数字下划线
+
+
+class TestB187MissingCacheDir:
+    def test_commands_survive_without_data_cache(self, seeded):
+        """项目里的 data/cache/ 被手删时任何命令都是 FileNotFoundError 的 traceback（退出码 1）。"""
+        import shutil
+        shutil.rmtree(os.path.join(str(seeded), 'data', 'cache'), ignore_errors=True)
+        r = _cli(['factor', 'list'], seeded)
+        assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+        assert 'Traceback' not in r.stderr
+        assert os.path.isfile(os.path.join(str(seeded), 'data', 'cache', 'runtime', 'constant.py'))
