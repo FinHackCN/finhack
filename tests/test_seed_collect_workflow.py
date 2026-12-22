@@ -59,3 +59,30 @@ class TestValidateMarketData:
     def test_missing_dir(self, tmp_path):
         r = subprocess.run([sys.executable, SCRIPT, str(tmp_path / 'nope')], capture_output=True, text=True, timeout=60)
         assert r.returncode == 2 and '目录不存在' in r.stdout
+
+
+class TestDocsWalkthroughWorkflow:
+    WF2 = os.path.join(ROOT, '.github', 'workflows', 'docs-walkthrough.yml')
+
+    def test_shape(self):
+        import yaml
+        d = yaml.safe_load(open(self.WF2, encoding='utf-8'))
+        on = d.get(True, d.get('on'))
+        assert {'push', 'pull_request', 'workflow_dispatch'} <= set(on)
+        assert 'docs/**' in on['push']['paths'] and 'setup.py' in on['push']['paths'] and 'requirements*.txt' in on['push']['paths']
+        linux = d['jobs']['quickstart-linux']
+        text = '\n'.join(s.get('run', '') for s in linux['steps'])
+        for cmd in ('pip install -e .', 'finhack project create', 'finhack demo init', 'finhack factor init', 'finhack factor run',
+                    'finhack trainer run', 'finhack trader run --vendor=backtest strategy=buyhold', 'finhack trader run --vendor=backtest strategy=ma_cross',
+                    'finhack trader show', 'finhack kline cache', 'finhack trader run --vendor=unitrader channel=paper', 'finhack server run', 'finhack check'):
+            assert cmd in text, cmd                                   # 快速开始 8 步 + 体检，每步都在
+        for key in ('sha256 校验通过', 'ok=100', 'Saved model', 'score(IC)=', '回测绩效 - 总收益', '回测结果已保存', 'run_id='):
+            assert key in text, key                                   # 每步校验关键输出，不只看退出码
+        assert 'mysql:8.0' in str(linux['services']) and 'database/finhack_structure.sql' in text   # 框架库真 MySQL + 导表结构
+        slim = d['jobs']['quickstart-slim']
+        assert set(slim['strategy']['matrix']['os']) == {'macos-latest', 'windows-latest'}
+        assert 'finhack demo init' in '\n'.join(s.get('run', '') for s in slim['steps'])
+
+    def test_demo_package_is_shipped_in_repo(self):
+        """工作流里 finhack demo init 不带 source：靠仓库自带的包（clone 即得）。"""
+        assert os.path.isfile(os.path.join(ROOT, 'examples', 'demo-data', 'finhack-demo-cn_stock-2019-2025.tar.gz.sha256'))

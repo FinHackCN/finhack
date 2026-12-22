@@ -1,0 +1,164 @@
+name: docs-walkthrough
+
+# 文档走查守卫：按 docs/快速开始.md 的 8 步在全新 runner 上从零走一遍（装 → 演示数据包 → 基础字段 → 因子 → 训练 → 回测 → 模拟盘 → Web），
+# 校验每步退出码与关键输出。改了 docs/**、setup.py、requirements*.txt 时触发——文档命令、安装依赖、演示数据包三者任一过期，这里就红。
+# macOS / Windows 各跑精简版（装 → 演示数据包 → 两只股票的因子 → 买入持有回测），让「按文档可用」在这两个系统上也有持续证据。
+# 日志与关键输出作为 artifact 上传（保留 14 天）。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'setup.py'
+      - 'requirements*.txt'
+      - '.github/workflows/docs-walkthrough.yml'
+      - 'examples/demo-data/**'
+      - 'finhack/demo/**'
+      - 'script/validate_market_data.py'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'setup.py'
+      - 'requirements*.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  FINHACK_LOG_LEVEL: ERROR
+
+jobs:
+  quickstart-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: finhack
+          MYSQL_DATABASE: finhack
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pfinhack --silent"
+          --health-interval 10s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装（docs/安装.md：升 pip → pip install -e . → pip check）
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -e . -q
+          pip check
+          finhack --version
+      - name: 1 新建项目 + 2 演示数据包（finhack project create / finhack demo init）
+        run: |
+          set -euo pipefail
+          finhack project create -p "$HOME/fh_demo" | tee step1.log
+          finhack demo init -p "$HOME/fh_demo" | tee step2.log
+          grep -q "sha256 校验通过" step2.log
+          grep -q "0 错误" step2.log
+      - name: 2b 导入框架表结构（docs/安装.md 方式二：自建 MySQL）
+        run: mysql -h127.0.0.1 -P3307 -uroot -pfinhack finhack < database/finhack_structure.sql
+      - name: 3 基础字段（finhack factor init）
+        run: |
+          set -eo pipefail
+          cd "$HOME/fh_demo"
+          finhack factor init market=cn_stock 2>&1 | tee "$GITHUB_WORKSPACE/step3.log"
+          grep -q "ok=100" "$GITHUB_WORKSPACE/step3.log"
+      - name: 4 算因子（finhack factor run task_list=alpha101）
+        run: |
+          set -eo pipefail
+          cd "$HOME/fh_demo"
+          finhack factor run market=cn_stock task_list=alpha101 2>&1 | tee "$GITHUB_WORKSPACE/step4.log" || rc=$?
+          # 82 条算得出、19 条依赖行业中性化 / 市值 / 清单笔误——部分失败是 0，全部失败才是 3
+          test "${rc:-0}" = "0"
+          ! grep -q "Traceback" "$GITHUB_WORKSPACE/step4.log"
+      - name: 5 训练（finhack trainer run）
+        run: |
+          set -eo pipefail
+          cd "$HOME/fh_demo"
+          finhack trainer run --vendor=lightgbm market=cn_stock freq=1d start_date=20190101 valid_date=20220101 end_date=20231231 \
+            loss=l2 device=cpu matrix_list=alpha101_001,alpha101_002,alpha101_003,alpha101_004,alpha101_005,alpha101_006,alpha101_007,alpha101_008,alpha101_009,alpha101_010 \
+            2>&1 | tee "$GITHUB_WORKSPACE/step5.log"
+          grep -q "Saved model" "$GITHUB_WORKSPACE/step5.log"
+          grep -q "score(IC)=" "$GITHUB_WORKSPACE/step5.log"
+          ! grep -q "Traceback" "$GITHUB_WORKSPACE/step5.log"
+          ! grep -q "degraded" "$GITHUB_WORKSPACE/step5.log"
+      - name: 6 回测（买入持有 / ma_cross）+ trader show
+        run: |
+          set -eo pipefail
+          cd "$HOME/fh_demo"
+          finhack trader run --vendor=backtest strategy=buyhold start_time=2024-01-02 end_time=2025-12-31 --log_level=WARNING 2>&1 | tee "$GITHUB_WORKSPACE/step6a.log"
+          grep -q "回测绩效 - 总收益" "$GITHUB_WORKSPACE/step6a.log"
+          finhack trader run --vendor=backtest strategy=ma_cross start_time=2024-01-02 end_time=2025-12-31 --log_level=WARNING 2>&1 | tee "$GITHUB_WORKSPACE/step6b.log"
+          grep -q "回测结果已保存" "$GITHUB_WORKSPACE/step6b.log"
+          id=$(grep -o "回测结果已保存: .*" "$GITHUB_WORKSPACE/step6b.log" | head -1 | sed 's/.*\///; s/\.pkl//')
+          finhack trader show --id="$id" | tee "$GITHUB_WORKSPACE/step6c.log"
+          grep -q "总收益" "$GITHUB_WORKSPACE/step6c.log"
+      - name: 7 模拟盘（先转 parquet 缓存，再 unitrader paper）
+        run: |
+          set -eo pipefail
+          cd "$HOME/fh_demo"
+          finhack kline cache --market=cn_stock --freq=1d 2>&1 | tail -3
+          finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=ma_cross start_time=2025-09-01 end_time=2025-12-31 2>&1 | tee "$GITHUB_WORKSPACE/step7.log"
+          grep -q "\[PAPER\] run_id=" "$GITHUB_WORKSPACE/step7.log"
+      - name: 8 Web 界面（finhack server run → /dashboard 与 /static 200）
+        run: |
+          cd "$HOME/fh_demo"
+          (finhack server run port=5055 > "$GITHUB_WORKSPACE/step8.log" 2>&1 &)
+          for i in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:5055/dashboard && break; sleep 2; done
+          curl -sf -o /dev/null -w "dashboard %{http_code}\n" http://127.0.0.1:5055/dashboard
+          curl -sf -o /dev/null -w "static %{http_code}\n" http://127.0.0.1:5055/static/echarts.min.js
+          curl -sf -o /dev/null -w "home %{http_code}\n" http://127.0.0.1:5055/
+      - name: 9 体检（finhack check）
+        run: cd "$HOME/fh_demo" && finhack check 2>&1 | tee "$GITHUB_WORKSPACE/step9.log" | tail -5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docs-walkthrough-linux
+          path: step*.log
+          retention-days: 14
+
+  quickstart-slim:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -e . -q
+          finhack --version
+        shell: bash
+      - name: 新建项目 + 演示数据包 + 两只股票的基础字段与因子 + 买入持有回测
+        shell: bash
+        run: |
+          set -eo pipefail
+          finhack project create -p "$HOME/fh_demo" > step1.log
+          finhack demo init -p "$HOME/fh_demo" 2>&1 | tee step2.log
+          grep -q "0 错误" step2.log
+          cd "$HOME/fh_demo"
+          printf '($close / $open)\n' > data/config/factorlist/alphalist/cn_stock/x1d/tiny
+          finhack factor init codes=600036.SH,000001.SZ 2>&1 | tee step3.log
+          finhack factor run task_list=tiny codes=600036.SH,000001.SZ start_date=20240101 end_date=20241231 2>&1 | tee step4.log
+          finhack trader run --vendor=backtest strategy=buyhold start_time=2024-01-02 end_time=2024-06-28 --log_level=WARNING 2>&1 | tee step6.log
+          grep -q "回测绩效 - 总收益" step6.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docs-walkthrough-${{ matrix.os }}
+          path: step*.log
+          retention-days: 14
