@@ -67,6 +67,13 @@ def _progress_of(t):
     return {'total': total, 'done': done, 'pct': min(pct, 100) if total else 0}
 
 
+class TaskFailure(RuntimeError):
+    """任务「按设计失败」：消息本身就是给用户看的（子进程退出码 + 子进程最后几行输出），不要带 Python traceback。
+    【2026-12-22 净室走查 B26】Web 走查实测：数据管理页点「增量采集」而项目没填 token，子进程以退出码 3 结束并打印了
+    「采集没有开始：ts.conf 里没有填 token · 没有 token 用免费源 …」，页面右上角却弹「失败: … Traceback (most recent call last): File …/tasks.py」——
+    用户看到的是框架内部的调用栈，不是怎么办。"""
+
+
 def create_task(func, *args, **kwargs):
     """创建异步任务。返回 task_id。"""
     task_id = str(uuid.uuid4())[:8]
@@ -111,7 +118,7 @@ def create_task(func, *args, **kwargs):
         except Exception as e:
             with _lock:
                 _task_store[task_id]['status'] = 'error'
-                _task_store[task_id]['error'] = str(e) + '\n' + traceback.format_exc()
+                _task_store[task_id]['error'] = str(e) if isinstance(e, TaskFailure) else str(e) + '\n' + traceback.format_exc()
                 _task_store[task_id]['finished_at'] = time.time()
         finally:
             _flog.Log = _OrigLog

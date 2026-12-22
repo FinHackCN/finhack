@@ -1,0 +1,4 @@
+docs/assets/backtest-report-trades.png   （回滚 = git checkout 74c4830 -- docs/assets/backtest-report-trades.png)
+docs/assets/data-management-2.png   （回滚 = git checkout 74c4830 -- docs/assets/data-management-2.png)
+docs/assets/demo-cli.gif   （回滚 = git checkout 74c4830 -- docs/assets/demo-cli.gif)
+docs/assets/demo-dashboard.gif   （回滚 = git checkout 74c4830 -- docs/assets/demo-dashboard.gif)

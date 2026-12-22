@@ -6,7 +6,11 @@
 
 左侧 15 个页面按「首页 / 因子 / 策略 / 模型 / 系统」分组，顶栏是全局的市场 / 频率切换、搜索、收藏、最近通知。下面的截图来自一份演示项目（按 [快速开始.md](快速开始.md) 搭的 100 只 A 股项目），数据不同，图里的数字自然不同。
 
-![dashboard 走一遍：研究首页 → 因子分析 → 因子研究 → 回测报告 → 模拟盘](assets/demo-dashboard.gif)
+![dashboard 走一遍：研究首页 → 因子分析 → 回测中心](assets/web-dashboard.gif)
+
+<video controls src="assets/web-dashboard.webm" width="100%"></video>
+
+录屏是真实项目（演示数据包：100 只 A 股 + 8 个指数 2019～2025）在 1280×800 下的操作，GIF 限帧后 ≤2 MB；更清楚的画面看各页的静态截图（DPR=2）。
 
 页面文件按「项目 `data/reports/dashboard.html` → 框架内置（`finhack/widgets/dashboard/dashboard.html`）」的顺序取，`/static/` 下的 js 同理；新建项目不再拷贝自己的副本，用的就是框架内置那份——所以 `pip install -e .` 升级后重启 `finhack server run`，页面就是最新的。
 
@@ -27,6 +31,12 @@
 
 ### 因子研究
 
+![深度分析结果：Testing 检查 / 分位净值 / IC 衰减](assets/factor-research-depth.png)
+
+![输入 alpha101_047 点「深度分析」](assets/web-factor-research.gif)
+
+<video controls src="assets/web-factor-research.webm" width="100%"></video>
+
 ![因子研究](assets/factor-research.png)
 
 WorldQuant 式的单因子深度分析：输入因子名与起止日期，点「深度分析」（因子多、标的多时要等一会儿）。
@@ -38,15 +48,25 @@ WorldQuant 式的单因子深度分析：输入因子名与起止日期，点「
 
 ### 因子分析
 
+![因子分析榜](assets/factor-analysis.png)
+
 ![因子分析](assets/factor-analysis.png)
 
 `finhack factor analys` / `analys_all` 入库的分析记录榜单：每个因子每个周期的 IC / IR / 夏普 / 覆盖度 / 换手 / 得分，按市场 / 频率 / 来源筛选，可按 IC 下限、只看 IC≥、只看因子等条件过滤；点表头排序；点「分析 ›」按该行的区间口径进因子研究；「删记录」删掉选中的分析记录。
 
 ### 因子挖掘
 
+![因子挖掘](assets/factor-mining.png)
+
 LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 → 留档。需要自己的 API key（LLM 两条路）；gplearn 与 scikit-learn ≥ 1.6 的 tags 协议不兼容，框架在入口处自动打兼容补丁。页面本身：选方法 / 模型 / 提示词（autoalpha 等）/ 日期 →「开始挖掘」，下方「挖掘结果」列出挖出的公式与得分，可一键入库或进深度分析。
 
 ### 因子资产
+
+![「新建因子」：输入公式直接入库](assets/dialog-new-factor.png)
+
+「🩺 体检」扫因子库目录：坏文件、空 pkl、陈旧因子逐项列出来。
+
+![因子库体检](assets/dialog-factor-health.png)
 
 ![因子资产](assets/factor-assets.png)
 
@@ -56,11 +76,19 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 
 ![指标管理](assets/indicator-manager.png)
 
+点开一个模块进入源码编辑器（Monaco）：左侧函数清单，右侧源码，保存时语法校验 + 预检（`/api/indicator_precheck`，检测函数变动与受影响下游）+ 快照到 `.versions/`；改完要重算才生效。
+
+![指标源码编辑器](assets/indicator-editor.png)
+
+![保存前的变更预检：列出函数变动与受影响下游](assets/indicator-precheck.png)
+
 项目 `indicators/` 下的指标模块（按市场 / 频率）：模块名、路径、指标数、入库数、最后修改；点模块看源码与该模块定义的指标；「批量计算」把选中模块的指标算入库，`__init__.py` / `all` 是分组清单；可新建模块、保存（带预检：语法、依赖字段、冲突）。
 
 ## 策略
 
 ### 策略库
+
+![「新建策略」：起名 + 选模板（双均线 / 买入持有 / 空白）](assets/dialog-new-strategy.png)
 
 ![策略库](assets/strategy-library.png)
 
@@ -74,7 +102,11 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 
 | | |
 |---|---|
-| ![回测报告：净值与回撤](assets/backtest-report-charts.png) | ![回测报告：每日资产与交易记录](assets/backtest-report-trades.png) |
+| ![策略编辑器一键回测：源码 + 完整绩效指标](assets/backtest-report-charts.png) | ![quantstats 报告页](assets/backtest-report-quantstats.png) |
+
+![从策略库打开 buyhold → 运行回测 → 看结果](assets/web-backtest-run.gif)
+
+<video controls src="assets/web-backtest-run.webm" width="100%"></video>
 
 报告内容：总收益 / 夏普 / 最大回撤 / 年化四张卡；「完整绩效指标」（基准相对、收益性、风险、交易四组）；净值曲线（策略 / 基准 / 超额）、回撤、每日资产 / 持仓 / 盈亏、交易记录（买卖、成交时间、数量、价格）；可切换 quantstats 报告、下载 pkl。报告对应的策略与编辑器里打开的不一致时，顶部会提示「直接改代码会改错文件」。
 
@@ -92,6 +124,14 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 
 ### 模拟盘
 
+![从模拟盘页发起一次运行](assets/dialog-paper-run.png)
+
+![某次运行的三张表：委托 / 成交 / 快照](assets/paper-trading-tables.png)
+
+![点开「三张表」看委托、成交与日终快照](assets/web-paper.gif)
+
+<video controls src="assets/web-paper.webm" width="100%"></video>
+
 ![模拟盘](assets/paper-trading.png)
 
 `finhack trader run --vendor=unitrader channel=paper` 的每次运行一行（策略、撮合模式、区间、收益、期末权益、委托 / 成交 / 快照数）；「三张表 ›」看明细：净值 / 持仓 / 盈亏曲线，委托 / 成交 / 快照三张表（可复制 CSV、与 native 对账）；页顶「发起模拟盘」直接在页面上跑一次。
@@ -108,6 +148,8 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 
 ![模型训练](assets/model-training.png)
 
+![配好特征与日期点「开始训练」：任务日志实时滚动，训练完提示 RankIC](assets/model-training-run.png)
+
 - 特征因子（手输或「选择」从因子库勾选）、算法（LightGBM / sklearn）、损失、标签（abs / rnd …）、市场 / 频率、三个日期（验证 / 训练 / 预测）、shift。
 - LightGBM 超参：学习率、叶子数、估计器轮数、早停轮数等；「⚙ 超参搜索」。
 - 特征预处理（cs_rank / cs_zscore / ts_rank / winsorize …）与训练模式：单窗口 / 滚动 walk-forward；「存模板」把当前配置存成模板。
@@ -123,9 +165,11 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 
 ### 数据管理
 
-| | |
-|---|---|
-| ![数据管理（上）](assets/data-management.png) | ![数据管理（下）](assets/data-management-2.png) |
+![数据管理](assets/data-management.png)
+
+数据供应卡按源列「供什么 / 应到 / 最新到货 / 状态」：只接了部分源的项目，没接的源显示「未接入」而不是满屏红；按年份 CSV 落盘的数据（`finhack demo init`、手工拷入、`collector save` 导出）也认。
+
+![没填 token 时点「增量采集」：任务失败提示直接是 CLI 打的「缺什么、怎么办」](assets/data-management-collect.png)
 
 - 健康检查卡：0～100 分（`finhack check` 的报告），「重新检查」。没有采集库、行情按文件存放的项目按文件口径体检，不因「没有库」扣分。
 - **数据供应**：每个行情源（QMT / 掘金 / tushare / akshare …）该哪天到、到没到——按近两个月的数据文件与交易日历推算；项目还没接过任何行情源时显示引导。
@@ -134,6 +178,8 @@ LLM（GPT / Kimi）或遗传规划（gplearn）生成公式 → 计算并分析 
 - 存储分布（按目录 / 按扩展名）。
 
 ### 定时任务
+
+![定时任务](assets/cron-tasks.png)
 
 本机调度器（finhack-dc）的任务表：任务名、类型、命令、最近 / 上次 / 上次结果、下次运行，「运行 / 停用 / 编辑 / 日志」，「新建任务」。调度器是另一个服务（finhack-dc，不在本仓库里），没装时这页为空、首页调度器状态为灰，其余功能不受影响。
 

@@ -150,3 +150,55 @@ def test_config_reference_is_generated_from_the_current_template():
     assert actual == expected, (
         "docs/配置参考.md 与模板生成的结果不一致：模板配置改了就运行 `python script/gen_config_reference.py --write`，"
         "并把生成结果和模板改动放进同一个提交")
+
+
+# ---------------------------------------------------------------------------
+# 影像（S5.3）：docs/assets 里每个文件都被某页或 README 引用；单文件 ≤ 2 MB（录屏 GIF 拆段 / 限帧后的硬上限，
+# 原来 demo-dashboard.gif 7.7 MB）；GIF 帧数 ≤ 400（体积失控的第一道闸）；文件名是英文 slug。
+# ---------------------------------------------------------------------------
+ASSETS = os.path.join(DOCS, "assets")
+MAX_BYTES = 2 * 1024 * 1024
+MAX_GIF_FRAMES = 400
+
+
+def _gif_frames(path):
+    n, size = 0, os.path.getsize(path)
+    with open(path, 'rb') as f:
+        data = f.read()
+    i = 0
+    while True:
+        i = data.find(b'\x21\xf9\x04', i)          # Graphic Control Extension：每帧一个
+        if i < 0:
+            break
+        n += 1
+        i += 3
+    return n
+
+
+def test_assets_are_referenced_small_and_slugged():
+    problems = []
+    texts = [read(README)] + [read(os.path.relpath(p, ROOT)) for p in pages()]
+    for name in sorted(os.listdir(ASSETS)):
+        p = os.path.join(ASSETS, name)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.(png|gif|webm|jpg|jpeg|svg)", name):
+            problems.append(f"assets 文件名不是英文 slug：{name}")
+        if not any(name in t for t in texts):
+            problems.append(f"assets 里没有页面引用：{name}")
+        if os.path.getsize(p) > MAX_BYTES:
+            problems.append(f"assets 文件超过 2 MB：{name}（{os.path.getsize(p) / 1048576:.2f} MB）")
+        if name.endswith('.gif'):
+            fr = _gif_frames(p)
+            if fr > MAX_GIF_FRAMES:
+                problems.append(f"GIF 帧数超过 {MAX_GIF_FRAMES}：{name}（{fr} 帧）")
+    assert problems == [], problems
+
+
+def test_recordings_cover_the_quickstart_steps():
+    """快速开始的 8 步每一步都有一段终端录屏（S5.2：安装验证、建项目、demo init、采/放行情、factor、trainer、回测、模拟盘、check）。"""
+    names = set(os.listdir(ASSETS))
+    for slug in ('demo-install', 'demo-project', 'demo-demo-init', 'demo-factor', 'demo-trainer', 'demo-backtest', 'demo-paper', 'demo-check',
+                 'web-dashboard', 'web-backtest-run'):
+        assert any(n.startswith(slug + '.') for n in names), f'缺录屏 {slug}'
+    quick = read('docs/快速开始.md')
+    for slug in ('demo-install.gif', 'demo-project.gif', 'demo-demo-init.gif', 'demo-factor.gif', 'demo-trainer.gif', 'demo-backtest.gif', 'demo-paper.gif'):
+        assert slug in quick, f'快速开始没有嵌入 {slug}'

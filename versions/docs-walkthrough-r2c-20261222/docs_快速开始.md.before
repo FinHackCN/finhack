@@ -1,0 +1,294 @@
+# 快速开始
+
+> **适用读者**：新用户 ｜ **前置**：已按安装装好；有一份行情，或能联网用 akshare 采一小段
+
+十分钟从零跑到有结果的回测和模拟盘。每条命令的输出都是 2026-12-16 在一台 Ubuntu 机器上按原样执行得到的（Python 3.13，路径换成了 `~/my_project`）；装还没装的话先看 [安装.md](安装.md)。
+
+- [0. 准备：三种数据来源](#0-准备三种数据来源)
+- [1. 新建项目](#1-新建项目)
+- [2. 采行情](#2-采行情)
+- [3. 行情 → 基础字段](#3-行情--基础字段)
+- [4. 算因子](#4-算因子)
+- [5. 训练模型](#5-训练模型)
+- [6. 回测](#6-回测)
+- [7. 模拟盘](#7-模拟盘)
+- [8. 打开 Web 界面](#8-打开-web-界面)
+- [9. 本页演示数据是怎么来的](#9-本页演示数据是怎么来的)
+- [10. 下一步](#10-下一步)
+
+## 0. 准备：四种数据来源
+
+| 路径 | 需要什么 | 适合 |
+|---|---|---|
+| **演示数据包**（`finhack demo init`） | 什么都不装、不用网络、不用 token（包随仓库自带） | 10 分钟跑通本页：100 只 A 股 + 8 个指数 2019～2025 日线，数字与本页一致 |
+| **免费源**（东方财富，经 akshare） | `pip install -e ".[akshare]"`，不用任何 token | 自己采一遍；全市场约 1 小时 |
+| **tushare** | 把 token 填进 `data/config/ts.conf` | 全量基本面 + 行情；空库首次要跑很久 |
+| **已有行情文件** | 什么都不装 | 按 [数据格式.md](数据格式.md) 把行情放进 `data/market/kline/`、参考数据放进 `data/market/reference/` |
+
+三条路落成同一套文件，后面的步骤完全一样；只有两件事要先知道：
+
+- **分红送股文件**：回测入账分红送股只读 `data/market/reference/cn_stock/astock_finance_dividend.csv`（tushare 采集器的 `dividend` 步骤采的就是它；akshare 免费源没有这一步）。没有它回测照常跑，但持仓期间除息的收益会少算——本页第 6 步的数字是带着它跑出来的（少了它 ma_cross 是 96.19%，不是 80.78%）。照本页复现，就把 [数据格式.md §1.5](数据格式.md) 说的分红送股文件一起放进去。
+- **已有行情文件这条路**：放进 CSV 之后、跑第 7 步模拟盘之前，先执行一次 `finhack kline cache market=cn_stock freq=1d`（模拟盘只读 parquet 缓存；采集器采完会自动转缓存，手工拷进来的要自己转一次；回测引擎不挑，直接读年份 CSV）。
+
+## 1. 新建项目
+
+```bash
+finhack project create -p ~/my_project && cd ~/my_project
+```
+
+```text
+创建完毕！项目路径为 ~/my_project
+接下来：
+  1. cd ~/my_project          # 框架命令都要在项目目录下执行（或用 -p 指定路径）
+  2. 数据库与缓存：采集库默认是 SQLite 单文件 data/db/tushare.sqlite，不用装、不用配；
+     MySQL 与 Redis 给入库 / 训练 / 缓存用：data/config/db.conf 默认对应仓库 script/docker.sh 创建的容器
+     （MySQL 127.0.0.1:3307、Redis 6380，口令 finhack）；没有的话先在仓库根目录运行: bash script/docker.sh
+     用自建 MySQL/Redis，就把 db.conf 里的端口和口令改成你自己的
+  3. 采集行情，二选一: …
+  4. 行情 -> 基础字段入库: finhack factor init
+  5. 计算因子: finhack factor run
+  6. 回测: finhack trader run --vendor=backtest
+     策略放 strategies/{市场}/{策略名}.py（模板自带 buyhold / ma_cross / ml_topn）；
+     strategy/ 是旧版实盘宿主的目录，新项目不用管它（两个目录的区别见 strategy/README.md）
+     之后: finhack trainer run（训练模型）→ finhack server run（Web 界面）
+更多命令: finhack -h
+```
+
+项目目录里有什么：`data/config/`（所有配置）、`data/market/`（行情）、`data/factors/`（因子）、`strategies/cn_stock/`（三份示例策略）、`indicators/`（指标库）；`strategy/` 是旧版实盘宿主的目录，新项目不用管（区别见其中的 `README.md`）。全部参数都在 `data/config/args.conf`，每个段就是这个模块能配的全部参数。
+
+## 2. 行情数据
+
+**最省事：演示数据包**（推荐第一次走本页用它；仓库自带，零网络、不用 token）：
+
+```bash
+finhack demo init            # 校验 sha256 → 解压 100 只 A 股 + 8 个指数 2019～2025 日线 + 列表 / 复权 / 分红 / 日历到 data/market/ → 按数据源接入规范逐文件校验
+```
+
+```text
+sha256 校验通过：e568497f33e416de…  finhack-demo-cn_stock-2019-2025.tar.gz
+演示数据包 finhack-demo-cn_stock-2019-2025：760 个文件，新放入 760 个，已存在跳过 0 个
+按数据源接入规范校验包内 759 个文件：0 错误
+行情已在 …/fh_demo/data/market
+接下来：finhack factor init（行情 → 基础字段入库），然后按 docs/快速开始.md 第 4 步往下走。
+```
+
+包的来源、范围与许可见 `examples/demo-data/README.md`；已存在的文件默认不覆盖（要覆盖加 `force=true`）；没有随包的 `.sha256` 时不解压（`skip_verify=true` 才放行）；想用自己的包 `--source=/路径/xxx.tar.gz` 或 URL。
+
+**自己采（免费源）**：
+
+```bash
+pip install -e ".[akshare]"                       # 在仓库目录下装一次就行
+finhack collector run --vendor=akshare limit=50   # 先抓 50 只试跑
+```
+
+采集器会依次：拉全市场股票列表（写到 `data/market/reference/cn_stock/cn_stock_list.csv`）→ 交易日历 → 逐只抓日线（2010-01-01 起到今天）和复权因子，写成 `data/market/kline/codebased/cn_stock/1d/<年>/<代码>.csv`，结束时一句汇总 `akshare 完成: {'done': 50, …}` 并把 CSV 转成 parquet 缓存。想抓全市场就去掉 `limit`（约 1 小时）。
+
+会遇到的几件事：东方财富对单个 IP 限流，报 `Push2RateLimitError` 时等几分钟再跑（断点续采，不会重抓）；取股票列表失败时命令不会开始（退出码 3，不请求行情、不写文件）；一个项目里已经有 1000 只以上该市场的数据时默认拒绝重跑（防覆盖），确认要覆盖加 `overwrite=true`。
+
+有 tushare token 的话把 token 填进 `data/config/ts.conf`，然后 `finhack collector run --vendor=tushare`——这是**全量**采集（十几步、全市场、空库从 2000-01-04 起逐日补齐），要跑很久；积分低的 token 会有一部分接口报「没有访问该接口的权限」，采集器跳过并在日志里写明；token 为空 / 无效时开工前就报「怎么办」并以退出码 3 结束。
+
+![命令行走一遍：版本 → 体检 → 因子列表 → 回测 → 模拟盘](assets/demo-cli.gif)
+
+## 3. 行情 → 基础字段
+
+```bash
+finhack factor init market=cn_stock          # 不写 start_date/end_date = 全部历史
+```
+
+```text
+[factor init] cn_stock/1d: 100 个标的, start_date=20190101（2019 是行情里最早的年份；不写 start_date = 全部历史） end_date=不限, 8 进程
+  进度 100/100 ok=100 err=0 empty=0 (3s)
+[factor init] 完成: cn_stock/1d ok=100 err=0 empty=0 rows=169032 耗时 3s
+基础字段已入库：cn_stock/1d 成功 100 个标的（空行情 0，失败 0），用时 3s。
+接下来可以计算因子了：finhack factor run market=cn_stock freq=1d task_list=<清单名>
+```
+
+这一步把行情整理成因子库里的「基础字段」，每只每年一个 pkl：`open / high / low / close / volume / amount`（开高低收 / 量 / 额；量已换成「股」、额「元」。A 股、场内基金这些有复权因子的市场，价格是**前复权**价；没有复权因子的市场是原始价）、`open_hfq / close_hfq / vwap_hfq …`（**后复权**价）、`vwap`（成交额 ÷ 成交量）、`returns`（日收益率），共 13 个字段。alpha101 清单里的 `open_0 / close_0` 不在这一步——它们是第 4 步 `factor run` 算出来的公式因子。后面的因子、训练、回测都从这里取数。
+
+- 不写 `start_date` / `end_date` = 全部历史（演示项目是 2019～2025 共 169,032 行）；只算一段就写 `start_date=20240101 end_date=20251231`。
+- 项目里一行行情都没有时不会逐只去跑：直接提示「先采集 / 拷入行情」并以退出码 3 结束。
+- 用 `codes=600036.SH,000001.SZ` 只算几只试跑。
+- 如果股票列表是全市场的、但只有部分标的有行情（比如刚 `limit=50`），没有行情文件的标的会被跳过并一句汇总（`股票列表 5929 只，其中 5829 只 … 已跳过`），有行情的照常算完。
+
+## 4. 算因子
+
+```bash
+finhack factor run market=cn_stock task_list=alpha101          # 不写区间 = 有基础字段的年份全算；限定就加 start_date=20190101 end_date=20251231
+```
+
+```text
+【finhack】alpha 公式 101 条：成功 82、失败 19（失败清单按原因归类，各原因最多列 12 条）：
+  - 未实现算子/未知函数(indclass)：17 条  alpha101_048, alpha101_058, alpha101_059, …
+  - 未实现算子/未知函数(cap)：1 条  alpha101_056
+  - 公式语法错误：1 条  alpha101_079
+```
+
+`task_list` 是 `data/config/factorlist/alphalist/cn_stock/x1d/` 下的文件名（模板自带 `alpha101`，一行一条公式）；结果落在 `data/factors/matrix/cn_stock/1d/<年>/<代码>/<因子名>.pkl`。19 条失败是已知问题（17 条要用行业中性化 `indclass`、1 条要市值 `cap`、1 条是清单里的笔误），其余 82 条照常；「部分失败」的退出码仍是 0，全部失败才是 3。
+
+```bash
+finhack factor list market=cn_stock          # 列出因子库里全部因子名
+finhack factor show --factor=alpha101_047 start_date=20250101 end_date=20250110
+```
+
+```text
+                               alpha101_047
+time                code
+2025-01-02 09:30:00 000001.SZ     -0.500605
+                    000002.SZ     -0.628647
+                    …
+```
+
+想让 dashboard 的「因子分析」榜和研究首页的 Top 因子有数据，再跑一次 `finhack factor analys_all start_date=20230101 end_date=20251231`（每个因子几秒到十几秒，因子多时耐心等；`open` / `close` 这些基础字段和 `pred_<模型id>` 不是因子，会跳过）。
+
+## 5. 训练模型
+
+```bash
+finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
+    start_date=20190101 valid_date=20220101 end_date=20231231 loss=l2 device=cpu \
+    matrix_list=alpha101_001,alpha101_002,alpha101_003,alpha101_004,alpha101_005,alpha101_006,alpha101_007,alpha101_008,alpha101_009,alpha101_010
+```
+
+```text
+Saved model: …/data/models/lgb_model_<model_id>.txt
+pred 入库为因子: pred_<model_id> (48295 行)
+score(IC)=0.0103 (479 个交易日)
+```
+
+`end_date` 是「训练 + 验证」的终点；预测段 = `[end_date, end_date + 3 年)`，这一段要有因子才算得出来——所以第 3、4 步不要把 `end_date` 卡在 `end_date` 上（演示项目算到了 2025 年底）。训练产物有三样：模型文件、**预测值**（存成因子 `pred_<model_id>`，回测策略按因子取）、训练记录（MySQL，dashboard 的模型管理页读它）。`<model_id>` 是按参数算的哈希，记下来，回测要用。无 GPU 的机器加 `device=cpu`。同样的参数再跑一次会命中缓存直接跳过，要重训加 `replace=true`。
+
+训练用的标的太少时 `score(IC)` 会显示 `0 个交易日`：评分只对「同一天截面不少于 10 只」的交易日计算，两三只标的试跑出不来分数是正常的，模型和预测都已经生成。
+
+## 6. 回测
+
+模板自带三份策略，不用写代码就能跑出有进有出的曲线：
+
+```bash
+# a) 均线交叉：5 日均线上穿 20 日买入、下穿卖出，最多持有 10 只（strategies/cn_stock/ma_cross.py）
+finhack trader run --vendor=backtest strategy=ma_cross start_time=2024-01-02 end_time=2025-12-31
+#      → 回测绩效 - 总收益: 80.7818% (净盈亏 +807,818.14 元, 期末权益 1,807,818.14 元), 年化收益: 36.02%, 夏普比率: 1.00, 最大回撤: -29.40%, 盈利日占比: 50.93%, 交易次数: 516
+#        基准收益率 - 总收益: 33.58%, 年化收益: 19.27%
+#        超额收益 - 超额收益: 47.21%, 跟踪误差: 26.42%, 信息比率: 1.79
+
+# b) 用第 5 步的模型选股：每天买预测值最高的 5 只、持有 5 天（strategies/cn_stock/ml_topn.py）
+finhack trader run --vendor=backtest strategy=ml_topn model_id=<model_id> start_time=2024-01-02 end_time=2025-12-31
+#      → 总收益: 1.3194% (净盈亏 +13,193.78 元, 期末权益 1,013,193.78 元), 年化收益: 0.68%, 夏普比率: -0.10, 最大回撤: -20.22%, 盈利日占比: 43.92%, 交易次数: 774
+
+# c) 买入持有冒烟（默认买 600036.SH，按资金买满；只验证链路）
+finhack trader run --vendor=backtest start_time=2024-01-02 end_time=2024-06-28
+#      → 总收益: 22.7525% (净盈亏 +227,525.22 元, 期末权益 1,227,525.22 元), 年化收益: 55.51%, 夏普比率: 2.72, 最大回撤: -10.74%, 盈利日占比: 47.86%, 交易次数: 1
+```
+
+回测起点之前要有行情：日线回测为了防未来，首个交易日只用到「前一根 bar」——只拷了回测当年行情的项目，起点就是行情第一天，首日不会成交（买入持有 2024-01-02 起跑要到 01-03 才买，数字也和上面不同）。日志开头 `[数据预校验]` 与绩效行后面的「回测提示」会写明；把前一年的行情也放进 `data/market/kline/`，或把 `start_time` 往后挪一个交易日。
+
+每一份结果落 `data/backtest/<instance_id>.pkl`（日志最后一行「回测结果已保存: …」），命令行看一份摘要：
+
+```bash
+finhack trader show --id=20261216_232239_2606855_cn_stock_ma_cross
+```
+
+```text
+========================================================================
+回测 20261216_232239_2606855_cn_stock_ma_cross
+市场 / 策略 / 频率: cn_stock / ma_cross / 1d    区间: 2024-01-02 ~ 2025-12-31    创建: 2026-12-16T23:22:39.406868
+初始资金: 1,000,000.00    期末权益: 1,807,818.14    总收益: +80.78%    交易日: 485    成交: 516 笔
+  total_return       0.8078
+  annual_return      0.3602
+  annual_volatility  0.3314
+  sharpe_ratio       0.9964
+  max_drawdown      -0.2940
+  excess_return      0.4721
+  tracking_error     0.2642
+  information_ratio  1.7869
+  win_ratio          0.5093    trade_num 516
+  benchmark.total_return 0.3358
+  benchmark.annual_return 0.1927
+  benchmark.volatility 0.1910
+最近 5 笔成交:
+  2025-12-18T15:00:00  BUY  688012.SH        1600 股 @ 274.084  手续费 131.56
+  2025-12-18T15:00:00  BUY  600733.SH       56100 股 @ 7.980  手续费 134.30
+  2025-12-18T15:00:00  BUY  601985.SH       52800 股 @ 8.723  手续费 138.18
+  2025-12-23T15:00:00  SELL 601985.SH       52800 股 @ 8.637  手续费 136.80
+  2025-12-23T15:00:00  BUY  601888.SH         400 股 @ 89.355  手续费 10.72
+完整图表与 quantstats 报告：finhack server run 后在 Web 界面「回测中心」点开本条；文件 …/my_project/data/backtest/20261216_232239_2606855_cn_stock_ma_cross.pkl
+```
+
+常用参数（都可以直接跟在命令后面）：`cash=1000000`、`start_time=2024-01-02 end_time=2025-12-31`、`benchmark=000300.SH`、手续费 `open_commission=0.0003 close_tax=0.001 min_commission=5`、滑点 `slip=0.005 sliptype=pricerelated`、`universe=600036.SH,000001.SZ`（标的池）；策略自己的参数（`max_positions=10 fast=10 slow=30`、`top_n=5 hold_days=5`）也是这么传。
+
+这一遍（100 只标的、2019～2025 日线、8 进程、普通 Linux 服务器）各步的耗时：新建项目 2 秒；`factor init` 4 秒；`factor run` alpha101（82 条成功）96 秒；`trainer run` 64 秒；回测 ma_cross / ml_topn / buyhold 177 / 113 / 20 秒；模拟盘 1 秒——量级仅供参照，取决于机器与数据量。
+
+### 自己写策略
+
+策略是 `strategies/{market}/{name}.py` 里一个带 `initialize(context)` 的类，模块末尾 `__strategy__ = 类名`。模板的均线交叉策略去掉注释就是下面这些：
+
+```python
+import pandas as pd
+
+class MaCrossStrategy:
+    def __init__(self, config=None):
+        self.event_handlers = {}                      # 必须有：引擎按它分发事件
+        config = config or {}
+        self.fast = int(config.get('fast', 5))        # 命令行 key=value 会进 config：finhack trader run … fast=10
+        self.slow = int(config.get('slow', 20))
+        self.max_positions = int(config.get('max_positions', 10))
+        self.universe = [...]                         # 供引擎预注册行情；留空就在 initialize 里按股票列表补
+
+    def initialize(self, context):
+        self.run_daily(self.rebalance, time="14:50")  # 每个交易日 14:50；还有 run_weekly / run_monthly
+
+    def rebalance(self, context):
+        today = context['current_dt']
+        k = self.get_klines(self.universe, freq='1d', start_time=..., end_time=today, fields=['close'])   # 只到今天为止，防未来
+        ma = k['close'].unstack('code').tail(self.slow).mean()
+        for code, pos in context['positions'].items():       # 实时持仓 {code: {volume, avg_price, last_close, …}}
+            self.order_sell(context, code, pos['volume'])
+        cash_each = context['account']['cash_available'] / n  # 实时账户 cash_available / total_assets / market_value
+        self.order_buy(context, code, lots * 100)
+```
+
+完整 API（`context` 字段、`get_quotes` / `get_klines` / `get_factors`、下单与查询、A 股规则参数、结果文件、两个策略目录）见 [回测与策略.md](回测与策略.md)。
+
+## 7. 模拟盘
+
+走「已有行情文件」这条路的先转一次缓存（模拟盘只读 parquet，另外两条路的采集器已经自动转过）：`finhack kline cache market=cn_stock freq=1d`。
+
+```bash
+finhack trader run --vendor=unitrader channel=paper market=cn_stock strategy=ma_cross \
+    start_time=2025-09-01 end_time=2025-12-31
+```
+
+```text
+[PAPER] run_id=paper_…_cn_stock_ma_cross_1d_legacy
+[PAPER] 三张表目录: …/data/paper/paper_…_cn_stock_ma_cross_1d_legacy
+[VERIFY-unitrader] channel=paper total_return=-12.5407% final_equity=874593.0 orders_submitted=134 fills=134 equity_points=83
+```
+
+模拟盘不接任何交易网关、不下单：策略按回测同一段行情回放，撮合规则与回测一致（当日收盘价成交、可配滑点 / 手续费 / T+1），产出委托 `orders`、成交 `fills`、日终快照 `snapshots` 三张表，可以在 dashboard 的「模拟盘」页看曲线与明细，也可以和回测对账。区间内没有行情时退出码 4（提示里带着补救命令：先 `finhack kline cache`）。细节见 [模拟盘与实盘.md](模拟盘与实盘.md)。
+
+## 8. 打开 Web 界面
+
+```bash
+finhack server run port=5055          # 浏览器打开 http://localhost:5055/dashboard
+```
+
+![dashboard 走一遍：研究首页 → 因子分析 → 因子研究 → 回测报告 → 模拟盘](assets/demo-dashboard.gif)
+
+研究首页会显示五个阶段的计数（数据 → 因子计算 → 因子分析 → 模型训练 → 策略）——刚跑完 3～7 步的话，除了「因子分析」都是绿的（跑了第 4 步末尾的 `factor analys_all` 才会亮）。每页的说明见 [Web界面.md](Web界面.md)。
+
+## 9. 本页演示数据是怎么来的
+
+本页（以及 README、Web界面.md 里的截图）用的是一份按上面流程搭起来的演示项目：
+
+- 标的：100 只 A 股 + 8 个主要指数（000300.SH、000001.SH、399001.SZ 等，基准要用），2019～2025 日线。行情是作者从自己长期运行的行情库里挑出来、按 [数据格式.md](数据格式.md) 拷进 `data/market/` 的（2019～2025 每年都有日线的标的里 2024 年成交额最大的 100 只；贵州茅台、宁德时代、招商银行、东方财富……），复权因子、股票列表、交易日历，以及分红送股文件 `astock_finance_dividend.csv`（约 18 万行；回测入账分红只认它）一起拷过去——少了它 ma_cross 是 96.19%、ml_topn 3.21%，不是本页的数字，买入持有不受影响。
+- 框架库：MySQL 里给项目单独建一个库（`db.conf` 指过去；库不存在时会自动建）。
+- 然后 3～8 步各跑一遍（命令就是本文里的原样）；因子分析用 `finhack factor analys_all` 对 alpha101 因子算了一遍，dashboard 的因子分析榜与研究首页的 Top 因子来自它。
+
+这份演示数据现在就是仓库自带的演示数据包（`examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz`，`finhack demo init` 解压的就是它），按上面的规则从行情库导出、经数据源接入规范的校验器验过（0 错误）；指数日线从采集库补到了 2025-12-31（中证 500 / 1000 两只只到 2025-09-16，基准 000300.SH 是完整的）。
+
+你自己照着做时不必凑一样的数据：用 akshare 采 50～100 只、或者把手上已有的行情拷进来，数据不同，收益数字自然不同；把命令和参数抄对就行。无论数据来自哪里，分红送股文件都要有，否则数字对不上（见 §0）。
+
+## 10. 下一步
+
+- [命令行参考.md](命令行参考.md)：每个模块的全部参数、退出码与报错样例
+- [因子.md](因子.md)：公式语法、怎么写自己的因子与指标、因子分析 / 挖掘
+- [回测与策略.md](回测与策略.md)：策略 API 全貌、A 股规则、撮合时点、结果与报告、多引擎对账
+- [Web界面.md](Web界面.md)：15 个页面逐一说明

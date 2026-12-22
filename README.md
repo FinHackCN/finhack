@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 
-> **当前状态（2026-12-16）**：持续修复中。安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（每次推送 CI 自动跑，macOS / Windows / Ubuntu 三个平台的冒烟 job 都在矩阵里）；从新建项目到 Web 界面的全流程在 Python 3.13 上按本页原样重放（最近一次：2026-12-16，8 步全部退出码 0、日志 0 条 traceback）。
+> **当前状态（2026-12-22）**：持续修复中。安装与仓库自带测试在 Python 3.11 / 3.12 / 3.13 各走了一遍（每次推送 CI 自动跑，macOS / Windows / Ubuntu 三个平台的冒烟 job 都在矩阵里）；从新建项目到 Web 界面的全流程在 Python 3.13 上按本页原样重放（最近一次：2026-12-22，全新 venv + 新 HOME + 演示数据包，8 步全部退出码 0、日志 0 条 traceback；改了文档 / 安装依赖 / 演示数据包时 CI 的 docs-walkthrough 工作流会自动再走一遍）。
 > 本页的命令行输出与截图都来自同一份演示项目——按下面「十分钟跑通全流程」搭起来的 100 只 A 股项目（外加 8 个主要指数，2019～2025 日线），截图是框架内置的 dashboard 页面。数据不同，数字自然不同；演示数据的来源见 [docs/快速开始.md](docs/快速开始.md)。
 > 2025-04 之前的旧主线保留在标签 `legacy-main-20250402`。
 
@@ -16,7 +16,7 @@
 
 项目以「炼金术」为名：目标是可以把自己的想法——一个因子、一个模型、一条规则——随时接进流水线里试，而不是被框架限定死。
 
-![dashboard 走一遍：研究首页 → 因子分析 → 因子研究 → 回测报告 → 模拟盘](docs/assets/demo-dashboard.gif)
+![dashboard 走一遍：研究首页 → 因子分析 → 回测中心](docs/assets/web-dashboard.gif)
 
 ## 项目特点
 
@@ -93,7 +93,7 @@ python -m pytest tests -q              # 可选：仓库自带测试（零网络
 
 ## 十分钟跑通全流程
 
-下面每一条都在真实项目里按原样执行过（2026-12-16，Ubuntu，Python 3.13；演示项目用 100 只 A 股 2019～2025 的日线；8 步全部退出码 0、日志里 0 条 traceback）。各步耗时见代码块后面的小表——量级仅供参照，取决于机器与数据量。
+下面每一条都在真实项目里按原样执行过（2026-12-22，全新 venv + 新 HOME 的 Ubuntu 净室，Python 3.13；行情来自仓库自带的演示数据包 `finhack demo init`：100 只 A 股 + 8 个指数 2019～2025 的日线；8 步全部退出码 0、日志里 0 条 traceback）。各步耗时见代码块后面的小表——量级仅供参照，取决于机器与数据量。
 
 ```bash
 # 1) 新建项目（框架命令都要在项目目录下执行，或用 -p 指定路径）
@@ -127,17 +127,17 @@ finhack trainer run --vendor=lightgbm market=cn_stock freq=1d \
     matrix_list=alpha101_001,alpha101_002,alpha101_003,alpha101_004,alpha101_005,alpha101_006,alpha101_007,alpha101_008,alpha101_009,alpha101_010
 #    → Saved model: …/data/models/lgb_model_<model_id>.txt
 #      pred 入库为因子: pred_<model_id> (48295 行)
-#      score(IC)=0.0103 (479 个交易日)
+#      score(IC)=0.0100 (479 个交易日)
 
 # 6) 回测。模板自带三份策略，不用写代码就能跑出有进有出的曲线：
 #    a) 均线交叉（5 日均线上穿 20 日买入、下穿卖出，最多持有 10 只）
 finhack trader run --vendor=backtest strategy=ma_cross start_time=2024-01-02 end_time=2025-12-31
-#      → 回测绩效 - 总收益: 80.7818% (净盈亏 +807,818.14 元, 期末权益 1,807,818.14 元), 年化收益: 36.02%, 夏普比率: 1.00, 最大回撤: -29.40%, 盈利日占比: 50.93%, 交易次数: 516
-#        基准收益率 - 总收益: 33.58%, 年化收益: 19.27%
-#        超额收益 - 超额收益: 47.21%, 跟踪误差: 26.42%, 信息比率: 1.79
+#      → 回测绩效 - 总收益: 42.2140% (净盈亏 +422,140.23 元, 期末权益 1,422,140.23 元), 年化收益: 20.08%, 夏普比率: 0.53, 最大回撤: -33.28%, 盈利日占比: 48.87%, 交易次数: 508
+#        基准收益率 - 总收益: 36.72%, 年化收益: 17.69%
+#        超额收益 - 超额收益: 5.49%, 跟踪误差: 25.51%, 信息比率: 0.22
 #    b) 用刚训练的模型选股：每个交易日买预测值最高的 5 只、持有 5 天（model_id 换成第 5 步打出的）
 finhack trader run --vendor=backtest strategy=ml_topn model_id=<model_id> start_time=2024-01-02 end_time=2025-12-31
-#      → 总收益: 1.3194% (净盈亏 +13,193.78 元, 期末权益 1,013,193.78 元), 年化收益: 0.68%, 夏普比率: -0.10, 最大回撤: -20.22%, 盈利日占比: 43.92%, 交易次数: 774（演示用，不是一条值得抄的曲线）
+#      → 总收益: -5.7444% (净盈亏 -57,443.81 元, 期末权益 942,556.19 元), 年化收益: -3.03%, 夏普比率: -0.26, 最大回撤: -31.01%, 盈利日占比: 42.89%, 交易次数: 778（演示用，不是一条值得抄的曲线）
 #    c) 买入持有冒烟（默认买 600036.SH，按资金买满；只验证链路）
 finhack trader run --vendor=backtest start_time=2024-01-02 end_time=2024-06-28
 #      → 总收益: 22.7525% (净盈亏 +227,525.22 元, 期末权益 1,227,525.22 元), 年化收益: 55.51%, 夏普比率: 2.72, 最大回撤: -10.74%, 盈利日占比: 47.86%, 交易次数: 1
@@ -157,15 +157,17 @@ finhack server run port=5055                       # 浏览器打开 http://loca
 
 | 步 | 做什么 | 耗时 |
 |---|---|---|
-| 1 | 新建项目 | 2 s |
+| 1 | 新建项目 + `demo init` 放进演示数据包（760 个文件，校验 0 错误） | 2 s + 5 s |
 | 2 | 采行情 | 不计：这一遍直接用演示项目的行情文件（重放当天东方财富对本机限流）；采集器本身的用法见 [docs/数据采集.md](docs/数据采集.md) |
-| 3 | `factor init`（100 只，169,032 行） | 4 s |
-| 4 | `factor run` alpha101（82 条成功） | 96 s |
-| 5 | `trainer run` lightgbm | 64 s |
-| 6a / 6b / 6c | 回测 ma_cross / ml_topn / buyhold（2024-01-02 ～ 2025-12-31） | 177 s / 113 s / 20 s |
+| 3 | `factor init`（100 只，169,032 行） | 2 s |
+| 4 | `factor run` alpha101（82 条成功、19 条算不出） | 91 s |
+| 5 | `trainer run` lightgbm | 19 s |
+| 6a / 6b / 6c | 回测 ma_cross / ml_topn / buyhold（2024-01-02 ～ 2025-12-31） | 162 s / 62 s / 14 s |
 | 7 | 模拟盘（2025-09-01 ～ 2025-12-31） | 1 s |
 
-![命令行走一遍：版本 → 体检 → 因子列表 → 回测 → 模拟盘](docs/assets/demo-cli.gif)
+每一步的终端录屏（真实执行、限帧 GIF，单段 ≤2 MB）：[安装验证](docs/assets/demo-install.gif) · [新建项目](docs/assets/demo-project.gif) · [演示数据包](docs/assets/demo-demo-init.gif) · [基础字段与因子](docs/assets/demo-factor.gif) · [训练](docs/assets/demo-trainer.gif) · [回测与 show](docs/assets/demo-backtest.gif) · [模拟盘](docs/assets/demo-paper.gif) · [体检](docs/assets/demo-check.gif)。下面是回测那一段：
+
+![回测与 trader show](docs/assets/demo-backtest.gif)
 
 ### 自己写策略
 

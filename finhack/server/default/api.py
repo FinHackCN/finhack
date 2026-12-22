@@ -2547,10 +2547,53 @@ def _supply_scan(market, freq, src, months=2):
             if best is None or dt >= best[0]:
                 best = (dt, st.st_size, st.st_mtime)
     if best is None:
+        # 【2026-12-22 净室走查 B27】只看 timebased 日目录时，按年份 CSV 落盘的项目（finhack demo init 放进来的演示数据、
+        # 手工拷入、collector save 导出）在数据管理页一律显示「这个项目还没有任何行情落盘」——而项目里明明有 100 只、
+        # 健康分 100。退一步看 codebased 年目录：取最新年份目录里最近修改的一个文件，读它最后一行拿日期（只读 1 个文件）。
+        cb = _supply_scan_codebased(KLINE_DIR, market, freq, today)
+        if cb is not None:
+            return cb
         return {'last_date': None, 'size_kb': 0, 'mtime': None, 'today': False}
     return {'last_date': best[0], 'size_kb': best[1] // 1024,
             'mtime': time.strftime('%m-%d %H:%M', time.localtime(best[2])),
             'today': best[0] == today}
+
+
+def _supply_scan_codebased(kline_dir, market, freq, today):
+    cb = os.path.join(kline_dir, 'codebased', market, freq)
+    if not os.path.isdir(cb):
+        return None
+    years = sorted(d for d in os.listdir(cb) if d.isdigit())
+    if not years:
+        return None
+    newest, newest_mt, total = None, 0.0, 0
+    with os.scandir(os.path.join(cb, years[-1])) as it:
+        for e in it:
+            if not e.name.endswith('.csv') or not e.is_file():
+                continue
+            st = e.stat()
+            total += st.st_size
+            if st.st_mtime > newest_mt:
+                newest, newest_mt = e.path, st.st_mtime
+    if newest is None:
+        return None
+    dt = None
+    try:
+        with open(newest, 'rb') as f:
+            f.seek(max(0, os.path.getsize(newest) - 4096))
+            tail = f.read().decode('utf-8', 'replace').strip().splitlines()
+        for line in reversed(tail):
+            m = re.match(r'(\d{4})-?(\d{2})-?(\d{2})', line.strip())
+            if m:
+                dt = ''.join(m.groups())
+                break
+    except OSError:
+        pass
+    if dt is None:
+        return None
+    return {'last_date': dt, 'size_kb': total // 1024,
+            'mtime': time.strftime('%m-%d %H:%M', time.localtime(newest_mt)),
+            'today': dt == today, 'from': 'codebased'}
 
 
 @api_bp.route('/data_sources')
@@ -3834,15 +3877,23 @@ def _cli_task(argv, cwd, label):
         import subprocess
         from loguru import logger as _l
         _l.info(f'[{label}] {" ".join(argv)}')
+        from collections import deque
+        from finhack.server.default.tasks import TaskFailure
+        tail = deque(maxlen=8)          # 子进程最后几行：CLI 在退出前打印的「缺什么、怎么办」就在这里（B26）
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, bufsize=1)
         for line in proc.stdout:
             line = line.rstrip()
             if line:
                 _l.info(line)
+                if ' - DEBUG - ' not in line and ' - INFO - ' not in line:
+                    tail.append(line)
         proc.wait()
         if proc.returncode != 0:
-            raise RuntimeError(f'{label} 子进程退出码 {proc.returncode}')
+            msg = f'{label} 子进程退出码 {proc.returncode}'
+            if tail:
+                msg += '\n' + '\n'.join(list(tail)[-6:])
+            raise TaskFailure(msg)
         return {'ok': True, 'label': label}
 
     return create_task(_run)

@@ -169,3 +169,69 @@ class TestB187MissingCacheDir:
         assert r.returncode == 0, (r.returncode, r.stderr[-500:])
         assert 'Traceback' not in r.stderr
         assert os.path.isfile(os.path.join(str(seeded), 'data', 'cache', 'runtime', 'constant.py'))
+
+
+class TestB26TaskFailureWithoutTraceback:
+    def _wait(self, tid):
+        import time
+        from finhack.server.default import tasks as T
+        for _ in range(100):
+            t = T.get_task(tid)
+            if t and t.get('status') in ('done', 'error'):
+                return t
+            time.sleep(0.05)
+        return T.get_task(tid)
+
+    def test_task_failure_keeps_message_only(self):
+        from finhack.server.default import tasks as T
+
+        def boom():
+            raise T.TaskFailure('采集 子进程退出码 3\n【finhack】采集没有开始：ts.conf 里没有填 token')
+        t = self._wait(T.create_task(boom))
+        assert t['status'] == 'error'
+        assert t['error'].startswith('采集 子进程退出码 3') and 'ts.conf' in t['error'] and 'Traceback' not in t['error']
+
+    def test_unexpected_exception_still_has_traceback(self):
+        from finhack.server.default import tasks as T
+
+        def bug():
+            raise ValueError('unexpected')
+        t = self._wait(T.create_task(bug))
+        assert t['status'] == 'error' and 'unexpected' in t['error'] and 'Traceback' in t['error']
+
+    def test_cli_task_surfaces_child_last_lines(self, tmp_path):
+        """子进程非零退出：提示 = 退出码 + 子进程最后几行非日志输出（CLI 打的「缺什么、怎么办」），不带框架 traceback。"""
+        import sys as _sys
+        from finhack.server.default.api import _cli_task
+        argv = [_sys.executable, '-c', 'import sys; print("2026 - INFO - noisy"); print("【finhack】采集没有开始：ts.conf 里没有填 token"); '
+                'print("  · 没有 token：用免费数据源 finhack collector run --vendor=akshare"); sys.exit(3)']
+        t = self._wait(_cli_task(argv, str(tmp_path), '数据采集'))
+        assert t['status'] == 'error'
+        assert t['error'].startswith('数据采集 子进程退出码 3')
+        assert 'ts.conf 里没有填 token' in t['error'] and '--vendor=akshare' in t['error']
+        assert 'Traceback' not in t['error'] and 'INFO - noisy' not in t['error']
+
+
+class TestB27SupplyScanCodebased:
+    def test_codebased_year_files_count_as_data(self, tmp_path, monkeypatch):
+        """按年份 CSV 落盘的项目（demo init / 手工拷入 / collector save）原来在数据管理页显示「还没有任何行情落盘」：
+        _supply_scan 只看 timebased 日目录。"""
+        import time as _t
+        from finhack.server.default import api as A
+        y = _t.localtime().tm_year
+        d = tmp_path / 'kline' / 'codebased' / 'cn_stock' / '1d' / str(y)
+        d.mkdir(parents=True)
+        (d / '600036.SH.csv').write_text('2026-01-05 09:30:00+08:00,600036.SH,1,1,1,1,10,100\n2026-01-06 09:30:00+08:00,600036.SH,1,1,1,1,10,100\n')
+        r = A._supply_scan('cn_stock', '1d', 'tushare')
+        # 没有落盘 timebased：monkeypatch KLINE_DIR 指向临时目录
+        import runtime.constant as RC
+        monkeypatch.setattr(RC, 'KLINE_DIR', str(tmp_path / 'kline'), raising=False)
+        r = A._supply_scan('cn_stock', '1d', 'tushare')
+        assert r['last_date'] == f'{y}0106' and r.get('from') == 'codebased' and r['size_kb'] >= 0
+
+    def test_nothing_anywhere_still_empty(self, tmp_path, monkeypatch):
+        from finhack.server.default import api as A
+        import runtime.constant as RC
+        monkeypatch.setattr(RC, 'KLINE_DIR', str(tmp_path / 'kline'), raising=False)
+        (tmp_path / 'kline' / 'codebased' / 'cn_stock' / '1d').mkdir(parents=True)
+        assert A._supply_scan('cn_stock', '1d', 'tushare')['last_date'] is None

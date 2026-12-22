@@ -11,6 +11,28 @@
 
 ---
 
+## docs-walkthrough-r2 · 第五批 — 2026-12-22（终验净室 · 文档数字重写 · 影像；快照于 `versions/docs-walkthrough-r2c-20261222/`）
+
+**改了什么:** ① `finhack/server/default/tasks.py` 新增 `TaskFailure`（消息本身就是给用户看的，不带 traceback）；`api._cli_task` 失败时带回子进程最后几行
+非日志输出；② `api._supply_scan` 在没有 timebased 日目录时退一步看 codebased 年目录（取最新年份目录里最近修改的文件读末行拿日期）；
+③ `docs/快速开始.md` / `README.md` / `docs/回测与策略.md` / `docs/模型训练.md` / `docs/常见问题.md` 的回测 / IC / 成交数 / 无分红对照 / 耗时 / 日期戳
+全部按 2026-12-22 的终验净室（全新 venv py3.13 + 新 HOME + 独立 MySQL/Redis + `demo init`）重写；④ `docs/assets/` 从 20 个影像换成 47 个：
+15 页最新截图（DPR=2）+ 9 张弹窗 / 操作 / 报告截图 + 8 段终端录屏 GIF（安装验证 / 新建项目 / demo init / 基础字段与因子 / 训练 / 回测与 show /
+模拟盘 / 体检）+ 4 段 Web 操作 GIF，单文件 ≤ 2 MB，各页嵌入；删掉 7.7 MB 的 demo-dashboard.gif 与 demo-cli.gif；`docs/文档规范.md` 加「§7 截图与录屏」；
+`tests/test_docs_standard.py` 加影像守卫（英文 slug、被引用、≤ 2 MB、GIF ≤ 400 帧、快速开始 8 步各一段录屏）。
+
+**为什么:** 终验净室的 Web 走查（控制台 0 错误、0 失败请求、0 个 4xx-5xx）截图暴露两个问题：数据管理页没填 token 点「增量采集」，右上角弹的是
+「失败: … Traceback (most recent call last): File …/tasks.py」——子进程其实打印了「采集没有开始：ts.conf 里没有填 token · 把 token 填进 … · 没有 token：
+用免费数据源」；同一页对按年份 CSV 落盘的项目（演示数据包 / 手工拷入 / `collector save` 导出）一律显示「这个项目还没有任何行情落盘」，而项目里
+明明有 100 只、健康分 100（`_supply_scan` 只看采集器写的 timebased 日目录）。文档数字：第一批修了 B5（陈旧缓存）之后回测结果变了，
+买入持有两年从「22.75%」变成 63.18%——旧数字在旧代码上复现、新代码 63.18%，是 bug 的产物，不是口径变化；无分红对照也从 96.19% 变成 18.33% / 51 笔。
+旧 GIF 7.7 MB 让 README 首屏很重、内容也已过期。
+
+**判定规则:** `tests/test_docs_walkthrough_r2b_20261222.py` +5（B26 ×3、B27 ×2）、`tests/test_docs_standard.py` +2（影像守卫）；分支全量全绿；
+终验净室 17 步 rc 全 0、0 traceback（`finhack factor init` ok=100 rows=169032、ma_cross 42.2140% / 508 笔、ml_topn -5.7444% / 778 笔、买入持有
+22.7525%（2024 上半年）/ 63.1790%（两年）、模拟盘 -12.5407% / 134 笔、`finhack check` 100 分）；`mkdocs build --strict` 通过；
+Web 走查数据管理页的失败提示已是 CLI 的人话、数据供应卡列出「tushare 1d 导出 → cn_stock / cn_index 最新到货 12-31」。效果不好按回滚流程恢复。
+
 ## docs-walkthrough-r2 · 第二～四批 — 2026-12-22（S1.4 其余步骤集 + S1.5 Web 走查 + seed 包与 demo init；快照于 `versions/docs-walkthrough-r2-20261222/`）
 
 **改了什么:** ① `finhack trainer auto` 由 `while True` 无限随机训练改为累计 `max_models`（`args.conf [trainer]` 默认 10；`0` = 不限）后结束并打汇总行，
