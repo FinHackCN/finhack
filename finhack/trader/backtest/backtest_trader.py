@@ -1356,7 +1356,7 @@ class PriceRelatedSlippage:
         path = os.path.join(backtest_dir, f'{instance_id}.pkl')
         with open(path, 'wb') as f:
             pickle.dump(result, f)
-        Log.logger.info(f"回测结果已保存: {path}")
+        print(f"回测结果已保存: {path}", flush=True)   # 【B10】直接 print：--log_level=WARNING 时也要看得到 instance_id
         self.context['backtest_id'] = instance_id
 
     def get_cash_sync(self, context=None):

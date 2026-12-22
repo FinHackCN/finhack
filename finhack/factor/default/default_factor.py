@@ -48,7 +48,16 @@ class DefaultFactor:
     def compute(self):
         # 旧版 indicatorCompute.computeFactorByStock 在当前版未迁移（indicatorEngine 仅提供批量接口）。
         # 如需单股计算：indicatorEngine.computeIndicator(market, freq, [factor], code_list=[code])
-        raise NotImplementedError("单股因子计算(compute)待迁移到 indicatorEngine")
+        # 【2026-12-22 净室走查 B11】原来直接 raise NotImplementedError → 一段 traceback、退出码 1；未实现是框架侧的事，
+        # 给一句人话 + 改用 factor run（只算一只用 codes=），退出码 2（用法/没有开始），不出 traceback。
+        factor = getattr(self.args, 'factor', None) or '<因子名>'
+        print(f"【finhack】factor compute（单股因子计算）在当前版本没有实现。\n"
+              f"  改用: finhack factor run market={getattr(self.args, 'market', 'cn_stock')} "
+              f"freq={getattr(self.args, 'freq', '1d')} task_list=<清单名> codes=<代码>\n"
+              f"  （清单在 data/config/factorlist/alphalist/<市场>/x<频率>/ 下；只算一只标的就加 codes=600036.SH；"
+              f"要看某只股票的因子值用 finhack factor show --factor={factor}）\n"
+              f"  更多: finhack factor run -h", file=sys.stderr, flush=True)
+        sys.exit(2)      # 非 run 动作的返回值不构成退出码（core.do_action 约定），这里自己退出
 
     def todb(self):
         factor = self.args.factor

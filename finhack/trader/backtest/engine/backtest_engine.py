@@ -2798,10 +2798,12 @@ class BacktestEngine:
             # 港股 / 美股回测的净盈亏也标成元（实为 USD/HKD）。CNY 显示「元」，其余显示币种代码。
             _ccy = str(((self.context or {}).get('account') or {}).get('currency') or 'CNY').upper()
             _unit = '元' if _ccy == 'CNY' else _ccy
-            Log.logger.info(f"回测绩效 - 总收益: {total_return:.4%} (净盈亏 {_net_pnl:+,.2f} {_unit}, "
+            print(f"回测绩效 - 总收益: {total_return:.4%} (净盈亏 {_net_pnl:+,.2f} {_unit}, "
                           f"期末权益 {daily_history[-1]['total_assets']:,.2f} {_unit}), 年化收益: {annual_return:.2%}, "
                           f"夏普比率: {_sharpe_disp:.2f}, 最大回撤: {max_drawdown:.2%}, "
-                          f"盈利日占比: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}")
+                          f"盈利日占比: {win_ratio:.2%}, 交易次数: {len(self.trade_center.trades)}", flush=True)
+            # 【2026-12-22 净室走查 B10】三行结果直接 print（不经日志级别）：文档让用户「只想要结果就加 --log_level=WARNING」，
+            # 原来 INFO 级别被一起掐掉——rc=0 却看不到任何绩效数字。loguru 的 success(25) 也低于 WARNING(30)，同样会被过滤。
             # 【v24 OSS-16 / OSS-20】预校验里「直接影响这次结果怎么读」的两件事，在绩效行后面再提一遍：
             # 只拷三样参考文件时少算了分红（96.19% vs 80.78%）、只拷当年行情时首日没成交——预校验那几行 WARNING
             # 在几千行日志的最上面，用户对着结果数字时早翻不到了。
@@ -3167,8 +3169,8 @@ class BacktestEngine:
             except Exception:
                 pass
 
-            Log.logger.info(f"基准收益率 - 总收益: {benchmark_total_return:.2%}, 年化收益: {benchmark_annual_return:.2%}")
-            Log.logger.info(f"超额收益 - 超额收益: {excess_return:.2%}, 跟踪误差: {tracking_error:.2%}, 信息比率: {information_ratio:.2f}")
+            print(f"基准收益率 - 总收益: {benchmark_total_return:.2%}, 年化收益: {benchmark_annual_return:.2%}")
+            print(f"超额收益 - 超额收益: {excess_return:.2%}, 跟踪误差: {tracking_error:.2%}, 信息比率: {information_ratio:.2f}")
 
         except UserFacingError:
             raise   # 【v20 B174】行情文件读不出来：不能再往下算

@@ -15,13 +15,48 @@ from pandarallel import pandarallel
 import finhack.library.log as Log
 from finhack.factor.default.factorManager import factorManager
 from finhack.factor.default.alphaEngine import alphaEngine
-from finhack.factor.default.indicatorCompute import indicatorCompute
+# 【2026-12-22 净室走查 B9】indicatorCompute 已在 12 月初重构为 indicatorEngine（批量接口），这个顶层 import 让整个模块
+# 在任何环境都 import 失败——/api/indicator_precheck 因此恒为「预检不可用」（生产同样）。只有 checkIndicatorsType
+# 真正用到它，改为用到时再取（见 _indicator_compute）；checkIndicatorsChange 本身只依赖 factorManager。
 from concurrent.futures import ThreadPoolExecutor,ProcessPoolExecutor, wait, ALL_COMPLETED
 from runtime.constant import *
 warnings.simplefilter(action='ignore', category=pd.errors.PerformanceWarning)
 
 class preCheck():
+
+    @staticmethod
+    def _indicator_compute():
+        """按单股重算做类型校验要用的旧接口；模块已下线时给出人话，而不是 import 整个 preCheck 就崩。"""
+        import importlib
+        try:
+            return importlib.import_module('finhack.factor.default.indicatorCompute')   # 按模块名导入：不存在时是 ModuleNotFoundError
+        except ModuleNotFoundError as e:
+            raise ModuleNotFoundError(
+                '单股重算校验用的 finhack.factor.default.indicatorCompute 已在 2026-12 重构中移到 indicatorEngine（只保留批量接口），'
+                'preCheck.checkIndicatorsType 暂不可用；指标函数变动检测（checkIndicatorsChange）不受影响') from e
     
+    @staticmethod
+    def _db_ready():
+        """框架库（db.conf [finhack]）现在能不能用：探一条 select 1；配置缺失 / 连不上 / 抛异常都算不可用。"""
+        try:
+            return DB.select_to_df('select 1', 'finhack') is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _db_exec(sql):
+        try:
+            return DB.exec(sql, 'finhack')
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _db_query(sql):
+        try:
+            return DB.select_to_df(sql, 'finhack')
+        except Exception:  # noqa: BLE001
+            return None
+
     def beforeCheck():
         DB.exec('update finhack.factors_list set status="checking"','finhack')
         pass
@@ -48,97 +83,102 @@ class preCheck():
 
     
     def checkIndicatorsChange():
+        """指标函数变动检测（dashboard 指标管理页保存前调用）：把指标库里的函数文本做个 md5，与 factors_list 里
+        上次记录比对，返回「变了 / 新增 / 还没复核」的因子名清单。只报告，不改指标文件。
+        【2026-12-22 净室走查 B9】① 文件遍历改为 factorManager.iter_indicator_files()（指标库按市场 / 频率分目录后，
+        原来 os.listdir 一跑就 IsADirectoryError）；② SQL 去掉写死的库名（B153 同一规则）；③ 框架库连不上时给出
+        一句说明并返回空清单，不抛。"""
         from finhack.library.schema import ensure_structure_tables
         ensure_structure_tables(only=['factors_list'])          # 【B146】自建 MySQL 没导表结构时先补建，下面的查重 / 写入才不会 1146
         print("检测因子函数变动---Start---")
         check_list=[]
-        all_factors=factorManager.getIndicatorsList()
+        try:
+            all_factors = factorManager.getIndicatorsList()
+        except Exception as e:  # noqa: BLE001
+            print(f"检测因子函数变动---失败：读指标库出错：{e}")
+            return []
+        # 框架库不可用就别往下走了：下面每个命中都要写 / 查一次库，连不上时几百次重试要跑好分钟级
+        if not preCheck._db_ready():
+            print("检测因子函数变动---框架库（db.conf [finhack]）不可用，本次不做变动检测（见上面的数据库错误）")
+            return []
+        db_ok = True
         for factor_name in all_factors:
             find=False
             factor=factor_name.split('_')
             factor_filed=factor[0]
             return_fileds=[]
-            path = INDICATORS_DIR
-            for subfile in os.listdir(path):
+            for indicators, filepath in factorManager.iter_indicator_files():
                 if find:
                     continue
-                if not '__' in subfile:
-                    indicators=subfile.split('.py')
-                    indicators=indicators[0]
-                    function_name=''
-                    code=''
-                    return_fileds=[]
-                    with open(path+subfile) as filecontent:
-                        for line in filecontent:
-                            #提取当前函数名
-                            if('def ' in line):
-                                function_name=line.split('def ')
-                                function_name=function_name[1]
-                                function_name=function_name.split('(')
-                                function_name=function_name[0]
-                                function_name=function_name.strip()
-                                code=line
-                            else:
-                                code=code+"\n"+line
-                                
-                            left=line.split('=')
-                            left=left[0]
-                            
-                            
+                function_name=''
+                code=''
+                return_fileds=[]
+                with open(filepath) as filecontent:
+                    for line in filecontent:
+                        #提取当前函数名
+                        if('def ' in line):
+                            function_name=line.split('def ')
+                            function_name=function_name[1]
+                            function_name=function_name.split('(')
+                            function_name=function_name[0]
+                            function_name=function_name.strip()
+                            code=line
+                        else:
+                            code=code+"\n"+line
 
-                            pattern = re.compile(r"df\[\'([A-Za-z0-9_\-]*?)\'\]")   # 查找数字
-                            flist = pattern.findall(left)
-                            return_fileds=return_fileds+flist
-    
-                            if("df['"+factor_filed+"_") in left or ("df['"+factor_filed+"']") in left:
-                                find=True
-                                DB.exec('update finhack.factors_list set status="acvivate" where factor_name="%s"' % (factor_name),'finhack')   
-                            if 'return ' in  line:
-                                if find:
-                                    old_md5=DB.select_to_df('select md5 from factors_list where BINARY  factor_name="%s"' % (factor_name),'finhack')
-                                    now=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(time.time()))
-                                    hashstr="%s%s%s%s%s" % (factor_name,indicators,function_name,code,",".join(return_fileds))
-                                    md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
-                                    if old_md5.empty:
-                                        # 【B153 2026-12-15】SQL 不再写死库名 `finhack`：表名不带库前缀，按 db.conf 里该连接的 db 解析（原 `finhack`.`表` 在 db≠finhack 的项目里把记录写进了别的库）
-                                        insertsql="INSERT INTO `factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
+                        left=line.split('=')
+                        left=left[0]
+
+                        pattern = re.compile(r"df\[\'([A-Za-z0-9_\-]*?)\'\]")   # 查找数字
+                        flist = pattern.findall(left)
+                        return_fileds=return_fileds+flist
+
+                        if("df['"+factor_filed+"_") in left or ("df['"+factor_filed+"']") in left:
+                            find=True
+                            preCheck._db_exec('update factors_list set status="acvivate" where factor_name="%s"' % (factor_name))   # 旧状态字段，拼写沿用（factorAnalyzer 同）
+                        if 'return ' in  line:
+                            if find:
+                                old_md5=preCheck._db_query('select md5 from factors_list where BINARY  factor_name="%s"' % (factor_name))
+                                if old_md5 is None:
+                                    db_ok = False
+                                    break
+                                now=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(time.time()))
+                                hashstr="%s%s%s%s%s" % (factor_name,indicators,function_name,code,",".join(return_fileds))
+                                md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
+                                if old_md5.empty:
+                                    insertsql="INSERT INTO `factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
                                         VALUES ('%s', '%s', '%s', '%s', '%s', '%s')"  % (factor_name,indicators,function_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5)
-                                        print(insertsql)
-                                        DB.exec(insertsql,'finhack')
+                                    if preCheck._db_exec(insertsql) is None:
+                                        db_ok = False
+                                    else:
                                         check_list.append(factor_name)
-                                    elif old_md5.md5.tolist()[0]!=md5:
-                                        updatesql="update finhack.factors_list set indicators='%s',func_name='%s',code='%s',return_fileds='%s',md5='%s',check_type=0,updated_at='%s',check_type=0,status='acvivate' \
+                                elif old_md5.md5.tolist()[0]!=md5:
+                                    updatesql="update factors_list set indicators='%s',func_name='%s',code='%s',return_fileds='%s',md5='%s',check_type=0,updated_at='%s',check_type=0,status='acvivate' \
                                         where factor_name='%s'"  % (indicators,function_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5,now,factor_name)
-                                        DB.exec(updatesql,'finhack')
-                                        print(factor_name+md5)
+                                    if preCheck._db_exec(updatesql) is None:
+                                        db_ok = False
+                                    else:
                                         check_list.append(factor_name)
-                                    break                              
-        
-        uncheck=DB.select_to_df("select factor_name from finhack.factors_list where factor_name not like 'alpha%'  and check_type=0",'tushare')
-
+                                break
+        if not db_ok:
+            print("检测因子函数变动---框架库（db.conf [finhack]）不可用，变动记录没有写入；见上面的数据库错误")
+            return check_list
+        uncheck=preCheck._db_query("select factor_name from factors_list where factor_name not like 'alpha%'  and check_type=0")
+        if uncheck is None:
+            uncheck = []
         print("检测因子函数变动---End---")
-        
-        
-        
-        if uncheck.empty:
+
+        if not uncheck or uncheck.empty:
             return check_list
         else:
             return check_list+uncheck['factor_name'].tolist()
-        
-        
-        
- 
 
-    
-    
-    
 
-        
-        
     #检查计算类型
     def checkIndicatorsType(check_list):
         if check_list==[]:
             return True
+        indicatorCompute = preCheck._indicator_compute()
         ts_code='000001.sz'
         print('检查指标计算类型---Start---')
         print("check_list:"+str(check_list))

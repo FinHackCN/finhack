@@ -3,6 +3,7 @@ import time
 import shutil
 import argparse
 import importlib
+import importlib.util
 import inspect
 import finhack.library.log as Log
 from finhack.library.utils import Utils
@@ -429,11 +430,9 @@ class Core:
         from finhack.core import cli_spec
         _m = getattr(self.args, 'module', None)
         if _m and _m not in cli_spec.MODULES:
-            _user_loader = os.path.join(str(getattr(self.args, 'project_path', None) or os.getcwd()),
-                                        'loader', f'{_m}_loader.py')
-            if not os.path.exists(_user_loader):
-                print(cli_spec.unknown_module_message(_m, getattr(self.args, 'project_path', None) or os.getcwd()),
-                      file=sys.stderr)
+            _proj = str(getattr(self.args, 'project_path', None) or os.getcwd())
+            if not cli_spec.custom_module_files(_m, _proj):
+                print(cli_spec.unknown_module_message(_m, _proj), file=sys.stderr)
                 sys.exit(2)
         if self.project_path!='':
             return True
@@ -510,6 +509,12 @@ class Core:
             if action and action in cli_spec.MODULES[module]['actions']:
                 return cli_spec.render_action_help(module, action)
             return cli_spec.render_module_help(module)
+        if module:
+            # 【2026-12-22 净室走查】项目自定义模块（loader/<模块>_loader.py 或 <模块>/<vendor>/）：原来也是整份全局帮助，
+            # 看不出这个模块有哪些动作、参数从哪来。项目路径按 -p / --project_path= / project_path= / 当前目录找。
+            proj = cli_spec.project_path_from_argv(argv)
+            if cli_spec.custom_module_files(module, proj):
+                return cli_spec.render_custom_module_help(module, proj, action)
         return ''
 
     def _show_full_help(self):
@@ -640,7 +645,16 @@ finhack trader run --vendor=backtest market=cn_stock strategy=buyhold   # 回测
         class_name=module.capitalize()+"Loader"
         action=self.args.action
         user_module_path=self.project_path+'/loader/'+self.args.module+"_loader.py"
-        module = ClassLoader.get_module(module_path=module_loader_path,user_module_path=user_module_path)
+        # 【2026-12-22 净室走查】项目自定义模块没有自己的 Loader（框架也没登记同名 Loader）→ 直接用 BaseLoader：
+        # 文档承诺「Loader 可选，不加就用框架的 BaseLoader」，原来走 get_module 抛 ModuleNotFoundError 是一段 traceback。
+        from finhack.core import cli_spec as _spec
+        _has_fw_loader = importlib.util.find_spec(module_loader_path) is not None
+        if (not _has_fw_loader and not os.path.exists(user_module_path)
+                and _spec.custom_module_files(self.args.module, self.project_path)):
+            import finhack.core.loader.base_loader as _base
+            module = _base
+        else:
+            module = ClassLoader.get_module(module_path=module_loader_path,user_module_path=user_module_path)
         self.module=module
         
         if "base_loader.py" == os.path.basename(inspect.getfile(module)):

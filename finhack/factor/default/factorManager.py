@@ -617,17 +617,32 @@ class factorManager:
             
 
     @staticmethod
+    def iter_indicator_files(base=None):
+        """指标库里的 .py 文件：(相对路径去扩展名, 绝对路径)，递归遍历 indicators/<市场>/x<频率>/ 与 _common/x<频率>/，
+        跳过 old/（2023 遗留，引擎不扫）与 __init__。
+        【2026-12-22 净室走查 B9】原来 os.listdir(INDICATORS_DIR) 只认扁平布局——指标库早已按市场 / 频率分目录，
+        getIndicatorsList / preCheck.checkIndicatorsChange 一跑就 IsADirectoryError（/api/indicator_precheck 恒「预检不可用」）。"""
+        root = base or INDICATORS_DIR
+        out = []
+        if not os.path.isdir(root):
+            return out
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in ('old', '__pycache__') and not d.startswith('.'))
+            for fn in sorted(filenames):
+                if not fn.endswith('.py') or fn.startswith('__'):
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, fn), root)
+                out.append((rel[:-3], os.path.join(dirpath, fn)))
+        return out
+
+    @staticmethod
     def getIndicatorsList():
         return_fileds=[]
-        path = INDICATORS_DIR
-        for subfile in os.listdir(path):
-            if not '__' in subfile:
-                indicators=subfile.split('.py')
-                indicators=indicators[0]
+        for indicators, filepath in factorManager.iter_indicator_files():
                 function_name=''
                 code=''
                 find=False
-                with open(path+subfile) as filecontent:
+                with open(filepath) as filecontent:
                     for line in filecontent:
                         if(line.strip()[0:1]=='#'):
                             code=code+"\n"+line

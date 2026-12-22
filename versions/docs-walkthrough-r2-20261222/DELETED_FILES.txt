@@ -1,0 +1,2 @@
+finhack/widgets/templates/empty_project/loader/1testmodule_loader.py   （回滚 = git checkout 006daef -- finhack/widgets/templates/empty_project/loader/1testmodule_loader.py）
+finhack/widgets/templates/empty_project/testmodule/default/testmodule.py   （回滚 = git checkout 006daef -- finhack/widgets/templates/empty_project/testmodule/default/testmodule.py）

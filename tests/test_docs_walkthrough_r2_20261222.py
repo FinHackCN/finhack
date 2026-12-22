@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""文档净室走查·第二轮（2026-12-22）对赌：按文档逐条实跑抓到的问题，修前红、修后绿。
+
+  B8   模板示例模块 `finhack testmodule run` 崩溃（2023 遗留：import 已删除的 indicatorCompute）
+  F12  `finhack testmodule -h` 打印整份全局帮助；「Loader 可选」不成立（没有 loader 文件就 ModuleNotFoundError）
+  B9   preCheck 顶层 import 已删除的 indicatorCompute + 指标库扁平遍历 → /api/indicator_precheck 恒「预检不可用」
+  B10  `--log_level=WARNING` 把「回测绩效 / 基准收益率 / 超额收益 / 回测结果已保存」四行一起掐掉
+  B11  `factor compute` 未实现却是一段 traceback、退出码 1
+  S1.2 script/docker.sh 端口 / 口令 / 容器名写死且有交互 read：加环境变量与 FINHACK_DOCKER_YES
+每条都在全新模板项目（project create）里用命令行子进程实跑，不看「自称完成」。
+"""
+import os
+import re
+import stat
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TPL = os.path.join(ROOT, 'finhack', 'widgets', 'templates', 'empty_project')
+CODE = '600036.SH'
+
+
+def _cli(argv, cwd, env_extra=None, timeout=240):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = ROOT + os.pathsep + env.get('PYTHONPATH', '')
+    env['FINHACK_LOG_LEVEL'] = 'ERROR'
+    env.pop('FINHACK_TEST_MYSQL', None)
+    # conftest 的 M11 闸把 FINHACK_CONFIG_DIR 强制指向空目录（防测试读到开发者的真实配置）；这里跑的是全新模板项目，
+    # 要验证的恰恰是「项目自己的 data/config/args.conf 被读到」，所以子进程里去掉它——配置只来自这个临时项目。
+    env.pop('FINHACK_CONFIG_DIR', None)
+    env.update(env_extra or {})
+    return subprocess.run([sys.executable, '-m', 'finhack.core.command.finhack'] + argv, cwd=str(cwd), env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+
+
+@pytest.fixture(scope='module')
+def proj(tmp_path_factory):
+    p = tmp_path_factory.mktemp('r2') / 'proj'
+    r = _cli(['project', 'create', '-p', str(p)], tmp_path_factory.mktemp('r2b'))
+    assert r.returncode == 0, r.stderr[-600:]
+    return p
+
+
+# --------------------------------------------------------------------------- B8 / F12 模板示例模块
+class TestTemplateDemoModule:
+    def test_template_has_no_2023_leftovers(self):
+        assert not os.path.exists(os.path.join(TPL, 'loader', '1testmodule_loader.py'))
+        assert not os.path.exists(os.path.join(TPL, 'testmodule', 'default', 'testmodule.py'))
+        src = open(os.path.join(TPL, 'testmodule', 'default', 'default_testmodule.py'), encoding='utf-8').read()
+        assert 'preCheck' not in src and 'indicatorCompute' not in src
+        assert 'def run(self' in src and 'def __init__(self, args)' in src          # 与 docs/架构与扩展.md 第 7 节一致
+
+    def test_run_prints_args_without_traceback(self, proj):
+        r = _cli(['testmodule', 'run', 'testarg1=hello'], proj)
+        assert r.returncode == 0, r.stderr[-800:]
+        assert 'testarg1 = hello' in r.stdout and 'testarg2 = this is also a test key' in r.stdout
+        assert 'Traceback' not in r.stderr and 'ModuleNotFoundError' not in r.stderr
+        assert '[TestmoduleLoader] 动作 run 开始' in r.stdout                       # 模板 Loader 的动作级前后处理
+
+    def test_module_help_is_scoped_not_global(self, proj):
+        r = _cli(['testmodule', '-h'], proj)
+        assert r.returncode == 0
+        assert 'finhack testmodule —— 项目自定义模块' in r.stdout
+        assert 'run' in r.stdout and 'testarg1' in r.stdout and 'loader/testmodule_loader.py' in r.stdout
+        assert 'FinHack 量化框架 - 完整命令帮助' not in r.stdout
+
+    def test_loader_is_optional(self, proj, tmp_path):
+        """docs/架构与扩展.md：Loader「可选，不加就用框架的 BaseLoader」——修前是 ModuleNotFoundError 的 traceback。"""
+        loader = os.path.join(str(proj), 'loader', 'testmodule_loader.py')
+        backup = tmp_path / 'loader.py'
+        backup.write_bytes(open(loader, 'rb').read())
+        os.remove(loader)
+        try:
+            r = _cli(['testmodule', 'run', 'testarg1=hello'], proj)
+            assert r.returncode == 0, r.stderr[-800:]
+            assert 'testarg1 = hello' in r.stdout and 'Traceback' not in r.stderr
+            h = _cli(['testmodule', '-h'], proj)
+            assert '项目自定义模块' in h.stdout and 'default_testmodule.py' in h.stdout
+        finally:
+            open(loader, 'wb').write(backup.read_bytes())
+
+    def test_unknown_action_lists_available_ones(self, proj):
+        r = _cli(['testmodule', 'nosuch'], proj)
+        assert r.returncode == 2
+        assert "没有动作 'nosuch'" in r.stderr and 'run' in r.stderr
+
+    def test_unknown_module_still_rejected(self, proj):
+        r = _cli(['nosuchmod', 'run'], proj)
+        assert r.returncode == 2 and '没有模块' in r.stderr
+
+    def test_project_path_flag_works_from_outside(self, proj, tmp_path):
+        r = _cli(['testmodule', 'run', 'testarg1=outside', '-p', str(proj)], tmp_path)
+        assert r.returncode == 0, r.stderr[-800:]
+        assert 'testarg1 = outside' in r.stdout
+
+
+# --------------------------------------------------------------------------- B11 factor compute
+class TestFactorCompute:
+    def test_compute_exits_2_with_hint_no_traceback(self, proj):
+        r = _cli(['factor', 'compute', 'factor=alpha101_001'], proj)
+        assert r.returncode == 2, (r.returncode, r.stderr[-600:])
+        assert '没有实现' in r.stderr and 'finhack factor run' in r.stderr
+        assert 'Traceback' not in r.stderr
+
+
+# --------------------------------------------------------------------------- B10 --log_level=WARNING 仍能看到结果
+def _csv(rows, code=CODE):
+    return ''.join(f"{d} 09:30:00+08:00,{code},{c},{c},{c},{c},100,1000\n" for d, c in rows)
+
+
+def _write(root, market, freq, year, code, text):
+    d = root / 'data' / 'market' / 'kline' / 'codebased' / market / freq / str(year)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f'{code}.csv').write_text(text, encoding='utf-8')
+
+
+class TestQuietBacktestStillPrintsResults:
+    @pytest.fixture(scope='class')
+    def with_data(self, proj):
+        import pandas as pd
+        days = [d.strftime('%Y-%m-%d') for d in pd.bdate_range('2024-01-02', '2024-06-28')]
+        _write(proj, 'cn_stock', '1d', 2024, CODE, _csv([(d, 10.0 + i * 0.01) for i, d in enumerate(days)]))
+        return proj
+
+    def test_warning_level_keeps_result_lines(self, with_data):
+        r = _cli(['trader', 'run', '--vendor=backtest', 'start_time=2024-01-02', 'end_time=2024-06-28', '--log_level=WARNING'],
+                 with_data)
+        assert r.returncode == 0, r.stderr[-800:]
+        out = r.stdout + r.stderr
+        for key in ('回测绩效 - 总收益', '回测结果已保存'):               # 合成项目没有指数行情：基准两行按设计不打印（见下一条）
+            assert key in out, (key, out[-600:])
+        assert '无法获取基准数据' in out                                  # 基准缺失的提醒是 WARNING 级，仍要看到
+        assert ' - INFO - ' not in out                                   # 日志确实被掐到 WARNING 了
+
+    def test_result_lines_appear_exactly_once_at_info(self, with_data):
+        r = _cli(['trader', 'run', '--vendor=backtest', 'start_time=2024-01-02', 'end_time=2024-06-28'], with_data)
+        assert r.returncode == 0, r.stderr[-800:]
+        out = r.stdout + r.stderr
+        assert out.count('回测绩效 - 总收益') == 1 and out.count('回测结果已保存') == 1
+
+
+# --------------------------------------------------------------------------- B9 preCheck 可用
+class TestPreCheck:
+    def test_module_imports_and_walks_nested_indicator_dirs(self, proj):
+        code = textwrap.dedent('''
+            from finhack.factor.default import preCheck
+            from finhack.factor.default.factorManager import factorManager
+            files = factorManager.iter_indicator_files()
+            names = factorManager.getIndicatorsList()
+            print('FILES', len(files), any('cn_stock/x1d' in f[0] for f in files))
+            print('NAMES', len(names), 'vwap' in names)
+            changed = preCheck.preCheck.checkIndicatorsChange()
+            print('CHANGED', type(changed).__name__, len(changed))
+        ''')
+        # 先跑一条最便宜的命令：runtime 包（data/cache/runtime）是命令启动时按 constant.conf 生成的，单跑本用例时还没有
+        assert _cli(['factor', 'list'], proj).returncode == 0
+        # 框架库指到一个连不上的端口：既不碰任何真库，也覆盖「库不可用 → 一句说明、返回空清单」的路径
+        conf = proj / 'data' / 'config' / 'db.conf'
+        conf.write_text(conf.read_text(encoding='utf-8').replace('port=3307', 'port=1'), encoding='utf-8')
+        env = {'PYTHONPATH': ROOT + os.pathsep + str(proj / 'data' / 'cache')}
+        r = subprocess.run([sys.executable, "-c", code], cwd=str(proj), env={**dict(os.environ), **env,
+                              'FINHACK_LOG_LEVEL': 'ERROR'},
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=240)
+        assert r.returncode == 0, r.stderr[-1200:]
+        assert re.search(r'FILES \d+ True', r.stdout) and re.search(r'NAMES \d+ True', r.stdout)      # 递归到 cn_stock/x1d，且读到 vwap
+        assert 'CHANGED list 0' in r.stdout and '框架库（db.conf [finhack]）不可用' in r.stdout        # 库不可用：一句说明、空清单、不抛
+        assert 'IsADirectoryError' not in r.stderr and 'indicatorCompute' not in r.stderr
+
+    def test_lazy_indicator_compute_gives_plain_message(self):
+        from finhack.factor.default import preCheck
+        with pytest.raises(ModuleNotFoundError, match='indicatorEngine'):
+            preCheck.preCheck._indicator_compute()
+
+    def test_no_top_level_import_of_removed_module(self):
+        src = open(os.path.join(ROOT, 'finhack', 'factor', 'default', 'preCheck.py'), encoding='utf-8').read()
+        assert not re.search(r'^from finhack\.factor\.default\.indicatorCompute import', src, re.M)
+
+
+# --------------------------------------------------------------------------- S1.2 docker.sh 环境变量
+class TestDockerSh:
+    @pytest.fixture
+    def fake_docker(self, tmp_path):
+        """假的 docker：记录收到的参数；ps -q 回空（=容器不存在）、mysqladmin ping 回 0、数表回 6。"""
+        log = tmp_path / 'docker_calls.log'
+        shim = tmp_path / 'docker'
+        shim.write_text(textwrap.dedent(f'''\
+            #!/bin/bash
+            echo "$@" >> "{log}"
+            case "$1 $2" in
+              "ps -q"*) exit 0 ;;
+              "ps -aq"*) exit 0 ;;
+              "exec -i") shift 2; case "$*" in *mysqladmin*) exit 0 ;; *"SELECT COUNT(*)"*) echo 6 ;; *mysql*) exit 0 ;; esac ;;
+            esac
+            case "$1" in run) echo "fake-container-id" ;; esac
+            exit 0
+        '''), encoding='utf-8')
+        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+        return shim, log
+
+    def _run(self, fake_docker, tmp_path, env_extra):
+        shim, log = fake_docker
+        env = dict(os.environ)
+        env['PATH'] = str(tmp_path) + os.pathsep + '/usr/bin:/bin'
+        env['FINHACK_DOCKER_DATA_DIR'] = str(tmp_path / 'dk')
+        env.update(env_extra)
+        r = subprocess.run(['bash', os.path.join(ROOT, 'script', 'docker.sh')], env=env, cwd=str(tmp_path),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        return r, log.read_text(encoding='utf-8')
+
+    def test_defaults_equal_template_db_conf(self):
+        import configparser
+        c = configparser.ConfigParser()
+        c.read(os.path.join(TPL, 'data', 'config', 'db.conf'), encoding='utf-8')
+        sh = open(os.path.join(ROOT, 'script', 'docker.sh'), encoding='utf-8').read()
+
+        def var(name):
+            m = re.search(rf'^\s*{name}="?([^"\n]+)"?\s*$', sh, re.M)
+            assert m, name
+            return m.group(1)
+        assert (var('MYSQL_PORT'), var('REDIS_PORT'), var('MYSQL_ROOT_PASSWORD'), var('REDIS_PASSWORD')) == \
+            ('3307', '6380', 'finhack', 'finhack')
+        assert c['finhack']['port'] == '3307' and c['redis']['port'] == '6380'
+
+    def test_yes_mode_with_custom_ports_and_names(self, fake_docker, tmp_path):
+        r, calls = self._run(fake_docker, tmp_path, {'FINHACK_DOCKER_YES': '1', 'FINHACK_DOCKER_PREFIX': 'cr',
+                                                     'FINHACK_DOCKER_MYSQL_PORT': '13311', 'FINHACK_DOCKER_REDIS_PORT': '16383'})
+        assert r.returncode == 0, r.stderr[-800:]
+        assert '6 张表' in r.stdout                                       # 假 docker 数出 6 张：已有 → 跳过导入（幂等）
+        assert any('run --name cr-mysql' in l and '127.0.0.1:13311:3306' in l for l in calls.splitlines()), calls
+        assert any('run --name cr-redis' in l and '127.0.0.1:16383:6379' in l for l in calls.splitlines())
+        assert 'port=13311' in r.stdout and 'port=16383' in r.stdout            # 非默认值时提示改 db.conf
+        sh = open(os.path.join(ROOT, 'script', 'docker.sh'), encoding='utf-8').read()
+        assert 'ask "是否继续创建 Docker 容器？(y/n) "' in sh                     # 交互点都走 ask()：YES 模式免询问
+        assert len(re.findall(r'^\s*read -p ', sh, re.M)) == 1                   # 只有 ask() 里一处 read
+
+    def test_default_ports_say_no_need_to_edit_db_conf(self, fake_docker, tmp_path):
+        r, calls = self._run(fake_docker, tmp_path, {'FINHACK_DOCKER_YES': '1', 'FINHACK_DOCKER_PREFIX': 'cr2'})
+        assert r.returncode == 0, r.stderr[-800:]
+        assert any('127.0.0.1:3307:3306' in l for l in calls.splitlines())
+        assert '无需修改' in r.stdout
+
+    def test_without_yes_and_no_tty_it_cancels(self, fake_docker, tmp_path):
+        """交互模式在没有 stdin 时不该卡死：read 读到 EOF → 当作「否」。"""
+        shim, log = fake_docker
+        env = dict(os.environ)
+        env['PATH'] = str(tmp_path) + os.pathsep + '/usr/bin:/bin'
+        env['FINHACK_DOCKER_DATA_DIR'] = str(tmp_path / 'dk2')
+        r = subprocess.run(['bash', os.path.join(ROOT, 'script', 'docker.sh')], env=env, cwd=str(tmp_path),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        assert r.returncode == 0 and '操作已取消' in r.stdout
+        assert not log.exists() or 'run --name' not in log.read_text(encoding='utf-8')   # 取消了就不该碰 docker

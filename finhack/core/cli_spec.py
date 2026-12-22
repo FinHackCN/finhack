@@ -322,9 +322,102 @@ def unknown_module_message(module, project_path=''):
     if near:
         msg.append(f'你是不是想输入 {near[0]!r}？  finhack {near[0]} -h')
     msg.append(f'内置模块: {" / ".join(MODULES)}')
-    msg.append('自定义模块: 在项目目录下放 loader/<模块名>_loader.py 后即可 finhack <模块名> run（本项目路径：'
+    msg.append('自定义模块: 在项目目录下放 <模块名>/<vendor>/<vendor>_<模块名>.py（业务类，vendor 缺省 default），'
+               '可选再加 loader/<模块名>_loader.py 做动作级前后处理，然后 finhack <模块名> run（本项目路径：'
                f'{project_path or "当前目录"}）')
     return '\n'.join(msg)
+
+
+# ---------------------------------------------------------------------------
+# 【2026-12-22 净室走查】项目自定义模块：登记 = 项目里有 loader/<模块>_loader.py，或 <模块>/<vendor>/<vendor>_<模块>.py
+# （BaseLoader 真正加载的就是后者；原来命令行校验只认 loader 文件——文档「Loader 可选，不加就用 BaseLoader」走不通）。
+# ---------------------------------------------------------------------------
+def custom_module_files(module, project_path):
+    """返回 {'loader': 路径|None, 'klass': 路径|None, 'vendor': vendor|None}；两样都没有 → None（不是自定义模块）。"""
+    module = str(module or '')
+    if not module or not project_path:
+        return None
+    loader = os.path.join(project_path, 'loader', f'{module}_loader.py')
+    loader = loader if os.path.isfile(loader) else None
+    klass, vendor = None, None
+    base = os.path.join(project_path, module)
+    if os.path.isdir(base):
+        for v in sorted(os.listdir(base)):
+            p = os.path.join(base, v, f'{v}_{module}.py')
+            if not v.startswith('_') and os.path.isfile(p):
+                klass, vendor = p, v
+                if v == 'default':
+                    break
+    if loader is None and klass is None:
+        return None
+    return {'loader': loader, 'klass': klass, 'vendor': vendor}
+
+
+def project_path_from_argv(argv):
+    """从命令行里取项目路径：-p X / --project_path=X / --project_path X / project_path=X；没给就是当前目录。
+    是不是项目、是不是自定义模块由 custom_module_files 判断（找不到文件就不认）。"""
+    proj = os.getcwd()
+    toks = [t for t in argv if t not in ('-h', '--help')]
+    for i, t in enumerate(toks):
+        val = None
+        if t in ('-p', '--project_path') and i + 1 < len(toks):
+            val = toks[i + 1]
+        elif t.startswith('--project_path=') or t.startswith('project_path='):
+            val = t.split('=', 1)[1]
+        if val:
+            proj = val
+            break
+    return proj
+
+
+def _class_methods(py_path):
+    """用 ast 列出业务类里公开的方法名（不 import 用户代码）。"""
+    import ast
+    try:
+        tree = ast.parse(open(py_path, encoding='utf-8').read())
+    except Exception:  # noqa: BLE001
+        return []
+    names = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.name.startswith('_'):
+            for b in node.body:
+                if isinstance(b, ast.FunctionDef) and not b.name.startswith('_'):
+                    names.append(b.name)
+    return names
+
+
+def render_custom_module_help(module, project_path, action=None):
+    files = custom_module_files(module, project_path) or {}
+    lines = [f'finhack {module} —— 项目自定义模块', '',
+             f'用法: finhack {module} <action> [参数...]', '', '来源:']
+    if files.get('loader'):
+        lines.append(f'  Loader:   {files["loader"]}（动作级前后处理；没有就用框架的 BaseLoader）')
+    if files.get('klass'):
+        methods = _class_methods(files['klass'])
+        lines.append(f'  业务类:   {files["klass"]}')
+        if methods:
+            lines.append(f'  动作（业务类的同名方法）: {" / ".join(methods)}')
+    # 参数：args.conf 里 [<模块>] 段的实际键
+    import configparser
+    conf = os.path.join(project_path, 'data', 'config', 'args.conf')
+    if os.path.isfile(conf):
+        cp = configparser.ConfigParser(strict=False, inline_comment_prefixes=('#', ';'))
+        try:
+            cp.read(conf, encoding='utf-8')
+            if cp.has_section(module):
+                keys = [(k, v) for k, v in cp.items(module) if v is not None]
+                if keys:
+                    lines += ['', f'参数（data/config/args.conf [{module}] 段；命令行 key=… 优先于配置）:']
+                    for k, v in keys:
+                        lines.append(f'  {k:<16} {v}')
+        except configparser.Error:
+            pass
+    if action:
+        lines += ['', f'动作 {action!r} 没有单独登记帮助；它就是业务类（或 Loader）上的同名方法。']
+    lines += ['', f'例:', f'  finhack {module} run', f'  finhack {module} run key=value ...',
+              f'本模块的帮助: finhack {module} -h      全部命令: finhack -h',
+              '怎么写自定义模块: docs/架构与扩展.md 第 7 节']
+    return '\n'.join(lines)
 
 
 def unknown_vendor_message(module, vendor, project_path=''):

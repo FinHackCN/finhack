@@ -11,6 +11,34 @@
 
 ---
 
+## docs-walkthrough-r2 — 2026-12-22（按文档逐条实跑第一批：模板示例模块、自定义模块帮助、指标预检、WARNING 下的结果行、compute、docker.sh；快照于 `versions/docs-walkthrough-r2-20261222/`）
+
+**改了什么:** ① 模板 `testmodule/default/default_testmodule.py` 从 2023 遗留（十几个死方法、引用私有模型 id、import 已删除的
+`indicatorCompute`）重写为文档「架构与扩展 §7」描述的最小模块，`loader/testmodule_loader.py` 按同一节示例重写，删 `1testmodule_loader.py`
+与 `testmodule/default/testmodule.py`；② `finhack/core/core.py` + `cli_spec.py`：项目自定义模块的登记从「只认 `loader/<模块>_loader.py`」
+扩到「`<模块>/<vendor>/<vendor>_<模块>.py`」，没有 Loader 时回退框架 `BaseLoader`（文档承诺「Loader 可选」此前走不通），
+`finhack <自定义模块> -h` 渲染该模块的来源 / 动作 / `args.conf` 参数（原来打整份全局帮助），未知模块提示同步改写；
+③ `finhack/factor/default/preCheck.py` 顶层 import 已删除的 `indicatorCompute` → 用到时再取（`_indicator_compute`），
+`checkIndicatorsChange` 改用 `factorManager.iter_indicator_files()` 递归遍历按市场 / 频率分目录的指标库、SQL 去掉写死库名、
+框架库不可用时一句说明并返回空清单；`factorManager.getIndicatorsList()` 同样改递归；④ 回测结束的「回测绩效 / 基准收益率 / 超额收益 /
+回测结果已保存」四行由 INFO 日志改为直接 `print`；⑤ `factor compute` 未实现时由 `raise NotImplementedError` 改为一句人话 + 退出码 2；
+⑥ `script/docker.sh` 端口 / 口令 / 容器名前缀 / 数据目录可用环境变量改（`FINHACK_DOCKER_MYSQL_PORT` 等），`FINHACK_DOCKER_YES=1`
+免询问且已存在的容器复用、已有表跳过导入，非默认端口时结尾打印要改进 `db.conf` 的几行，交互 `read` 读到 EOF 视为「否」。
+
+**为什么:** 干净环境按 `docs/命令行参考.md`「testmodule（模板示例模块）」与 `docs/架构与扩展.md` §7 实跑：`finhack testmodule run`
+一段 `ModuleNotFoundError: No module named 'finhack.factor.default.indicatorCompute'` 的 traceback，rc 1；照文档删掉 Loader 再跑是另一段
+`finhack.core.loader.testmodule_loader` 的 traceback；`finhack testmodule -h` 打的是全局帮助，看不出这个模块有什么动作、参数从哪来。
+③ 的同一个死 import 让 `/api/indicator_precheck` 在任何环境（含生产）都返回「预检不可用」——它真正依赖的只有 `factorManager`；
+修掉 import 后又在指标库新布局上 `IsADirectoryError`。④ 文档让用户「只想要结果就加 `--log_level=WARNING`」，实测 WARNING 下 rc 0 却
+一行绩效都看不到（INFO 被一起掐掉；loguru 的 success 级别 25 也低于 WARNING 30，只能 print）。⑤ 文档说 compute「抛
+NotImplementedError」——对用户就是一段 traceback。⑥ `script/docker.sh` 写死 3307/6380 且有两处交互 `read`，端口被占的机器没法用、
+脚本 / CI 里没法跑。
+
+**判定规则:** `tests/test_docs_walkthrough_r2_20261222.py` 17 例全绿（同一文件放到未修的 006daef 上 13 红）；相关回归
+（test_v24_precheck_hints / test_fresh_env / test_v19_cli / test_v18_no_hardcoded_schema / test_webui_fulltest / test_v20_strategy_dirs /
+test_cli_args / test_cleanroom_walkthrough_20261222）296 passed；新版 docker.sh 在本机实跑 `cr-r2-mysql` 13311（6 张表）+ `cr-r2-redis` 16383，
+重跑幂等 rc 0。效果不好按回滚流程恢复（快照目录各 `.before` 还原 + 删除 NEW_FILES.txt 里的新文件 + 恢复 DELETED_FILES.txt + 重启 dashboard）。
+
 ## cleanroom-walkthrough — 2026-12-22（全新环境按快速开始走一遍暴露的六个问题；快照于 `versions/cleanroom-walkthrough-20261222/`）
 
 **改了什么:** ① `requirements.in/.txt` 补 `cryptography`（钉 46.0.3，与生产一致），`finhack/library/monitor.py` 认出「环境缺东西」的

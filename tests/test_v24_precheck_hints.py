@@ -179,7 +179,7 @@ class TestOSS20BarsBeforeStart:
         import re
         src = open(os.path.join(ROOT, 'finhack', 'trader', 'backtest', 'engine', 'backtest_engine.py'),
                    encoding='utf-8').read()
-        perf = src.index('Log.logger.info(f"回测绩效 - 总收益')
+        perf = src.index('print(f"回测绩效 - 总收益')
         block = src[perf:perf + 1500]
         assert 'for _note in (getattr(self, \'_precheck_reminders\', None) or []):' in block
         assert 'Log.logger.warning(f"回测提示 - {_note}")' in block
