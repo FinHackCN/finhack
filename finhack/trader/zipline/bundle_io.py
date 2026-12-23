@@ -36,8 +36,33 @@ def bundle_name(market: str, freq: str, start=None, end=None, fingerprint: str =
     return name
 
 
+_VALUE_COLS = ('open', 'high', 'low', 'close', 'volume')
+
+
+def _content_hash(klines_df: pd.DataFrame) -> tuple:
+    """行情内容的两段哈希：(索引的逐行哈希之和, OHLCV 值的逐行哈希之和)；算不出来的段不出现在结果里。"""
+    parts = []
+    try:
+        parts.append(str(int(pd.util.hash_pandas_object(klines_df.index).sum())))
+    except Exception:
+        pass
+    cols = [c for c in _VALUE_COLS if c in klines_df.columns]
+    if cols:
+        try:
+            parts.append(str(int(pd.util.hash_pandas_object(klines_df[cols], index=False).values.sum())))
+        except Exception:
+            pass
+    return tuple(parts)
+
+
 def data_fingerprint(klines_df: pd.DataFrame) -> str:
-    """行情数据指纹：股票代码集合 + 行数 → sha1 前 8 位（用于 bundle 名，见 bundle_name）。"""
+    """行情数据指纹 → sha1 前 8 位（用于 bundle 名，见 bundle_name）。
+
+    指纹混入三样：股票代码集合、(time, code) 索引、open / high / low / close / volume 的值。
+    【B194 2026-12-24】原来只有「代码集合 + 行数」：同一窗口内行情被原地改写（复权口径修正、采集端重写
+    历史 bar、修数据）而代码集合与行数不变时，指纹不变 → bundle 名不变 → zipline 复用旧 bundle 里的旧行情。
+    值与索引按「逐行哈希求和」混入（行序无关：同一份数据换个排序仍是同一个 bundle）；
+    没有 OHLCV 列或算不出来时退回老口径，不抛异常。"""
     import hashlib
     if klines_df is None or len(klines_df) == 0:
         return ''
@@ -49,6 +74,8 @@ def data_fingerprint(klines_df: pd.DataFrame) -> str:
         return ''
     h = hashlib.sha1()
     h.update(('|'.join(codes) + f'|{len(klines_df)}').encode('utf-8'))
+    for part in _content_hash(klines_df):
+        h.update(f'|{part}'.encode('utf-8'))
     return h.hexdigest()[:8]
 
 
