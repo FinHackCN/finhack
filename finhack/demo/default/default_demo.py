@@ -101,14 +101,15 @@ def safe_extract(tgz, dest_dir):
 
 
 def _validate_market(market_dir):
-    """用数据源接入规范的校验器逐文件验（K 线 / 列表 / 复权 / 日历）。返回 (文件数, 错误列表前几条)。"""
+    """用数据源接入规范的校验器逐文件验（K 线 / 列表 / 复权 / 日历）。返回 (文件数, 其中的 K 线文件数, 错误列表)。"""
     import pandas as pd
     from finhack.library import datasource_schema as D
-    errors, n = [], 0
+    errors, n, n_kline = [], 0, 0
     for market in ('cn_stock', 'cn_index', 'hk_stock', 'us_stock', 'global_cryptospot', 'cn_fund'):
         for path in sorted(glob.glob(os.path.join(market_dir, 'kline', 'codebased', market, '1d', '*', '*.csv'))):
             r = D.validate_kline(D.read_kline_csv(path), market=market, freq='1d')
             n += 1
+            n_kline += 1
             if not r.ok:
                 errors.append(f'{os.path.relpath(path, market_dir)}: {r.errors[:2]}')
     ref = os.path.join(market_dir, 'reference')
@@ -127,7 +128,7 @@ def _validate_market(market_dir):
         n += 1
         if not r.ok:
             errors.append(f'{os.path.relpath(cal, market_dir)}: {r.errors[:2]}')
-    return n, errors
+    return n, n_kline, errors
 
 
 class DefaultDemo:
@@ -162,7 +163,11 @@ class DefaultDemo:
                 if not os.path.isdir(src_market):
                     raise UserFacingError(f'演示数据包里没有 data/market/：{top}（不是 finhack 演示数据包）')
                 # 先验包、再拷贝：校验的是包里的文件（项目里用户自己的旧文件好坏不归这次管），坏了就一个字节都不放进去
-                n_checked, errors = _validate_market(src_market)
+                n_checked, n_kline, errors = _validate_market(src_market)
+                if n_kline == 0:
+                    # 【2026-12-24】空壳包（只有 README / 参考表，一个 K 线文件都没有）原来会以「0 个文件：0 错误」通过校验
+                    raise UserFacingError(f'演示数据包里没有任何 K 线文件（{top}/data/market/kline/codebased/<市场>/1d/<年>/*.csv 一个都没找到）'
+                                          '——不是行情包，一个文件都没放进去。')
                 if errors:
                     print('数据源接入规范的校验器发现问题：', file=sys.stderr)
                     for e in errors[:8]:

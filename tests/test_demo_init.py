@@ -39,8 +39,9 @@ def _kline_rows(code, days):
     return ''.join(f'{d} 09:30:00+08:00,{code},{10 + i},{10.5 + i},{9.5 + i},{10.2 + i},1000,10000\n' for i, d in enumerate(days))
 
 
-def _make_pkg(path, *, extra_members=(), corrupt_list=False, top=NAME, symlink=False, bad_time=False):
-    """做一个小包：data/market/kline/codebased/cn_stock/1d/2024/600036.SH.csv、cn_index 的 000300.SH、列表、日历、README、MANIFEST。"""
+def _make_pkg(path, *, extra_members=(), corrupt_list=False, top=NAME, symlink=False, bad_time=False, no_kline=False):
+    """做一个小包：data/market/kline/codebased/cn_stock/1d/2024/600036.SH.csv、cn_index 的 000300.SH、列表、日历、README、MANIFEST。
+    no_kline=True 时去掉两个 K 线文件（空壳包）。"""
     days = [f'2024-01-{d:02d}' for d in range(2, 12)]
     files = {
         f'{top}/data/market/kline/codebased/cn_stock/1d/2024/600036.SH.csv':
@@ -54,6 +55,8 @@ def _make_pkg(path, *, extra_members=(), corrupt_list=False, top=NAME, symlink=F
         f'{top}/README.md': f'# {top}\n\n演示数据包说明。\n',
         f'{top}/MANIFEST.json': '{}\n',
     }
+    if no_kline:
+        files = {k: v for k, v in files.items() if '/kline/' not in k}
     for m in extra_members:
         files[m] = 'x'
     with tarfile.open(path, 'w:gz') as tf:
@@ -94,6 +97,18 @@ class TestDemoInit:
         (tmp_path / f'{NAME}.tar.gz.sha256').write_text('0' * 64 + f'  {NAME}.tar.gz\n')
         r = _cli(['demo', 'init', f'--source={pkg}', '-p', str(proj)], tmp_path)
         assert r.returncode == 4 and '校验不通过' in r.stderr and 'Traceback' not in r.stderr
+
+    def test_hollow_package_is_rejected(self, proj, tmp_path):
+        """只有 README 与参考表、一个 K 线文件都没有的包：原来以「0 个文件：0 错误」通过校验，照样拷贝并提示下一步（2026-12-24）。
+        用全新项目（模块级 proj 里前面的用例已经放过文件，没法判断「一个都没放进去」）。"""
+        fresh = tmp_path / 'fresh'
+        assert _cli(['project', 'create', '-p', str(fresh)], tmp_path).returncode == 0
+        pkg = tmp_path / 'hollow.tar.gz'
+        digest = _make_pkg(str(pkg), top='hollow', no_kline=True)
+        (tmp_path / 'hollow.tar.gz.sha256').write_text(f'{digest}  hollow.tar.gz\n')
+        r = _cli(['demo', 'init', f'--source={pkg}', '-p', str(fresh)], tmp_path)
+        assert r.returncode == 4 and '没有任何 K 线文件' in r.stderr and 'Traceback' not in r.stderr, (r.returncode, r.stderr[-500:])
+        assert not os.path.exists(os.path.join(str(fresh), 'data', 'market', '.demo-seed-README.md')), '一个文件都不该放进去'
 
     def test_missing_sidecar_refuses_unless_skip_verify(self, proj, tmp_path):
         pkg = tmp_path / 'nopkg.tar.gz'

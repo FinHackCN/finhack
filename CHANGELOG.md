@@ -11,6 +11,30 @@
 
 ---
 
+## seed-collect-followup — 2026-12-24（seed-collect 首跑失败跟进：海外 IP 取不到股票列表 / 工作流假成功 / 空目录校验通过 / 包内布局错；快照于 `versions/seed-collect-followup-20261224/`）
+
+**改了什么:** ① `.github/workflows/seed-collect.yml`：采集退出码紧跟命令取（`|| rc=${PIPESTATUS[0]}`、显式 `set -o pipefail`、每轮重置 rc）；
+「一只都采不了」立刻停、不再重试三次各等 5 分钟，并写 `::error` 注释说明原因；打包布局改成 `<包名>/data/market/…`
+（原来 `cp -r data/market "$NAME/data"` 把 market 复制成了 data，包放不进项目）；去掉 12-24 早上刚加的 push 触发与每周定时，只留手动触发。
+② `script/validate_market_data.py`：一个 K 线文件都没有算错误、退出码 1（原来「0 个文件 0 行，错误 0」）。
+③ `finhack demo init`：空壳包（没有任何 K 线文件）拒绝，退出码 4、一个文件都不放（原来以「0 个文件：0 错误」通过并提示下一步）。
+④ 文档：《数据采集》第 2 节与《常见问题》写明 akshare 要在能访问东方财富 / 新浪的网络下跑。
+⑤ 测试：新增 `tests/test_seed_collect_dryrun.py`（用假的 finhack 实跑工作流的采集 / 校验 / 打包三步：成功、限流后续采成功、
+被拦立刻停、空项目校验失败、包内布局与 sha256）；`test_seed_collect_workflow.py` 改为只认手动触发并加脚本断言；`test_demo_init.py` 加空壳包用例。
+
+**为什么:** 12-24 给 seed-collect 加了「采集器改动自动重采」后首跑即失败，日志把四件事暴露出来。GitHub 托管的 runner 在美国机房，
+东方财富的股票列表接口对它返回空（`JSONDecodeError: Expecting value: line 1 column 1`），三次重试都一样——不是限流，是海外 IP
+拿不到数据，自动 / 定时触发只会每次都红、白烧 runner 时间。工作流脚本 `if finhack collector run …; then …; fi; rc=$?` 取到的是 if 语句的
+退出码（恒 0），三次都失败却被当成成功（采集器自己是对的：中止 → 退出码 3）。「按数据源接入规范校验」对一个没有任何行情的项目报
+「0 个文件 0 行，错误 0」并退出 0，接着去打包才因 `data/market` 不存在而失败；读打包脚本时又发现 `cp -r data/market "$NAME/data"`
+的包内布局少了 market 一层。同一个「0 个文件 = 0 错误」也在 `finhack demo init` 里：空壳包会被接受并提示下一步。
+
+**判定规则:** `tests/test_seed_collect_dryrun.py` 5 例——修前 3 红（被拦场景：调用 3 次 + 睡眠 + 退出码 0；空项目校验 rc 0；打包布局）；
+`test_demo_init.py::test_hollow_package_is_rejected` 修前红（rc 0 并提示下一步）；`test_workflow_shape` 改为 `on` 只有 `workflow_dispatch`。
+相关 190 passed；`mkdocs build --strict` 通过。**没做到的**：演示包 B 仍然没有产出——GitHub runner 取不到东方财富的数据，要在能访问
+东财 / 新浪的网络下跑（给仓库加一台 self-hosted runner 并改 `runs-on`，或在本机三步：`project create` → `collector run` →
+`validate_market_data.py`，再把 `data/market` 打包）。效果不好按回滚流程恢复。
+
 ## release-0.1.0 — 2026-12-24（首个 Release：版本号 0.1.0；seed-collect 改了采集器就自动重采；推 `v*` tag 自动建 Release；快照于 `versions/release-0.1.0-20261224/`）
 
 **改了什么:** ① `finhack/__init__.py` 的 `__version__` 从 `0.0.3.dev2` 改为 `0.1.0`（`setup.py` 与 `finhack --version` 都从这一处读）；README 与 `docs/安装.md` 里

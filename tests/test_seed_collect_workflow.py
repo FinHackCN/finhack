@@ -21,11 +21,10 @@ class TestSeedCollectWorkflow:
         job = d['jobs']['collect']
         assert job['runs-on'] == 'ubuntu-latest'
         trig = d.get(True, d.get('on'))            # PyYAML 把 on: 解析成布尔键 True
-        assert 'workflow_dispatch' in trig and 'schedule' in trig
-        # 2026-12-24：改了采集器 / 校验器 / 这个文件并推到 main 时自动重采（仓库外维护者点不了 Run workflow 时靠它）
-        push = trig['push']
-        assert push['branches'] == ['main']
-        assert {'.github/workflows/seed-collect.yml', 'finhack/collector/akshare/**', 'script/validate_market_data.py'} <= set(push['paths'])
+        # 2026-12-24 首跑实测：GitHub 托管 runner 在美国机房，东方财富的股票列表接口对它返回空（三次重试都一样）。
+        # 定时 / 随采集器改动自动跑只会每次都红、白烧 runner 时间——只留手动触发；哪天有了能访问东财的 runner 再打开。
+        assert set(trig) == {'workflow_dispatch'}, trig
+        assert trig['workflow_dispatch']['inputs']['limit']['default'] == '30'
         steps = job['steps']
         text = '\n'.join(s.get('run', '') for s in steps)
         assert 'pip install -e ".[akshare]"' in text
@@ -33,6 +32,11 @@ class TestSeedCollectWorkflow:
         assert 'script/validate_market_data.py' in text                 # 打包前按规范校验
         assert 'sha256sum' in text and 'upload-artifact' in str(steps)   # 带 sha256 上传 artifact
         assert text.count('sleep 300') == 1 and 'for i in 1 2 3' in text  # 限流重试 3 次（循环体里等 5 分钟）
+        # 2026-12-24 首跑暴露的三处（实跑对照见 tests/test_seed_collect_dryrun.py）
+        assert 'set -u -o pipefail' in text and '|| rc=${PIPESTATUS[0]}' in text   # 退出码紧跟命令取，且显式开 pipefail
+        assert not any(l.strip().startswith('if finhack collector run') for l in text.splitlines())   # 从 if 语句后面取退出码恒为 0
+        assert 'grep -q "一只都采不了"' in text                                      # 一只都采不到：立刻停，不重试
+        assert 'mkdir -p "$HOME/$NAME/data"' in text                                # 包内布局 <包名>/data/market（原来少了 market 一层）
 
     def test_demo_init_accepts_any_package_name(self):
         """seed B 的包名是 finhack-demo-akshare30-<日期>：demo init 只看顶层目录与 data/market，不认包名。"""
