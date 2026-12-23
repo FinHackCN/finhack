@@ -4,8 +4,9 @@ name: CI
 #
 #   pytest  —— Linux 上受支持的每个 Python 版本（3.11～3.13）：按 README 的路径安装 → 全部源码可编译 → 全量测试 → 命令行冒烟。
 #              必须全绿。不需要任何外部服务（MySQL / Redis / 行情）：测试全部零网络，冒烟只验证「没装数据库时命令给出指引」。
-#   smoke   —— macOS / Windows / Linux 各一个 job（Python 3.12）：安装 → 关键模块导入 → 命令行冒烟。
-#              安装与冒烟必须通过；随后的全量测试目前是**观察项**（continue-on-error，日志上传留档）——
+#   smoke   —— macOS（Intel 与 Apple 芯片各一个）/ Windows / Linux（Python 3.12）：安装 → 关键模块导入 → 命令行冒烟。
+#              Intel macOS / Windows / Linux 的安装与冒烟必须通过；Apple 芯片那一个是**观察项**（GitHub 的 arm64 runner 排队超时会被平台取消，
+#              不拉红本工作流，抢到 runner 时照常验证）；随后的全量测试目前也是**观察项**（continue-on-error，日志上传留档）——
 #              这两个平台上的测试从未在真机上跑过，已知若干测试依赖 POSIX 专有接口（fcntl / fork / /proc），失败是预期内的，
 #              结果用来逐步把跨平台问题清掉，等清零后再去掉 continue-on-error。
 #
@@ -79,13 +80,20 @@ jobs:
 
   smoke:
     name: 安装与冒烟 (${{ matrix.os }}, py${{ matrix.python }})
+    # 【12-24】macos-latest 现在是 arm64（Apple 芯片）runner，GitHub 的 arm64 池容量紧张：排队 15 分钟拿不到 runner 就被平台取消
+    # （job 注释原文："The job was not acquired by Runner of type hosted even after multiple attempts" /
+    # "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times"），
+    # 12-23 起连续多次 push 的 macOS job 都是这样被取消的（runner 名为空、创建后 15 分 03 秒取消）；抢到 runner 的那次安装与冒烟全过。
+    # 必须通过的是 Intel 池的 macos-15-intel（macos-13 已于 2025-12-04 退役）；arm64 那一个照跑（Apple 芯片是多数新 Mac），
+    # 但拿不到 runner 时不拉红整个工作流——它的结果在矩阵里照常可见。
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [macos-15-intel, macos-latest, windows-latest, ubuntu-latest]
         python: ['3.12']
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     defaults:
       run:
         shell: bash

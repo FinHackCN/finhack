@@ -132,6 +132,8 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    # 【12-24】macos-latest（arm64）排队 15 分钟拿不到 runner 会被平台取消（见 ci.yml 同处说明）；拿不到 runner 不拉红本工作流。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

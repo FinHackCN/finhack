@@ -1,0 +1,124 @@
+# 开发与测试
+
+> **适用读者**：想给 finhack 提代码、写测试、改文档的贡献者 ｜ **前置**：熟悉 Python；按 [快速开始](快速开始.md) 把全流程跑通过一遍
+
+这一页讲怎么把「改一行代码」安全地送到 `main`：搭开发环境、跑测试、写一个能抓住回归的测试、提交与变更日志、持续集成做了哪些检查、怎么回滚。使用层面的问题不在这里——去 [命令行参考](命令行参考.md) 或 [常见问题](常见问题.md)。
+
+- [1. 开发环境](#1-开发环境)
+- [2. 跑测试](#2-跑测试)
+- [3. 写一个能抓住回归的测试](#3-写一个能抓住回归的测试)
+- [4. 分支、提交与变更日志](#4-分支提交与变更日志)
+- [5. 持续集成做了哪些检查](#5-持续集成做了哪些检查)
+- [6. 文档怎么改、怎么检查](#6-文档怎么改怎么检查)
+- [7. 回滚](#7-回滚)
+- [8. 发布](#8-发布)
+
+## 1. 开发环境
+
+支持 Python 3.11（≥ 3.11.5）、3.12、3.13，与 `setup.py` 的 `python_requires` 一致。开发和生产装法相同，都是可编辑安装：
+
+```bash
+git clone https://github.com/FinHackCN/finhack.git && cd finhack
+python3.12 -m venv .venv && source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e ".[dev]"                  # 依赖按 requirements.txt 的精确版本装；[dev] 带 pytest
+```
+
+装完先确认导入的是你克隆的这份源码，而不是机器上另一份：
+
+```bash
+python -c "import finhack; print(finhack.__file__)"
+```
+
+预期输出以你克隆的目录开头。机器上如果还装着别的 finhack（比如生产用的那份），可编辑安装可能指向那边——这时用 `PYTHONPATH=<你的克隆目录>` 置前再跑测试。
+
+## 2. 跑测试
+
+```bash
+python -m pytest -q tests
+```
+
+- **不需要网络、MySQL、Redis、行情**：全量在 Linux 上约 3 分钟（约 2500 例）。
+- 本机如果有 `bash script/docker.sh` 起的 MySQL（`127.0.0.1:3307`），会多跑几例真库集成；不想跑设 `FINHACK_TEST_MYSQL=0`。
+- 测试库有三道硬闸（都在 `tests/conftest.py`）：MySQL 只许连本机 3307 的测试容器；sqlite / duckdb 文件必须在临时目录下；配置目录被强制指向一个空的临时目录。闸门装不上时真库测试直接跳过，而不是无闸运行。
+- 跑单个用例：`python -m pytest tests/test_xxx.py -q`；看一条失败的原因：加 `--tb=line`。
+- **不要同时跑两份全量**：真库集成用例共用固定的测试库名，两份并行会互相等锁。
+
+### 依赖没装齐会怎样
+
+可选依赖（pymysql、duckdb、TA-Lib、rqalpha 等）缺失时，对应的测试整段 `skip` 而不是失败；全量结果里几十个 skip 是正常的。想全部跑到：`pip install -e ".[dev]"` 之外再按 [命令行参考](命令行参考.md) 的提示装对应可选包。
+
+## 3. 写一个能抓住回归的测试
+
+修 bug 的流程是「先红后绿」，两步的输出都要留：
+
+1. 写一个复现缺陷的用例，跑一遍，**确认它在修之前是红的**（把输出存进 PR 描述或 issue）。
+2. 改代码，再跑，确认变绿；然后跑全量确认没碰坏别的。
+
+```bash
+python -m pytest tests/test_xxx.py -q        # 修前：1 failed
+python -m pytest tests/test_xxx.py -q        # 修后：1 passed
+python -m pytest -q tests                     # 全量
+```
+
+写用例的几条规矩：
+
+- 零网络、不依赖外部服务；需要库就用临时文件或 `127.0.0.1:3307` 的测试容器。
+- 不读写任何生产路径；项目相关的路径走 `tmp_path`。
+- 面向用户的错误用 `UserFacingError`（中文说清「缺什么、怎么办」，命令行按退出码 4 结束），测试断言消息而不是 traceback。
+- 想确认测试真的能抓住问题，做一次「变异抽查」：把被测的那行故意改错，测试必须变红，再改回来。
+
+## 4. 分支、提交与变更日志
+
+- **分支**：从 `main` 开 `test/<日期>-<一句话>-<班名>`（修 bug / 测试）或 `docs/<日期>-<一句话>`（只改文档），在分支上跑绿后快进合回 `main`。
+- **提交信息**：`<类型>: 一句话说清改了什么、为什么`，类型用 `fix` / `test` / `docs` / `ci` / `feat` / `chore`；正文用中文；一次提交只做一件事。
+- **行为性改动必须记 `CHANGELOG.md`**：写清改了什么、为什么、怎么判定（哪个测试、什么现象）、怎么回滚；同时把改动前的文件副本放进 `versions/<名字>-<日期>/`（`*.before`）作为回滚锚点。只改注释 / 文字的不用记。
+- 多个会话 / 多人同时改同一棵工作树时：只动自己的改动块，不要用 `git stash` 收起别人的未提交改动。
+
+## 5. 持续集成做了哪些检查
+
+`.github/workflows/ci.yml`（每次 push 到 `main` 和每次 PR）：
+
+| 检查 | 平台 | Python | 做什么 |
+|---|---|---|---|
+| 全量测试 | Ubuntu | 3.11 / 3.12 / 3.13 | `pip install -e ".[dev]"` → `compileall` → `pytest tests` → 命令行冒烟（版本、帮助、新建项目、没入库时的指引） |
+| 安装与冒烟 | macOS / Windows | 3.12 | 从零安装并跑一遍命令行冒烟 |
+
+`.github/workflows/pages.yml`：`main` 上改了 `docs/` 时用 MkDocs `--strict` 构建文档站并发布；构建产物会自检一遍再部署。文档站地址见 [文档首页](README.md)。
+
+## 6. 文档怎么改、怎么检查
+
+文档和使用代码放在一起评审：改了行为，就在同一个提交里改 `docs/` 对应页。写文档的规矩（读者分层、术语、代码示例、占位符）和合入前的验收清单见 [文档规范](文档规范.md)。仓库里有三道自动检查：
+
+- `tests/test_pages_site.py`：站点配置、导航覆盖每一页、README 指向文档站。
+- `tests/test_docs_standard.py`：每页有「适用读者」声明、只有一个一级标题、标题不超过三级、代码块都标了语言、没有 TODO 残留、页间链接和图片都在、根目录必备文件齐全、配置参考与模板一致。
+- 本地构建站点看效果：
+
+```bash
+python -m venv /tmp/mkdocs-venv && source /tmp/mkdocs-venv/bin/activate
+pip install -r requirements-docs.txt
+mkdocs serve --strict       # 打开 http://127.0.0.1:8000
+```
+
+## 7. 回滚
+
+每一次行为性改动在 `CHANGELOG.md` 对应条目里都写了回滚方法，通常是：把 `versions/<名字>-<日期>/` 里的 `*.before` 文件复制回原位，再重启用新代码的常驻进程（`finhack server run` 起的 Web 界面是进程内回测，必须重启；`finhack-dc` 的任务都是子进程，不需要重启）。**重启 Web 界面前先预检**：用同样的代码和项目在备用端口起一个临时实例，确认页面和接口都正常，再重启正式服务。
+
+## 8. 发布
+
+版本号只有一处：`finhack/__init__.py` 的 `__version__`（`setup.py` 与 `finhack --version` 都从它读；README 与《安装》里的示例输出由
+`tests/test_fresh_env.py::test_docs_show_the_real_version` 守着，两边不一致测试会红）。第一个正式 Release 是 `v0.1.0`（2026-12-24）。
+
+发一个版本：
+
+1. 改 `__version__`；在 `.github/release-notes/` 写 `vX.Y.Z.md`（Release 页面上显示的说明：验证过什么、安装步骤、附件、已知限制）；
+   在 `CHANGELOG.md` 记一条；提交并推到 `main`。
+2. `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`。
+3. 推 `v*` tag 会触发 [.github/workflows/release.yml](https://github.com/FinHackCN/finhack/blob/main/.github/workflows/release.yml)：
+   用 Actions 自带的令牌建 Release（说明取上面那个文件）并上传 `examples/demo-data/` 里的演示数据包与 `.sha256`。
+   同一个 tag 重推会覆盖说明与附件；删 tag 不会自动删 Release（要撤就在 Releases 页删掉，再 `git push origin :refs/tags/vX.Y.Z`）。
+
+为什么走工作流而不是在本机 `gh release create`：建 Release 需要 `contents` 写权限，仓库外的维护者手里的 fine-grained 令牌没有
+（2026-12-24 实测 403）；工作流用的是 Actions 自带的令牌，不需要任何人额外配置。
+
+安全修复只落在 `main`，见 [SECURITY.md](https://github.com/FinHackCN/finhack/blob/main/SECURITY.md)。

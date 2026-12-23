@@ -9,7 +9,59 @@
 >
 > 方案背景：`~/.loadn-data/workspace/20261022_0204-9ad2/tasks/03-10月27日-09-51/artifacts/unified-factor-indicator-engine-v2.md`（P0 快赢清单）
 
+
+## 版本索引
+
+> **面向用户的更新说明**在 [`.github/release-notes/`](.github/release-notes/)（Release 页面上显示的就是它，按版本写验证过什么 / 安装 / 已知限制）。
+> 本文件其余部分是**工程日志**：每次行为性改动一条，带判定规则与回滚快照。想看「某个版本改了什么」，先看下表，再按批次名找条目。
+> 下表由 `tests/test_changelog_index.py` 守着：「批次」一列里用反引号写的名字必须是本文件真实存在的条目；还没进任何版本的条目必须全部登记在「未发布」行；
+> 「用户向说明」一列的站内链接必须是存在的文件。**发版时**：把「未发布」行里的批次挪进新的版本行，并写 `.github/release-notes/<tag>.md`（推 `v*` tag 的工作流会把它放到 Release 页）。
+
+| 版本 | 发布日期 | 含本文件的条目（批次） | 用户向说明 |
+| --- | --- | --- | --- |
+| 未发布（`main`） | — | `ledger-lows-20261224`、`seed-collect-followup` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
+| [`v0.1.0`](https://github.com/FinHackCN/finhack/releases/tag/v0.1.0) | 2026-12-24 | `release-0.1.0` 及其下方的全部条目（首个正式版） | [`v0.1.0.md`](.github/release-notes/v0.1.0.md) |
+
 ---
+
+## ledger-lows-20261224 — 2026-12-24（台账里四条低位缺陷一批修掉：B83 timebased 不去重 / B130 基础字段名不认 *_hfq / B127 self 归类过宽 / B194 zipline bundle 指纹；SECURITY.md 私密报告渠道；CHANGELOG 版本索引；CI 的 macOS 冒烟；快照于 `versions/ledger-lows-20261224/`）
+
+**改了什么:** ① `finhack/library/data.py::_load_timebased_klines`（B83）：timebased 路径合并前按月份顺序拼接（原来按线程完成顺序），
+再对 (time, code) 去重、保留最后一条——与 codebased 主路径的 `drop_duplicates(keep='last')` 同口径；没有重复时不动数据。
+② `finhack/factor/default/indicatorEngine.py`（B130）：`_BASE_FIELD_RE` 认 factor init 入库的 `open_hfq / high_hfq / low_hfq / close_hfq / vwap_hfq`
+（可带数字后缀）；`volume / amount / returns` 的 `_hfq` 故意不认；`_isBaseGroup` 与 `_looks_like_base_field` 改用同一个判断；删掉被后一个定义覆盖的空 `BASE_FIELD_NAMES`。
+③ `finhack/factor/default/taskRunner.py`（B127）：「公式里引用了 self」只认 `name 'self' is not defined`（单双引号都行）。
+④ `finhack/trader/zipline/bundle_io.py`（B194）：bundle 数据指纹在「代码集合 + 行数」之外混入 (time, code) 索引与 OHLCV 值的逐行哈希之和。
+⑤ `SECURITY.md` 与 `docs/安全策略.md`：私密报告渠道指向仓库的 Security → Report a vulnerability（API 实测 `private-vulnerability-reporting` 已开启），
+删掉「TODO（待维护者补充专用邮箱）」占位符；`tests/test_docs_standard.py` 的 `KNOWN_PLACEHOLDERS` 清空（那条守卫按设计先红后绿）。
+⑥ `CHANGELOG.md` 文件头加「版本索引」表（方案 B：工程日志不动、每条仍带判定规则与回滚快照；用户看的更新说明在 `.github/release-notes/<tag>.md`），
+`docs/开发与测试.md` 补一句维护规则；`tests/test_changelog_index.py` 守着索引不漂移（批次名必须是真实条目、未发布条目必须登记、说明文件必须存在）。
+⑦ `.github/workflows/ci.yml`：macOS 冒烟拆成 `macos-15-intel`（必须通过）与 `macos-latest`（arm64，`continue-on-error`）；
+`docs-walkthrough.yml` 的 `quickstart-slim` 对 `macos-latest` 同样只加 `continue-on-error`；`tests/test_ci_workflow.py` 的矩阵断言同步。
+
+**为什么:** ① 只有按日目录行情的项目走 `get_klines` 的回退路径、「1 分钟 + 50 只以上」直接走 timebased 时，日文件里同一行出现两次
+（采集端「删除失败照常追加」类问题）或某天的文件里带着别的日期的行，会被重复计数（成交量翻倍、收益算错、回测撮合重复）——codebased
+主路径一直有去重兜底，这边没有。② `*_hfq` 是 `finhack factor init` 真实入库的字段，出现在指标清单里时被记 ERROR「无法获取指标信息」，
+实际是预期内的「不是指标」（`close_0` 这类早已按 debug 处理）；pe_ttm / dv_ratio / turnover_rate 是 tushare daily_basic 的列、factor init 不入库，
+写进清单仍然报 ERROR——用例钉住这条不被顺手改掉。③ B127 在 12-15 记档时确实不可达，同日 B140 已把它提到最前；剩下的毛病是匹配太宽，
+`name 'myself'` 未定义也会被归成「引用了 self」，汇总里指错方向。④ 同一窗口内行情被原地改写而代码集合与行数不变时，bundle 名不变、
+zipline 复用旧 bundle 里的旧行情，没有任何提示；值哈希跨进程稳定（PYTHONHASHSEED 不同指纹相同），125 万行 0.39 秒。
+⑤ 已发正式版却没有正规的漏洞报告入口。⑥ 工程日志约 2300 行、60 条，用户找不到「某个版本改了什么」；整体转 Keep a Changelog 要把 60 条
+归并进一个大段，且与兄弟会话在顶部的在途插入正面冲突——改为加索引。⑦ GitHub 对 macOS job 的注释原文是「The job was not acquired by
+Runner of type hosted even after multiple attempts」与「Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer
+queue times」：`macos-latest` 现在是 arm64，12-23 17:23Z 起连续多次 push 的 macOS job 都在创建后 15 分 03 秒被取消（runner 名为空），
+抢到 runner 的那次安装与冒烟全部通过——不是代码问题，ci.yml 却每次显示红；Intel 池（`macos-15-intel`，`macos-13` 已于 2025-12-04 退役）作为必须通过的那一个。
+
+**判定规则:** 对赌基线（未修）红 12 例：`tests/test_timebased_dedup.py` 5 例中 4 红（应为 4 行得 5 / 得 6、定点读 2→3、整表读 60→61），
+变异 `keep='first'` 被「后文件赢」用例抓到；`tests/test_base_field_names_b130.py` 10 例中 4 红；`tests/test_classify_self_b127.py` 2 例中 1 红；
+`tests/test_zipline_fingerprint_b194.py` 5 例中 3 红。修后四组全绿；相关既有测试（timebased / 因子 / 指标引擎 / zipline 宿主共 26 个文件）
+三版本（3.11 / 3.12 / 3.13）各 396 passed / 5 skipped passed；三版本全量 py3.13 为 2896 passed / 47 skipped / 2 xfailed（在 main `25a4312` 加本批三个修复提交的树上跑的；之后只改了文档 / 索引 / CI 定义与本句数字，改后相关用例复跑通过）。`test_known_placeholder_in_security_md_is_still_there_and_still_the_only_one` 在只改 SECURITY.md 时红、
+清空 `KNOWN_PLACEHOLDERS` 后绿；`tests/test_changelog_index.py` 在没有索引时 5 红、加索引后 5 绿；`tests/test_ci_workflow.py` 矩阵断言同步。
+CI 的 macOS 结论要等推到远端后的那一轮（Intel 池能否稳定拿到 runner 是这一改动的实证）。
+效果不好按回滚流程恢复（快照 README 列了每个文件与注意事项：回滚 SECURITY.md 要把占位符登记回 `KNOWN_PLACEHOLDERS`，回滚 CHANGELOG 索引要连同守卫测试一起删）。
+
+**没动的:** B195 homepage（仓库 About 里的 Website 仍指向 2023 老 wiki 页名，现为跳转页；需要带 `repo` 范围的 classic 令牌或网页改）；
+演示包 B 仍没有产出（GitHub 托管 runner 在海外，取不到东方财富的数据；要在能访问东财 / 新浪的网络下采）；台账新登记 B209（CI 的 macOS arm64 job 排队 15 分钟被平台取消）。
 
 ## seed-collect-followup — 2026-12-24（seed-collect 首跑失败跟进：海外 IP 取不到股票列表 / 工作流假成功 / 空目录校验通过 / 包内布局错；快照于 `versions/seed-collect-followup-20261224/`）
 

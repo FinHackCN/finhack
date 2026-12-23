@@ -13,8 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
 README = "README.md"
 
-# 已知占位符：维护者定下专用邮箱后，把这一条删掉（下面有一条测试会盯着它，防止忘了删）。
-KNOWN_PLACEHOLDERS = {"SECURITY.md": ["TODO（待维护者补充专用邮箱）"]}
+# 已知占位符：目前没有（SECURITY.md 的私密报告渠道 2026-12-24 起指向仓库的「Report a vulnerability」，占位符已删）。
+# 以后再出现确有理由暂留的占位符，按 {"文件": ["占位符原文"]} 登记——下面的测试会盯着它：处理掉了就必须从这里删掉。
+KNOWN_PLACEHOLDERS = {}
 
 
 def pages():

@@ -8,9 +8,10 @@
 
 **请不要在公开的 Issue / Discussion / PR 里披露可利用的细节。**
 
-- 私密渠道：**TODO（待维护者补充专用邮箱）**——在建立之前，请先通过 README 里的联系方式（微信 `woldywei`）私下联系维护者，注明「安全问题」。
+- 私密渠道：仓库的 **Security → Report a vulnerability**（<https://github.com/FinHackCN/finhack/security/advisories/new>，GitHub 的私密漏洞报告，已开启）。提交后只有维护者能看到，可以在同一条线索里讨论、申请 CVE 编号、协调修复与披露时间。
+- 打不开上面的入口（没登录 GitHub 等）时，再通过 README 里的联系方式（微信 `woldywei`）私下联系维护者，注明「安全问题」。
 - 报告里请写：受影响的 commit、复现步骤（最小化）、影响评估（能做什么、影响谁）。不要附真实的凭据、token 或用户数据。
-- 收到后我们会尽快确认；修复后在 `CHANGELOG.md` 里说明。
+- 收到后我们会尽快确认；修复后在 `CHANGELOG.md` 里说明，需要披露的（已修复的漏洞）会在修复发布后写进 Release 说明。
 
 ## 已知的安全边界（使用前请知悉）
 

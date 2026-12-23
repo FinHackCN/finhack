@@ -4,7 +4,8 @@
 守两件事：
   1. .github/workflows/ci.yml 能被解析，两个 job 的结构、矩阵、要求符合设计：
        pytest —— Ubuntu × 受支持的每个 Python 版本，必须通过；
-       smoke  —— macOS / Windows / Ubuntu，安装 + 导入 + 命令行冒烟必须通过，全量测试是观察项（continue-on-error）；
+       smoke  —— macOS（Intel 必须通过；Apple 芯片是观察项：GitHub 的 arm64 runner 排队超时会被平台取消）/ Windows / Ubuntu，
+                 安装 + 导入 + 命令行冒烟必须通过，全量测试是观察项（continue-on-error）；
   2. CI 的 Python 版本矩阵与 setup.py 的 python_requires 保持一致（改了支持范围而忘了改 CI，这里会红）。
 零网络、不依赖任何外部服务。
 """
@@ -60,7 +61,9 @@ class TestWorkflowFile:
 
     def test_smoke_job_covers_mac_and_windows(self, wf):
         job = wf['jobs']['smoke']
-        assert set(job['strategy']['matrix']['os']) == {'macos-latest', 'windows-latest', 'ubuntu-latest'}
+        assert set(job['strategy']['matrix']['os']) == {'macos-15-intel', 'macos-latest', 'windows-latest', 'ubuntu-latest'}
+        # 只有 Apple 芯片那一个允许「不算失败」（arm64 runner 排队超时被平台取消）；Intel macOS / Windows / Ubuntu 必须通过
+        assert job.get('continue-on-error') == "${{ matrix.os == 'macos-latest' }}", job.get('continue-on-error')
         assert job['defaults']['run']['shell'] == 'bash'
         observed = [s for s in job['steps'] if s.get('continue-on-error')]
         assert len(observed) == 1 and 'pytest' in observed[0]['run'], '只有「全量测试」这一步是观察项'

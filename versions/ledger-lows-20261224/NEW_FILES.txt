@@ -1,0 +1,5 @@
+tests/test_base_field_names_b130.py
+tests/test_changelog_index.py
+tests/test_classify_self_b127.py
+tests/test_timebased_dedup.py
+tests/test_zipline_fingerprint_b194.py
