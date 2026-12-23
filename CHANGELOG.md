@@ -11,6 +11,21 @@
 
 ---
 
+## release-0.1.0 — 2026-12-24（首个 Release：版本号 0.1.0；seed-collect 改了采集器就自动重采；快照于 `versions/release-0.1.0-20261224/`）
+
+**改了什么:** ① `finhack/__init__.py` 的 `__version__` 从 `0.0.3.dev2` 改为 `0.1.0`（`setup.py` 与 `finhack --version` 都从这一处读）；README 与 `docs/安装.md` 里
+`finhack --version` 的示例输出同步；② `.github/workflows/seed-collect.yml` 加 push 触发（main 上改了采集器 `finhack/collector/akshare/**`、
+`finhack/collector/baseCollector.py`、`script/validate_market_data.py` 或这个文件时自动重采一次）；③ `docs/assets/demo-install.gif` 重录（画面里是 `finhack 0.1.0`）。
+
+**为什么:** 2026-12-24 用户定「Release 改成 0.1」。此前包版本一直停在 `0.0.3.dev2`，也没有任何 `v*` tag / Release（自检 OSS-14）。
+seed-collect 原来只有手动触发与每周一 02:00 UTC 定时：仓库外的维护者用的 fine-grained PAT 没有 Actions 写权限、点不了 Run workflow
+（12-23、12-24 两次实测 403），演示包 B 的全功能验证一直卡在这一步——改成「代码变了就自动跑」，这次 push 本身就会产出第一份 artifact。
+
+**判定规则:** `tests/test_seed_collect_workflow.py::test_workflow_shape` 加 push 触发断言、`tests/test_fresh_env.py::test_docs_show_the_real_version`
+（README / 安装页的示例版本 = 真实版本号）——未修基线 2 红（`KeyError: 'push'`、文档 `0.0.3.dev2` ≠ `0.1.0`）；文档 / 影像守卫 81 passed；
+`mkdocs build --strict` 通过。Release = tag `v0.1.0` + 附件 `examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz` 与 `.sha256`。
+效果不好按回滚流程恢复（回滚 = 版本号改回 + 删 push 触发，见快照 README）。
+
 ## ci-followup · 第六批 — 2026-12-23（push 后 CI 首跑暴露：预检「写了不报」回归 / sqlite 框架库 / 西文 Windows 中文转义 / 库连不上干等；快照于 `versions/ci-followup-20261223/`）
 
 **改了什么:** ① `finhack/factor/default/preCheck.py`：`_db_exec` 改用带成败的 `DB.exec_ok`（原来写的是 `return DB.exec(...)`，而 `DB.exec` 按设计恒返回

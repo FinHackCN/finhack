@@ -202,6 +202,15 @@ class TestCliProject:
         assert ei.value.code == 0
         assert capsys.readouterr().out.strip() == f"finhack {finhack.__version__}"
 
+    def test_docs_show_the_real_version(self):
+        """README / 安装页里 `finhack --version` 的示例输出必须等于真实版本号——发版只改 finhack/__init__.py 一处，
+        文档跟着变（2026-12-24 发 0.1.0 时加：之前两处都写死着 0.0.3.dev2）。"""
+        import finhack
+        for rel in ('README.md', os.path.join('docs', '安装.md')):
+            text = open(os.path.join(ROOT, rel), encoding='utf-8').read()
+            shown = re.findall(r'# finhack (\S+)', text)
+            assert shown == [finhack.__version__], (rel, shown, finhack.__version__)
+
 
 # ---------------------------------------------------------------------------
 # 类加载器：缺依赖时别说成「模块不存在」

@@ -76,7 +76,7 @@ pip install -e ".[akshare]"            # 另有 yfinance / baostock，或 ".[dat
 bash script/docker.sh                  # 需要本机有 docker；用自建的 MySQL / Redis 就跳过，但要先导入表结构（见上表），再改 db.conf
 
 # 4) 验证
-finhack --version                      # finhack 0.0.3.dev2
+finhack --version                      # finhack 0.1.0
 python -m pytest tests -q              # 可选：仓库自带测试（零网络；装了 .[dev] 即可跑，例数随版本变，三个 Python 版本结果一致）
 ```
 

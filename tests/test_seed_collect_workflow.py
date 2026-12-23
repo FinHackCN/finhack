@@ -22,6 +22,10 @@ class TestSeedCollectWorkflow:
         assert job['runs-on'] == 'ubuntu-latest'
         trig = d.get(True, d.get('on'))            # PyYAML 把 on: 解析成布尔键 True
         assert 'workflow_dispatch' in trig and 'schedule' in trig
+        # 2026-12-24：改了采集器 / 校验器 / 这个文件并推到 main 时自动重采（仓库外维护者点不了 Run workflow 时靠它）
+        push = trig['push']
+        assert push['branches'] == ['main']
+        assert {'.github/workflows/seed-collect.yml', 'finhack/collector/akshare/**', 'script/validate_market_data.py'} <= set(push['paths'])
         steps = job['steps']
         text = '\n'.join(s.get('run', '') for s in steps)
         assert 'pip install -e ".[akshare]"' in text
