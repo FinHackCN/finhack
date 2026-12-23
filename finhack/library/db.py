@@ -155,6 +155,24 @@ class DB:
             sql: SQL语句
             connection: 数据库连接名
         """
+        DB.exec_ok(sql, connection)
+
+    @staticmethod
+    def exec_ok(sql: str, connection='default') -> bool:
+        """
+        执行SQL语句（线程安全），并告诉调用方成没成。
+
+        【2026-12-23】exec 按设计恒返回 None——成功、出错、拿不到写锁从返回值上分不出来。preCheck 曾用
+        「exec 的返回值是不是 None」判断写入成败，结果只要这次发生过写入就当成失败、变了 / 新增的指标不报。
+        需要「写成功才继续」的调用方用本方法；只要副作用、不看成败的照旧用 exec。
+
+        Args:
+            sql: SQL语句
+            connection: 数据库连接名
+
+        Returns:
+            True = 执行了；False = 出错或 5 分钟拿不到写锁（原因已记日志，不抛）
+        """
         import time
         start_time = time.time()
 
@@ -162,7 +180,7 @@ class DB:
         lock_acquired = DB._write_lock.acquire(timeout=300)  # 5分钟超时
         if not lock_acquired:
             Log.logger.error(f"获取数据库写入锁超时(5分钟)，SQL执行失败: {sql[:100]}...")
-            return
+            return False
 
         try:
             # 更新统计信息
@@ -175,10 +193,12 @@ class DB:
 
             adapter = DbAdapterFactory.get_adapter(connection)
             try:
-                adapter.exec_sql(sql)
+                # 适配器的约定是「执行了返回 True」（delete 靠它判断删没删）
+                return bool(adapter.exec_sql(sql))
             except Exception as e:
                 Log.logger.error(f"执行SQL异常: {str(e)}")
                 # 不抛出异常，避免中断程序流程
+                return False
         finally:
             DB._write_lock.release()
     

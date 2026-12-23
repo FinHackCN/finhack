@@ -13,6 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 import types
 
 import pytest
@@ -101,6 +102,27 @@ class TestB22SklearnRun:
         assert r.returncode == 0, (r.returncode, r.stderr[-800:])
         out = r.stdout + r.stderr
         assert ('Saved model' in out or '命中已有模型' in out) and 'Traceback' not in r.stderr   # 同参数模型在共享测试库里已有缓存时命中
+
+    def test_unreachable_framework_db_fails_fast_with_hint(self, seeded):
+        """框架库连不上（端口填错 / MySQL 没起）：dbMonitor 原来三层嵌套重试 5×5×5，同一条命令在 GitHub runner 上
+        跑满 900 秒被杀、用户本机也要干等十几分钟。现在单层重试到底后跳闸：几十秒内结束，说清哪个库连不上、怎么办；
+        模型与预测照常生成，并明说训练记录没写进库。2026-12-23。"""
+        conf = seeded / 'data' / 'config' / 'db.conf'
+        original = conf.read_text(encoding='utf-8')
+        conf.write_text(re.sub(r'(\[finhack\][^\[]*?^port=)\d+', r'\g<1>1', original, flags=re.S | re.M), encoding='utf-8')
+        try:
+            t0 = time.time()
+            r = _cli(['trainer', 'run', '--vendor=sklearn', 'matrix_list=tiny_001,tiny_002', 'start_date=20240101', 'valid_date=20240601',
+                      'end_date=20241231', 'device=cpu'], seeded, timeout=600)
+            elapsed = time.time() - t0
+        finally:
+            conf.write_text(original, encoding='utf-8')
+        assert r.returncode == 0, (r.returncode, r.stderr[-800:])
+        out = r.stdout + r.stderr
+        assert '数据库连不上 [127.0.0.1:1/finhack]' in out and 'MySQL 服务不可达' in out, out[-900:]
+        assert 'Traceback' not in r.stderr
+        assert '训练记录没有写进 MySQL' in out
+        assert elapsed < 120, elapsed            # 单层重试 1+2+4+8+16 = 31 秒 + 启动；原来 > 900 秒
 
 
 class TestB23RunPipeline:

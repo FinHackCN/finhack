@@ -11,6 +11,31 @@
 
 ---
 
+## ci-followup · 第六批 — 2026-12-23（push 后 CI 首跑暴露：预检「写了不报」回归 / sqlite 框架库 / 西文 Windows 中文转义 / 库连不上干等；快照于 `versions/ci-followup-20261223/`）
+
+**改了什么:** ① `finhack/factor/default/preCheck.py`：`_db_exec` 改用带成败的 `DB.exec_ok`（原来写的是 `return DB.exec(...)`，而 `DB.exec` 按设计恒返回
+None——只要这次调用写过库就当成「写失败」、返回空清单）；`_exact_factor_row` 取代 `where BINARY factor_name="x"`（MySQL 专有运算符，SQLite 上是语法错误）；
+`_sql_str` 取代 `\'` / `\n` 转义（SQLite 不认反斜杠转义，指标代码里全是 `df['xxx']` 的单引号）；返回清单去重（新插入的行 `check_type` 就是 0，原来首调每个
+新因子报两遍）；② `finhack/library/db.py` 新增 `DB.exec_ok`（成功 True / 出错或拿不到写锁 False，不抛；`exec` 委托它、照旧恒返回 None）；③ `finhack/library/monitor.py`
+的 `dbMonitor` 加「跳闸」：口令 / 授权 / 库名不对第一次失败就抛 `DatabaseUnavailable`，服务不可达在 `get_connection` 这一层照旧重试 5 次后抛它，之后同一连接的
+任何库方法立刻抛同一个（60 秒后放一次新尝试，长驻进程里库恢复后自愈）；内层已抛的，外层不再重试、不再改写成空结果。`user_error.DatabaseUnavailable`
+（退出码 4 的 `UserFacingError`）；连接指引表挪到 `finhack/library/db_conn_hint.py`（`mysql_adapter` 原样再导出）；④ `finhack/core/command/finhack.py` 的
+`_make_stdio_safe`：编不了中文的 stdout / stderr 改成 UTF-8（原来是 `backslashreplace`），改不了编码才退回转义；⑤ `docs/常见问题.md`「MySQL 不可达」按真实行为改写；
+⑥ 测试：新增 `tests/test_precheck_reports_changes.py`（MySQL 测试容器 / SQLite 文件两种框架库，不打桩）与 `tests/test_db_unavailable_fast_fail.py`；
+`TestPreCheck` 的假 DB 桩改成与真 DB 一致的返回值契约并补 `ensure_structure_tables` 桩；`test_oob_non_utf8_locale.py` +5；
+`TestB22SklearnRun` 加「库连不上快速失败」端到端。
+
+**为什么:** 12-23 push 后 CI 首跑：ci.yml 三个 Python 版本各 2 failed——都是 12-22 新增的测试在慢 runner 上超时（`trainer run --vendor=sklearn` 900 秒、预检桩测试
+300 秒）。根因是框架库连不上时 dbMonitor 三层嵌套重试 5×5×5（本机复现：同一条命令 45 秒时还停在 `ensure_structure_tables` 的重试里）；docs-walkthrough 的
+Windows 精简版红在 `grep "0 错误"`——西文 Windows 上被重定向的 stdout 是 cp1252，中文被写成 `\u6821\u9a8c…`，人读不了，按中文输出写的检查也匹配不到。
+顺手核对生产：dashboard 重启后第一次调 `/api/indicator_precheck`，生产库 18:30 写入 23 行、接口回 `[]`——12-22 修 B9 时用 `DB.exec` 的返回值判成败引入的回归；
+当时的对赌用返回 1 的假桩，桩契约与真 DB 不一致，所以没拦住。全新模板项目 + SQLite 框架库上预检一行都写不进（`BINARY` + 反斜杠转义）。
+
+**判定规则:** `tests/test_precheck_reports_changes.py` 4 例（未修 3 红：MySQL `[] == [361 个名字]`、SQLite 0 行、没有 `exec_ok`）；`tests/test_db_unavailable_fast_fail.py`
+7 例（未修在收集阶段就 ImportError）；`tests/test_oob_non_utf8_locale.py` 8 例（未修新增的 3 条红）；`test_docs_walkthrough_r2b_20261222.py::TestB22SklearnRun::
+test_unreachable_framework_db_fails_fast_with_hint`（未修：本机 45 秒仍在三层重试、CI 900 秒超时；修后 33 秒结束、0 traceback、末尾说明「训练记录没有写进 MySQL」）；
+分支全量 （py3.13）2850 passed / 44 skipped / 2 xfailed（收集数 2876 → 2893，+17 条新对赌；第一轮 4 红是模拟「库连不上」的用例把跳闸状态留给后面的用例，conftest 每条用例前后清空后消失）；py3.11 / py3.12 上本轮相关 8 个测试文件各 156 passed（含两条 CI 上超时过的用例）；`LANG=C finhack -h` 的输出是合法 UTF-8 的中文原文。效果不好按回滚流程恢复。
+
 ## docs-walkthrough-r2 · 第五批 — 2026-12-22（终验净室 · 文档数字重写 · 影像；快照于 `versions/docs-walkthrough-r2c-20261222/`）
 
 **改了什么:** ① `finhack/server/default/tasks.py` 新增 `TaskFailure`（消息本身就是给用户看的，不带 traceback）；`api._cli_task` 失败时带回子进程最后几行

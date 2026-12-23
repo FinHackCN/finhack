@@ -9,30 +9,9 @@ import finhack.library.log as Log
 from finhack.library.db_adpter.base import DbAdapter
 from finhack.library.monitor import dbMonitor
 
-
-# 【2026-12-09 开箱即用修复】连接失败时 pymysql 只给一句英文（如 "Can't connect to MySQL server on
-# '127.0.0.1'"），新用户不知道该去改哪。按错误码附一句中文指引；口令不入日志。
-_CONNECT_HINTS = {
-    2003: ("MySQL 服务不可达：请确认 MySQL 已启动，且 data/config/db.conf 里该连接的 host/port 正确"
-           "（用 script/docker.sh 创建的容器是 127.0.0.1:3307）"),
-    2002: "MySQL 服务不可达（socket 文件不存在）：请确认 MySQL 已启动，或改用 TCP 的 host/port",
-    1045: "认证失败：请检查 data/config/db.conf 里该连接的 user/password",
-    1044: "无权访问该库：请检查 data/config/db.conf 里该连接的 user 与 db，以及 MySQL 里的授权",
-    1049: "数据库不存在：请检查 data/config/db.conf 里该连接的 db，或先导入 database/finhack_structure.sql",
-    1040: "连接数已满：请稍后重试，或调大 MySQL 的 max_connections",
-}
-
-
-def connect_hint(code):
-    """pymysql 错误码 → 中文排查建议（没有对应建议返回 None）。"""
-    return _CONNECT_HINTS.get(code)
-
-
-def describe_connect_error(config, exc):
-    """生成一行不含口令的连接失败说明。"""
-    where = f"{config.get('host')}:{config.get('port')}/{config.get('db')}"
-    hint = connect_hint(exc.args[0] if exc.args else None)
-    return f"连接 MySQL 失败 [{where}]: {exc}" + (f" —— {hint}" if hint else "")
+# 连接失败的中文排查建议：2026-12-23 挪到 finhack/library/db_conn_hint.py（dbMonitor 跳闸也要用同一份；
+# 本模块 import monitor，反过来不行）。这里原样再导出：既有调用方 `from ...mysql_adapter import connect_hint` 不用改。
+from finhack.library.db_conn_hint import CONNECT_HINTS as _CONNECT_HINTS, connect_hint, describe_connect_error  # noqa: F401
 
 
 class MySQLAdapter(DbAdapter):

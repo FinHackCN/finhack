@@ -57,8 +57,13 @@ def _run_detached(core):
 
 
 def _make_stdio_safe():
-    """stdout/stderr 编不了中文时（西文 Windows 控制台 cp1252、非 UTF-8 区域设置），把不可编码字符
-    转成 \\uXXXX 而不是让 print 直接 UnicodeEncodeError——否则 finhack -h 都看不了。【2026-12-12】"""
+    """stdout/stderr 编不了中文时（西文 Windows 上被重定向到管道 / 文件的流是 cp1252、非 UTF-8 区域设置），把这个流
+    改成 UTF-8，而不是让 print 直接 UnicodeEncodeError（否则 finhack -h 都看不了）。
+    【2026-12-12】先是 errors='backslashreplace'：不崩，但 `finhack demo init | tee log` 在西文 Windows 上得到的是
+    `\\u6821\\u9a8c\\u901a\\u8fc7` 这样一屏转义——人读不了，按中文输出写的检查也匹配不到（docs-walkthrough 的
+    Windows 走查 2026-12-23 就红在 grep「0 错误」这一步）。
+    被重定向的流改成 UTF-8 不影响终端：Windows 的交互式控制台本来就按 UTF-8 走（PEP 528），UTF-8 的流这里原样不动；
+    编得了中文的流（GBK 等）也不动。改不了编码的流再退回 backslashreplace。"""
     for name in ('stdout', 'stderr'):
         s = getattr(sys, name, None)
         enc = str(getattr(s, 'encoding', '') or '').lower().replace('-', '').replace('_', '')
@@ -68,9 +73,12 @@ def _make_stdio_safe():
             '中文'.encode(enc)
         except Exception:
             try:
-                s.reconfigure(errors='backslashreplace')
+                s.reconfigure(encoding='utf-8')
             except Exception:
-                pass
+                try:
+                    s.reconfigure(errors='backslashreplace')
+                except Exception:
+                    pass
 
 
 def main():

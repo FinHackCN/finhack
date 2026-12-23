@@ -180,26 +180,36 @@ class TestPreCheck:
 
     def test_second_call_with_existing_records_does_not_crash(self, proj):
         """dashboard 保存前每次都调预检：第一次写入 factors_list，第二次 uncheck 查到 DataFrame——
-        修后曾在这里 `not uncheck` 上抛「truth value of a DataFrame is ambiguous」（干净环境 server 第二次调用实测）。用假的 DB 桩走两遍。"""
+        修后曾在这里 `not uncheck` 上抛「truth value of a DataFrame is ambiguous」（干净环境 server 第二次调用实测）。
+        用假的 DB 桩走两遍。【2026-12-23 更正】桩的返回值契约必须与真 DB 一致：DB.exec 恒返回 None、成败看 exec_ok——
+        原来的桩让 exec 返回 1，于是「写了库却不报」的回归（DB.exec 恒 None）在这里永远是绿的。真库的对照在
+        tests/test_precheck_reports_changes.py。"""
         code = textwrap.dedent('''
+            import re
             import pandas as pd
             from finhack.factor.default import preCheck
-            class FakeDB:
+            class FakeDB:                                  # 返回值契约同真 DB：exec 恒 None；exec_ok 才报成败
                 calls = []
                 def select_to_df(self, sql, tag):
                     FakeDB.calls.append(sql)
                     if sql.strip() == 'select 1':
                         return pd.DataFrame({'1': [1]})
-                    if 'select md5' in sql:
-                        return pd.DataFrame({'md5': ['old'] * 1})      # 已有记录、md5 不同 → 走 update
+                    m = re.search(r"factor_name='([^']*)'", sql)
+                    if m and ' md5' in sql and m.group(1) == 'MA_5_0':
+                        return pd.DataFrame({'factor_name': ['MA_5_0'], 'md5': ['old']})      # 已有记录、md5 不同 → 走 update
                     if 'check_type=0' in sql:
                         return pd.DataFrame({'factor_name': ['MA_5_0']})   # 第二次：非空 DataFrame
                     return pd.DataFrame()
                 def exec(self, sql, tag):
                     FakeDB.calls.append(sql)
-                    return 1
+                    return None
+                def exec_ok(self, sql, tag):
+                    FakeDB.calls.append(sql)
+                    return True
             preCheck.DB = FakeDB()
-            r1 = preCheck.preCheck.checkIndicatorsChange()
+            import finhack.library.schema as _schema
+            _schema.ensure_structure_tables = lambda only=None: True    # 这条用例只测假桩下的两遍调用：别去真库补建表
+            r1 = preCheck.preCheck.checkIndicatorsChange()               # （CI 的 pytest 没有 MySQL，原来在这里空等 5 分钟后超时）
             r2 = preCheck.preCheck.checkIndicatorsChange()
             print('R1', len(r1), 'R2', len(r2), 'MA_5_0' in r2)
         ''')
@@ -212,7 +222,8 @@ class TestPreCheck:
         assert r.returncode == 0, r.stderr[-1500:]
         out = r.stdout + r.stderr                  # 框架把 stdout 重定向到日志（stderr），两边合起来看
         assert 'ambiguous' not in out
-        assert 'R1' in out and 'R2' in out and 'True' in out
+        assert re.search(r'R1 [1-9]\d* ', out), out[-600:]        # 写成功的因子要报出来（修前那次回归在这里是 R1 0）
+        assert 'R2' in out and 'True' in out
 
     def test_no_top_level_import_of_removed_module(self):
         src = open(os.path.join(ROOT, 'finhack', 'factor', 'default', 'preCheck.py'), encoding='utf-8').read()

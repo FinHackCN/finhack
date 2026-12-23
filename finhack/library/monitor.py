@@ -4,7 +4,8 @@ import time
 from finhack.library.alert import alert
 import traceback
 import finhack.library.log as Log
-from finhack.library.user_error import rate_limit_kind
+from finhack.library.db_conn_hint import connect_hint, HARD_CONNECT_CODES
+from finhack.library.user_error import rate_limit_kind, DatabaseUnavailable
 
 # dbMonitor 咽掉的最近一次数据库异常（线程内）。它失败时不抛异常、只按方法名返回空结果 / None / False，
 # 调用方拿不到出错原因；DB.delete 靠它区分「DELETE 的目标表不存在（没有旧数据，目的已达到）」和
@@ -51,6 +52,59 @@ def env_hint(error_msg: str):
         if key in error_msg:
             return hint
     return None
+
+
+# -----------------------------------------------------------------------------------------------
+# 【2026-12-23】框架库连不上时的「跳闸」。
+# 原来 dbMonitor 挂在三层上（get_connection / adapter.select_to_df / DB.select_to_df 各 5 次指数退避）：库连不上时
+# 一次库调用要重试 5×5×5 遍、等几分钟，一条命令里几十次库调用要跑十几分钟才肯罢休（GitHub runner 上
+# `trainer run --vendor=sklearn` 跑满 900 秒被杀；用户本机把端口填错也是这样干等），最后还只是几段英文 traceback。
+# 现在：① 配置不对（口令 / 授权 / 库名）第一次失败就跳闸；② 服务不可达保留原来单层的 5 次重试（容忍库里正在重启），
+# 重试到底再跳闸；③ 跳闸后同一条命令里后续的库调用立刻抛 DatabaseUnavailable（退出码 4，消息写清哪个库、什么原因、
+# 怎么办），内层已抛的，外层不再重试、不改写成空结果；④ 长驻进程（dashboard）里 60 秒后放一次新尝试，库恢复后自愈。
+_DB_BREAKER = {}            # 连接签名 → (跳闸时刻, 说明)
+_DB_BREAKER_RESET_S = 60
+
+
+def _conn_sig(instance):
+    cfg = getattr(instance, 'config', None)
+    if isinstance(cfg, dict):
+        return '%s %s' % (cfg.get('path') or '%s:%s/%s' % (cfg.get('host'), cfg.get('port'), cfg.get('db')), type(instance).__name__)
+    return type(instance).__name__ if instance is not None else 'static'
+
+
+def _conn_where(instance):
+    cfg = getattr(instance, 'config', None)
+    if isinstance(cfg, dict):
+        return str(cfg.get('path') or '%s:%s/%s' % (cfg.get('host'), cfg.get('port'), cfg.get('db')))
+    return '?'
+
+
+def _connect_code(exc):
+    """pymysql 连接类错误码（异常第一个参数是已知码）；不是连接类错误返回 None。"""
+    args = getattr(exc, 'args', None)
+    return args[0] if args and isinstance(args[0], int) and connect_hint(args[0]) is not None else None
+
+
+def _trip(instance, exc, code, hard):
+    """跳闸：记下这次的原因，之后同一连接直接抛 DatabaseUnavailable。"""
+    where = _conn_where(instance)
+    hint = connect_hint(code) or ''
+    msg = (f"数据库连不上 [{where}]：{str(exc)[:200]}"
+           + (f"\n  {hint}" if hint else '')
+           + ("\n  这是配置问题，重试没有用。" if hard else "\n  已重试多次仍连不上，本命令后续不再重试。")
+           + "\n  怎么办：按上面的提示改 data/config/db.conf 里对应的连接，或先把数据库启动起来（docs/安装.md）；"
+             "更多排查顺序见 docs/常见问题.md。")
+    err = DatabaseUnavailable(msg)
+    _DB_BREAKER[_conn_sig(instance)] = (time.time(), msg)
+    _last_error.value = err
+    Log.logger.error(msg.replace('\n', ' '))
+    return err
+
+
+def db_breaker_open_for_test():
+    """测试用：清空跳闸状态。"""
+    _DB_BREAKER.clear()
 
 class tsMonitor:
     """
@@ -141,6 +195,14 @@ class dbMonitor:
             
             # 获取方法名，用于日志记录
             func_name = self.func.__name__
+
+            # 已跳闸的连接：不再连、不再重试（到时间就放一次新尝试，看库回来没有）
+            sig = _conn_sig(instance)
+            tripped = _DB_BREAKER.get(sig)
+            if tripped is not None:
+                if time.time() - tripped[0] < _DB_BREAKER_RESET_S:
+                    raise DatabaseUnavailable(tripped[1])
+                _DB_BREAKER.pop(sig, None)
             
             while try_times <= max_retries:
                 try:
@@ -150,14 +212,24 @@ class dbMonitor:
                     else:
                         res = self.func(*args, **kwargs)
                     break
+                except DatabaseUnavailable:
+                    # 内层已定性「库不可用」：外层不再重试、不改写成空结果
+                    raise
                 except Exception as e:
                     error_msg = str(e).lower()
-                    
+
                     # 「已存在 / 重复键」：不需要重试，按原语义不记 ERROR、直接返回 False
                     if _ALREADY_EXISTS.search(str(e)):
                         Log.logger.info(f"{func_name}: {str(e)}")
                         _last_error.value = e
                         return False
+
+                    # 连不上库：配置不对立刻跳闸；服务不可达在 get_connection 这一层重试到底再跳闸
+                    code = _connect_code(e)
+                    if code is not None:
+                        hard = code in HARD_CONNECT_CODES
+                        if hard or (func_name == 'get_connection' and try_times >= max_retries):
+                            raise _trip(instance, e, code, hard) from e
 
                     # 环境缺东西（如 cryptography）：重试没有用——一句「缺什么、怎么办」，每个方法只提示一次，不打 traceback
                     hint = env_hint(str(e))

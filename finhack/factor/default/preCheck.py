@@ -45,8 +45,13 @@ class preCheck():
 
     @staticmethod
     def _db_exec(sql):
+        """执行写 SQL：成功返回 True，出错 / 拿不到写锁返回 None。
+        【2026-12-23 修 B9 自己引入的回归】原来写的是 `return DB.exec(sql, 'finhack')`——DB.exec 按设计恒返回 None
+        （成功、出错、锁超时在返回值上分不出来），于是 checkIndicatorsChange 里「返回 None 就当写失败」的判断
+        在每次真正写入时都成立：变了 / 新增的指标写进了 factors_list，却一个都不报（生产实测：写 23 行、接口回空清单）。
+        改用带成败的 DB.exec_ok。"""
         try:
-            return DB.exec(sql, 'finhack')
+            return True if DB.exec_ok(sql, 'finhack') else None
         except Exception:  # noqa: BLE001
             return None
 
@@ -56,6 +61,28 @@ class preCheck():
             return DB.select_to_df(sql, 'finhack')
         except Exception:  # noqa: BLE001
             return None
+
+    @staticmethod
+    def _sql_str(value):
+        """SQL 字符串字面量，写成各库都认的形式：单引号写成两个，换行原样保留。
+        【2026-12-23】原来是 MySQL 的 `\\'`、`\\n` 转义——SQLite 不认反斜杠转义，而指标代码里到处是 df['xxx'] 的单引号，
+        框架库用 sqlite 时 INSERT 全是语法错误。MySQL 默认模式下两种写法存进去的值相同。"""
+        return "'" + str(value).replace("'", "''") + "'"
+
+    @staticmethod
+    def _exact_factor_row(cols, factor_name):
+        """按因子名精确取一行（区分大小写），返回只含 cols 的 DataFrame；库里没有就是空表，查询失败返回 None。
+        【2026-12-23】原来写的是 `where BINARY factor_name="x"`：BINARY 是 MySQL 的运算符，SQLite 上是语法错误——
+        框架库用 sqlite 时预检在第一个因子处就当成「库不可用」，一行都不写。改成各库都认的等值查询，再在 Python 里
+        按原名精确筛（MySQL 默认排序规则不区分大小写，查 'DOJI' 会连带查到 'doji'）。"""
+        df = preCheck._db_query('select factor_name, %s from factors_list where factor_name=%s'
+                                % (', '.join(cols), preCheck._sql_str(factor_name)))
+        if df is None:
+            return None
+        if df.empty or 'factor_name' not in df.columns:        # 适配器对 0 行结果不带回列名：统一成带列名的空表
+            return pd.DataFrame(columns=list(cols))
+        hit = df[df['factor_name'] == factor_name]
+        return hit[list(cols)].reset_index(drop=True)
 
     def beforeCheck():
         DB.exec('update finhack.factors_list set status="checking"','finhack')
@@ -135,10 +162,10 @@ class preCheck():
 
                         if("df['"+factor_filed+"_") in left or ("df['"+factor_filed+"']") in left:
                             find=True
-                            preCheck._db_exec('update factors_list set status="acvivate" where factor_name="%s"' % (factor_name))   # 旧状态字段，拼写沿用（factorAnalyzer 同）
+                            preCheck._db_exec('update factors_list set status="acvivate" where factor_name=%s' % preCheck._sql_str(factor_name))   # 旧状态字段，拼写沿用（factorAnalyzer 同）
                         if 'return ' in  line:
                             if find:
-                                old_md5=preCheck._db_query('select md5 from factors_list where BINARY  factor_name="%s"' % (factor_name))
+                                old_md5=preCheck._exact_factor_row(['md5'], factor_name)
                                 if old_md5 is None:
                                     db_ok = False
                                     break
@@ -147,14 +174,16 @@ class preCheck():
                                 md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
                                 if old_md5.empty:
                                     insertsql="INSERT INTO `factors_list`(`factor_name`, `indicators`, `func_name`, `code`, `return_fileds`, `md5`) \
-                                        VALUES ('%s', '%s', '%s', '%s', '%s', '%s')"  % (factor_name,indicators,function_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5)
+                                        VALUES (%s, %s, %s, %s, %s, %s)" % tuple(
+                                        preCheck._sql_str(v) for v in (factor_name, indicators, function_name, code, ",".join(return_fileds), md5))
                                     if preCheck._db_exec(insertsql) is None:
                                         db_ok = False
                                     else:
                                         check_list.append(factor_name)
                                 elif old_md5.md5.tolist()[0]!=md5:
-                                    updatesql="update factors_list set indicators='%s',func_name='%s',code='%s',return_fileds='%s',md5='%s',check_type=0,updated_at='%s',check_type=0,status='acvivate' \
-                                        where factor_name='%s'"  % (indicators,function_name,code.replace("'" , "\\'").replace("\n" , "\\n"),",".join(return_fileds),md5,now,factor_name)
+                                    updatesql="update factors_list set indicators=%s,func_name=%s,code=%s,return_fileds=%s,md5=%s,check_type=0,updated_at=%s,status='acvivate' \
+                                        where factor_name=%s" % tuple(
+                                        preCheck._sql_str(v) for v in (indicators, function_name, code, ",".join(return_fileds), md5, now, factor_name))
                                     if preCheck._db_exec(updatesql) is None:
                                         db_ok = False
                                     else:
@@ -172,7 +201,14 @@ class preCheck():
             uncheck_names = [] if (uncheck is None or uncheck.empty) else uncheck['factor_name'].tolist()
         except Exception:  # noqa: BLE001
             uncheck_names = []
-        return check_list + uncheck_names
+        # 【2026-12-23】一个因子只报一次：刚新增 / 变化的行 check_type 就是 0，会同时出现在「未复核」里——
+        # 原来首调把每个新因子报两遍（361 个新因子返回 722 项）。
+        out, seen = [], set()
+        for n in check_list + uncheck_names:
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
+        return out
 
 
     #检查计算类型
@@ -310,7 +346,9 @@ class preCheck():
     def getFactorCheckType(factor_name, indicators, func_name, code, return_fileds):
         from finhack.library.schema import ensure_structure_tables
         ensure_structure_tables(only=['factors_list'])          # 【B146】
-        old_md5=DB.select_to_df('select md5 from factors_list where BINARY factor_name="%s"' % (factor_name),'finhack')
+        old_md5=preCheck._exact_factor_row(['md5'], factor_name)
+        if old_md5 is None:            # 查不到库：没法判断新旧，按「没记录」处理不了，直接当需要复核
+            return 0
         now=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(time.time()))
         hashstr="%s%s%s%s%s" % (factor_name,indicators,func_name,code,",".join(return_fileds))
         md5=hashlib.md5(hashstr.encode(encoding='utf-8')).hexdigest()
@@ -332,7 +370,7 @@ class preCheck():
             return 0
         #不变
         else:
-            check_type=DB.select_to_df('select check_type from factors_list where BINARY  factor_name="%s"' % (factor_name),'finhack')
+            check_type=preCheck._exact_factor_row(['check_type'], factor_name)
         DB.exec('update finhack.factors_list set status="acvivate" where factor_name="%s"' % (factor_name),'finhack')   
         return check_type['check_type'].tolist()[0]
             

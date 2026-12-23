@@ -11,6 +11,11 @@ class UserFacingError(RuntimeError):
     exit_code = 4
 
 
+class DatabaseUnavailable(UserFacingError):
+    """框架库连不上 / 配置不对：dbMonitor 判定「重试没有用」或「已经重试到底」后抛它（2026-12-23）。
+    消息里写清是哪个库（host:port/库 或文件）、原始原因、怎么办；同一条命令里后续的库调用立刻抛同一个，不再重试。"""
+
+
 def rate_limit_kind(msg_or_exc) -> str:
     """tushare 限流/配额类别：'day' | 'hour' | 'minute' | ''（不是限流）。
 

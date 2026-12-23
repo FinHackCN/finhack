@@ -1,0 +1,3 @@
+finhack/library/db_conn_hint.py
+tests/test_db_unavailable_fast_fail.py
+tests/test_precheck_reports_changes.py
