@@ -11,20 +11,27 @@
 
 ---
 
-## release-0.1.0 — 2026-12-24（首个 Release：版本号 0.1.0；seed-collect 改了采集器就自动重采；快照于 `versions/release-0.1.0-20261224/`）
+## release-0.1.0 — 2026-12-24（首个 Release：版本号 0.1.0；seed-collect 改了采集器就自动重采；推 `v*` tag 自动建 Release；快照于 `versions/release-0.1.0-20261224/`）
 
 **改了什么:** ① `finhack/__init__.py` 的 `__version__` 从 `0.0.3.dev2` 改为 `0.1.0`（`setup.py` 与 `finhack --version` 都从这一处读）；README 与 `docs/安装.md` 里
 `finhack --version` 的示例输出同步；② `.github/workflows/seed-collect.yml` 加 push 触发（main 上改了采集器 `finhack/collector/akshare/**`、
-`finhack/collector/baseCollector.py`、`script/validate_market_data.py` 或这个文件时自动重采一次）；③ `docs/assets/demo-install.gif` 重录（画面里是 `finhack 0.1.0`）。
+`finhack/collector/baseCollector.py`、`script/validate_market_data.py` 或这个文件时自动重采一次）；③ `docs/assets/demo-install.gif` 重录（画面里是 `finhack 0.1.0`）；
+④ 新增 `.github/workflows/release.yml`：推 `v*` tag 就用 Actions 自带的令牌建 Release（说明取 `.github/release-notes/<tag>.md`，
+没有就自动生成）并上传演示数据包与 `.sha256`；同一个 tag 重推覆盖说明与附件；⑤ `.github/release-notes/v0.1.0.md`（Release 页面上显示的说明）；
+`docs/开发与测试.md` 第 8 节「发布」从「定下来以后补」改成真实步骤。
 
 **为什么:** 2026-12-24 用户定「Release 改成 0.1」。此前包版本一直停在 `0.0.3.dev2`，也没有任何 `v*` tag / Release（自检 OSS-14）。
 seed-collect 原来只有手动触发与每周一 02:00 UTC 定时：仓库外的维护者用的 fine-grained PAT 没有 Actions 写权限、点不了 Run workflow
 （12-23、12-24 两次实测 403），演示包 B 的全功能验证一直卡在这一步——改成「代码变了就自动跑」，这次 push 本身就会产出第一份 artifact。
+Release 同理：在本机用 REST 建 Release 也是 403（这枚 fine-grained 令牌没有 `contents` 写权限；平时的 push 走的是机器上的 SSH 密钥，
+不经过它），改由工作流用 `GITHUB_TOKEN` 建——不需要任何人额外配令牌。
 
 **判定规则:** `tests/test_seed_collect_workflow.py::test_workflow_shape` 加 push 触发断言、`tests/test_fresh_env.py::test_docs_show_the_real_version`
-（README / 安装页的示例版本 = 真实版本号）——未修基线 2 红（`KeyError: 'push'`、文档 `0.0.3.dev2` ≠ `0.1.0`）；文档 / 影像守卫 81 passed；
-`mkdocs build --strict` 通过。Release = tag `v0.1.0` + 附件 `examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz` 与 `.sha256`。
-效果不好按回滚流程恢复（回滚 = 版本号改回 + 删 push 触发，见快照 README）。
+（README / 安装页的示例版本 = 真实版本号）——未修基线 2 红（`KeyError: 'push'`、文档 `0.0.3.dev2` ≠ `0.1.0`）；
+`tests/test_release_workflow.py` 6 例（只认 `v*` tag、只有 `contents: write`、action 钉 SHA 且不保留凭据、建 Release + 传包、
+说明文件与版本号对应）；文档 / 影像守卫 92 passed；`mkdocs build --strict` 通过。
+Release = tag `v0.1.0` + 附件 `examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz` 与 `.sha256`，由 `.github/workflows/release.yml` 建。
+效果不好按回滚流程恢复（回滚 = 版本号改回 + 删 push 触发与 release 工作流，见快照 README）。
 
 ## ci-followup · 第六批 — 2026-12-23（push 后 CI 首跑暴露：预检「写了不报」回归 / sqlite 框架库 / 西文 Windows 中文转义 / 库连不上干等；快照于 `versions/ci-followup-20261223/`）
 

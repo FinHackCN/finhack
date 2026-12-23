@@ -1,0 +1,47 @@
+name: release
+
+# 推 v* tag 就自动建 Release：说明取 .github/release-notes/<tag>.md（没有这个文件就让 GitHub 按提交自动生成），
+# 附件是 examples/demo-data/ 里的演示数据包与 .sha256。用的是 Actions 自带的 GITHUB_TOKEN（在本仓库内 contents 可写）——
+# 仓库外的维护者手里的 fine-grained 令牌没有 contents 写权限，在本机建不了 Release（2026-12-24 实测 403），走这条路不需要额外的令牌。
+#
+# 发一个版本（详见 docs/开发与测试.md 第 8 节）：
+#   1) 改 finhack/__init__.py 的 __version__，写 .github/release-notes/vX.Y.Z.md，CHANGELOG.md 记一条，提交并推到 main
+#   2) git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z
+# 同一个 tag 重推会覆盖说明与附件（幂等）；删 tag 不会自动删 Release。
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 建 Release（说明取 .github/release-notes/<tag>.md）并上传演示数据包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          NOTES=".github/release-notes/${TAG}.md"
+          if [ -f "$NOTES" ]; then
+            args=(--notes-file "$NOTES")
+          else
+            args=(--generate-notes)
+          fi
+          if gh release view "$TAG" --json name >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" "${args[@]}" --latest
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" "${args[@]}" --latest
+          fi
+          gh release upload "$TAG" \
+            examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz \
+            examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz.sha256 --clobber
+          gh release view "$TAG" --json url,assets --jq '"Release: \(.url)  附件: \([.assets[].name] | join(", "))"
