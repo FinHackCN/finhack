@@ -44,4 +44,6 @@ jobs:
           gh release upload "$TAG" \
             examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz \
             examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz.sha256 --clobber
-          gh release view "$TAG" --json url,assets --jq '"Release: \(.url)  附件: \([.assets[].name] | join(", "))"
+          # 最后把结果打出来（分两条、不嵌套引号：首跑时最后一行引号没配平，Release 和附件都已建好，bash 却报语法错让 job 标红）
+          gh release view "$TAG" --json url --jq .url
+          gh release view "$TAG" --json assets --jq '.assets[].name'

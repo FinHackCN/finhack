@@ -1,3 +1,4 @@
 .github/release-notes/v0.1.0.md
 .github/workflows/release.yml
 tests/test_release_workflow.py
+tests/test_workflow_shell_syntax.py

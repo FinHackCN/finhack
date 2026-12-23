@@ -29,7 +29,7 @@ Release 同理：在本机用 REST 建 Release 也是 403（这枚 fine-grained 
 **判定规则:** `tests/test_seed_collect_workflow.py::test_workflow_shape` 加 push 触发断言、`tests/test_fresh_env.py::test_docs_show_the_real_version`
 （README / 安装页的示例版本 = 真实版本号）——未修基线 2 红（`KeyError: 'push'`、文档 `0.0.3.dev2` ≠ `0.1.0`）；
 `tests/test_release_workflow.py` 6 例（只认 `v*` tag、只有 `contents: write`、action 钉 SHA 且不保留凭据、建 Release + 传包、
-说明文件与版本号对应）；文档 / 影像守卫 92 passed；`mkdocs build --strict` 通过。
+说明文件与版本号对应）；`tests/test_workflow_shell_syntax.py` 对所有工作流的 `run` 脚本做 `bash -n`（release.yml 首跑时最后一行输出语句引号没配平，Release 与附件都已建好、job 却标红——这条守卫在当前提交上红）；文档 / 影像守卫 92 passed；`mkdocs build --strict` 通过。
 Release = tag `v0.1.0` + 附件 `examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz` 与 `.sha256`，由 `.github/workflows/release.yml` 建。
 效果不好按回滚流程恢复（回滚 = 版本号改回 + 删 push 触发与 release 工作流，见快照 README）。
 
