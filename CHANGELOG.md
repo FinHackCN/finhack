@@ -17,7 +17,7 @@
 `finhack --version` 的示例输出同步；② `.github/workflows/seed-collect.yml` 加 push 触发（main 上改了采集器 `finhack/collector/akshare/**`、
 `finhack/collector/baseCollector.py`、`script/validate_market_data.py` 或这个文件时自动重采一次）；③ `docs/assets/demo-install.gif` 重录（画面里是 `finhack 0.1.0`）；
 ④ 新增 `.github/workflows/release.yml`：推 `v*` tag 就用 Actions 自带的令牌建 Release（说明取 `.github/release-notes/<tag>.md`，
-没有就自动生成）并上传演示数据包与 `.sha256`；同一个 tag 重推覆盖说明与附件；⑤ `.github/release-notes/v0.1.0.md`（Release 页面上显示的说明）；
+同一个 tag 重推覆盖说明与附件（删了 tag 再推时原 Release 会被 GitHub 降成草稿，edit 带 `--draft=false` 重新发布——首发时第二次重推就撞上 422「Latest release cannot be draft or prerelease」）；⑤ `.github/release-notes/v0.1.0.md`（Release 页面上显示的说明）；
 `docs/开发与测试.md` 第 8 节「发布」从「定下来以后补」改成真实步骤。
 
 **为什么:** 2026-12-24 用户定「Release 改成 0.1」。此前包版本一直停在 `0.0.3.dev2`，也没有任何 `v*` tag / Release（自检 OSS-14）。

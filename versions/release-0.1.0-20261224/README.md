@@ -9,6 +9,7 @@
   `.github/release-notes/<tag>.md`，没有就自动生成）并上传 `examples/demo-data/` 里的演示数据包与 `.sha256`；同一个 tag 重推覆盖说明与附件。
   Release 说明在 `.github/release-notes/v0.1.0.md`（新文件）；发版步骤写在 `docs/开发与测试.md` 第 8 节。
 - **release.yml 首跑修正**：最后一行输出语句引号没配平（Release 与附件都已建好、job 标红），拆成两条不嵌套引号的命令。
+  第二次重推 tag 时撞上 422（删 tag 会把原 Release 降成草稿）：「已存在」分支的 `gh release edit` 加 `--draft=false`。
 - 守卫 +10：`tests/test_workflow_shell_syntax.py`（对所有工作流的 `run` 脚本做 `bash -n`）、`tests/test_seed_collect_workflow.py::test_workflow_shape`（push 触发的分支与路径）、`tests/test_fresh_env.py::test_docs_show_the_real_version`
   （README / 安装页的示例版本 = 真实版本号）、`tests/test_release_workflow.py` 6 例。
 - `.gitleaksignore` 多 1 行：本快照里 `tests/test_fresh_env.py` 的备份副本带着测试夹具的占位口令（第 421 行），登记指纹免得审计误报。

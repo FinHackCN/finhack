@@ -36,8 +36,10 @@ jobs:
           else
             args=(--generate-notes)
           fi
+          # 重推 tag（删了再推）时，原来那个 Release 会被 GitHub 降成草稿：edit 要带 --draft=false 重新发布，
+          # 否则 --latest 会被拒（422「Latest release cannot be draft or prerelease」——2026-12-24 首发时就撞上了）
           if gh release view "$TAG" --json name >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG" "${args[@]}" --latest
+            gh release edit "$TAG" --draft=false --title "$TAG" "${args[@]}" --latest
           else
             gh release create "$TAG" --verify-tag --title "$TAG" "${args[@]}" --latest
           fi

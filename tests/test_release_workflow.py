@@ -43,6 +43,7 @@ class TestReleaseWorkflow:
         assert 'gh release create "$TAG" --verify-tag' in text and 'gh release upload "$TAG"' in text
         assert '.github/release-notes/${TAG}.md' in text and '--generate-notes' in text     # 没写说明文件时退回自动生成
         assert 'gh release view "$TAG"' in text and 'gh release edit "$TAG"' in text          # 同一个 tag 重推：覆盖而不是报「已存在」
+        assert 'gh release edit "$TAG" --draft=false' in text                             # 删了 tag 再推：原 Release 被降成草稿，要重新发布
         assert 'examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz.sha256' in text    # 附件带校验值
         assert '${{ github.token }}' in open(WF, encoding='utf-8').read() and 'secrets.' not in text, '用 Actions 自带的令牌，不依赖仓库 secret'
 
