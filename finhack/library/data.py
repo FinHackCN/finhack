@@ -19,7 +19,7 @@ from datetime import datetime, date, timedelta
 from typing import Dict, List, Any, Optional, Union, Tuple
 from enum import Enum
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed, wait, ALL_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, wait, ALL_COMPLETED
 import time
 
 import pandas as pd
@@ -889,17 +889,19 @@ class DataInterface:
             #   码数适中，定点读显著快于整表读）。
             # 整表读保留: cn_future（按 base code 匹配需上游过滤）、global_cryptoswap
             #   （单文件 ~92MB/92万行/多块布局，定点读索引开销反而不划算，整表读更稳）。
+            # 【B83 2026-12-24】按下标顺序收结果（而不是 as_completed 的完成顺序）：下面的去重「保留最后一条」
+            # 要有确定的含义——按月份顺序排在后面的文件赢，与 codebased 路径的 keep='last' 同口径。
             codes_for_read = None if market in ('cn_future', 'global_cryptoswap') else codes
             futures = []
-            for (year, month), dates in monthly_groups.items():
+            for (year, month), dates in sorted(monthly_groups.items()):
                 future = self.thread_pool.submit(
                     self._load_month_timebased, year, month, dates, market, freq, fields, codes_for_read
                 )
-                futures.append(future)
+                futures.append(((year, month), future))
             
             # 合并结果
             all_data = []
-            for future in as_completed(futures):
+            for (year, month), future in futures:
                 try:
                     month_data = future.result()
                     if not month_data.empty:
@@ -920,14 +922,23 @@ class DataInterface:
                             filtered_data = filtered_data.set_index(['time', 'code'])
                         else:
                             filtered_data = month_data[month_data.index.get_level_values(1).isin(codes)]
-                        all_data.append(filtered_data)
+                        all_data.append(((year, month), filtered_data))
                 except UserFacingError:
                     raise
                 except Exception as e:
                     logger.error(f"加载月份数据失败: {e}")
             
             if all_data:
-                result = pd.concat(all_data, ignore_index=False)
+                result = pd.concat([d for _, d in sorted(all_data, key=lambda x: x[0])], ignore_index=False)
+                # 【B83】同一 (time, code) 去重——与 codebased 主路径同口径（那边合并后一直有 drop_duplicates 兜底，
+                # 这边没有）：日文件里同一行被追加两次、或某天的文件里带着别的日期的行时，原来会重复计数
+                # （成交量翻倍、收益算错、回测撮合重复）。没有重复时不动数据。
+                dup_mask = result.index.duplicated(keep='last')
+                if bool(dup_mask.any()):
+                    n_dup = int(dup_mask.sum())
+                    result = result[~dup_mask]
+                    logger.warning(f"[Timebased] 同一 (time, code) 重复 {n_dup} 行，已去重（保留最后一条）："
+                                   f"market={market}, freq={freq}, {start_date}~{end_date}")
                 # 按日期和股票代码排序
                 result.sort_index(inplace=True)
                 return result
