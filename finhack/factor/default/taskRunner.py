@@ -333,17 +333,20 @@ def indicator_no_output_hint(market, freq, names, start_date, end_date):
 
 _ALPHA_EXC = re.compile(r'\b(NameError|SyntaxError|KeyError|TypeError|ValueError|FormulaEvalError|'
                         r'ZeroDivisionError|AttributeError|IndexError|ImportError|ModuleNotFoundError)\b')
+_SELF_UNDEFINED = re.compile(r"\bname ['\"]self['\"] is not defined")     # 只认 self 本身（B127）
 
 def classify_alpha_error(err):
     """公式失败的原因类别（给汇总用）。
 
     【B140 2026-12-15】运行期的报错是「公式求值失败 [名字] NameError: … | 公式: …」——异常类型不在开头，
     原来只认「以异常类型名开头」：29 条恒失败公式被截成 29 个「公式求值失败 [某某] NameError」类别，
-    看不出原因。现在在整句里找异常类型；找不到的（空值、没见过的 status…）仍取冒号前的第一段。"""
+    看不出原因。现在在整句里找异常类型；找不到的（空值、没见过的 status…）仍取冒号前的第一段。
+    【B127 2026-12-24】「公式里引用了 self」只认 name 'self' is not defined（单双引号都行）——
+    原来的 `'self' in e and 'not defined' in e` 会把 name 'myself' / 'self_close' 未定义也归到这一类，汇总里指错方向。"""
     e = str(err or '')
     if not e.strip():
         return '未知'
-    if "'self' is not defined" in e or ('self' in e and 'not defined' in e):
+    if _SELF_UNDEFINED.search(e):
         return '公式里引用了 self'
     if 'identically-labeled' in e:
         return '带索引的 Series 直接比较（公式里要用 .values）'

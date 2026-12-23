@@ -157,14 +157,18 @@ class indicatorEngine():
             if kl is not None:
                 yield kl
 
-    # 项目可按需扩充的基础字段名（pe_ttm / dv_ratio 等）；_looks_like_base_field 会一并认
-    BASE_FIELD_NAMES = frozenset()
-
-    _BASE_FIELD_RE = re.compile(r'(open|high|low|close|volume|amount|vwap|returns|adj_factor|pe|pb|ps|total_mv|circ_mv|turnover)(_\d+)*\Z')
+    # 基础字段名：factor init（finhack/factor/default/baseFields.py）入库的 FIELDS + HFQ_FIELDS，可带数字后缀（close_0 / open_5_0）。
+    # 【B130 2026-12-24】原来不认 *_hfq（后复权副套）——它们出现在清单里会被记一条 ERROR「无法获取指标信息」。
+    # volume / amount / returns 没有 *_hfq 副套，故意不认（认了就把「写了不存在的字段」变成静默跳过）。
+    # pe_ttm / dv_ratio / turnover_rate 这类库里的列不是基础字段（factor init 不入库），不在其中。
+    # tests/test_base_field_names_b130.py 守着这里的名单与 baseFields 一致。
+    _BASE_FIELD_RE = re.compile(
+        r'((open|high|low|close|vwap)_hfq|open|high|low|close|volume|amount|vwap|returns|adj_factor|'
+        r'pe|pb|ps|total_mv|circ_mv|turnover)(_[0-9]+)*\Z')
 
     @staticmethod
     def _looks_like_base_field(name) -> bool:
-        """close / close_0 / open_5_0 这类「基础字段（可带参数后缀）」——不是指标模块里的函数；
+        """close / close_0 / open_5_0 / close_hfq_0 这类「基础字段（可带参数后缀）」——不是指标模块里的函数；
         close_ratio_0 这种指标名不算（它只是恰好以 close 开头）。"""
         n = str(name)
         return bool(indicatorEngine._BASE_FIELD_RE.fullmatch(n)) or n in indicatorEngine.BASE_FIELD_NAMES
@@ -817,10 +821,11 @@ class indicatorEngine():
 
     @staticmethod
     def _isBaseGroup(indicator_list):
-        """一组指标是不是「基础字段组」（close_0 / high_0 / …）：它们只读行情，不依赖市场基本面数据源。
-        【2026-12-12 走查 B57】mix 模块的「暂不支持 cn_stock / cn_fund 以外的市场」拦截对它们不适用。"""
-        return bool(indicator_list) and all(str(x).endswith('_0') and str(x)[:-2] in indicatorEngine.BASE_FIELD_NAMES
-                                           for x in indicator_list)
+        """一组指标是不是「基础字段组」（close_0 / high_0 / close_hfq_0 …）：它们只读行情，不依赖市场基本面数据源。
+        【2026-12-12 走查 B57】mix 模块的「暂不支持 cn_stock / cn_fund 以外的市场」拦截对它们不适用。
+        【B130 2026-12-24】名单与 _looks_like_base_field 用同一个判断（原来这里只认上面那份元组，*_hfq 不算）。"""
+        return bool(indicator_list) and all(
+            str(x).endswith('_0') and indicatorEngine._looks_like_base_field(str(x)[:-2]) for x in indicator_list)
 
     def computeIndicator(market, freq, indicator_list, process_num="auto", start_date="", end_date="", code_list=[], save=True):
         """
