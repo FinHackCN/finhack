@@ -19,10 +19,30 @@
 
 | 版本 | 发布日期 | 含本文件的条目（批次） | 用户向说明 |
 | --- | --- | --- | --- |
-| 未发布（`main`） | — | `wrapup-20261225`、`m3-16-concept-detail-lag`、`m3-14-15-rulings`、`fulltest-m6-r3`、`ledger-lows-20261224`、`seed-collect-followup`、`fulltest-m1-b11`、`fulltest-m5-followup`、`legacy-template-hosts`、`ml-trainer-review-fix` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
+| 未发布（`main`） | — | （无） | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
+| [`v0.1.1`](https://github.com/FinHackCN/finhack/releases/tag/v0.1.1) | 2026-12-25 | `release-0.1.1` 及其下方、`release-0.1.0` 之上的全部条目：`wrapup-20261225`、`m3-16-concept-detail-lag`、`m3-14-15-rulings`、`fulltest-m6-r3`、`ledger-lows-20261224`、`seed-collect-followup`、`fulltest-m1-b11`、`fulltest-m5-followup`、`legacy-template-hosts`、`ml-trainer-review-fix` | [`v0.1.1.md`](.github/release-notes/v0.1.1.md) |
 | [`v0.1.0`](https://github.com/FinHackCN/finhack/releases/tag/v0.1.0) | 2026-12-24 | `release-0.1.0` 及其下方的全部条目（首个正式版） | [`v0.1.0.md`](.github/release-notes/v0.1.0.md) |
 
 ---
+
+## release-0.1.1 — 2026-12-25（第二个正式 Release：0.1.0 之后的修复版——收 0.1.0 发布后一天里的全面测试 / 夜链 / 用户裁决修复与两处安全加固；快照 `versions/release-0.1.1-20261225/`）
+
+**改了什么:** ① `finhack/__init__.py` 的 `__version__` 从 `0.1.0` 改为 `0.1.1`；README 与 `docs/安装.md` 里 `finhack --version` 的示例输出同步
+（`tests/test_fresh_env.py::test_docs_show_the_real_version` 守着）；`docs/assets/demo-install.gif` 重录（画面里是 `finhack 0.1.1`）。
+② `.github/release-notes/v0.1.1.md`（Release 页面上显示的说明：修复了什么 / 验证过什么 / 安装 / 附件 / 已知限制）。
+③ `CHANGELOG.md` 版本索引：「未发布」行里的 10 个批次（wrapup-20261225、m3-16-concept-detail-lag、m3-14-15-rulings、fulltest-m6-r3、ledger-lows-20261224、
+seed-collect-followup、fulltest-m1-b11、fulltest-m5-followup、legacy-template-hosts、ml-trainer-review-fix）挪进 `v0.1.1` 行并指向说明文件。
+④ `SECURITY.md`「支持的版本」的当前版本改 `v0.1.1`（链接仍是 releases/latest）。
+
+**为什么:** 用户 12-25「看看还有没有未完成、未合并的分支，收个尾，然后发版」。v0.1.0（tag → `c226741`）之后 main 上累计 10 个批次：
+影响数值的有 timebased 重复计数、regbeta 默认窗口前视、K 线缓存批次 schema（整年 parquet 建不出来）、复权取数稳定排序、读取层空值 / 非正值兜底；
+安全上有 label 公式沙箱逃逸守卫与私密漏洞报告渠道；其余是模板旧宿主下线、体检口径、港股日历导出、文档与 CI。
+Release 仍由推 `v*` tag 的工作流建（本机的 fine-grained 令牌没有 contents 写权限，REST 建 Release 是 403）。
+
+**判定规则:** `test_docs_show_the_real_version`（README / 安装页示例 = 真实版本号）；`tests/test_release_workflow.py`（说明文件与版本号对应）；
+`tests/test_changelog_index.py`（版本行指向的说明文件存在且含版本号；锚点之上没有未登记的条目）；全量 3004 passed / 46 skipped / 2 xfailed（发版提交的树上跑的；之后只改了本句数字，改后守卫复跑通过）；相关 43 个测试文件三版本（3.11 / 3.12 / 3.13）各 513 passed / 10 skipped；
+Release = tag `v0.1.1` + 附件 `examples/demo-data/finhack-demo-cn_stock-2019-2025.tar.gz` 与 `.sha256`，发布后从 Release 页下载回来校验。
+效果不好按回滚流程恢复（回滚 = 版本号改回 `0.1.0` + README / 安装页示例同步 + 删 tag 与 Release，见快照 README）。
 
 ## wrapup-20261225 — 2026-12-25（收尾：未并入分支与在途改动全部入库——regbeta 前视守卫与 label 沙箱逃逸守卫来自搁置五天的 m4-r2 分支；快照 `versions/wrapup-20261225/`）
 

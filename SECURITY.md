@@ -2,7 +2,7 @@
 
 ## 支持的版本
 
-支持的版本：最新的正式 Release（当前 [`v0.1.0`](https://github.com/FinHackCN/finhack/releases/latest)）与 `main` 分支的最新提交。安全修复只落在 `main`，随后进入下一个 Release；旧版本不单独打补丁。请从最新 Release 或 `main` 安装，用更早的 commit / tag 不在支持范围内。版本号只有一处：`finhack/__init__.py` 的 `__version__`（`finhack --version` 打印的就是它）。
+支持的版本：最新的正式 Release（当前 [`v0.1.1`](https://github.com/FinHackCN/finhack/releases/latest)）与 `main` 分支的最新提交。安全修复只落在 `main`，随后进入下一个 Release；旧版本不单独打补丁。请从最新 Release 或 `main` 安装，用更早的 commit / tag 不在支持范围内。版本号只有一处：`finhack/__init__.py` 的 `__version__`（`finhack --version` 打印的就是它）。
 
 ## 报告漏洞
 
