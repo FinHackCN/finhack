@@ -1,0 +1,3 @@
+tests/test_check_calendar_lag_dirs.py
+finhack/versions/m3-15-check-calendar-lag-20261224/ (本目录)
+回滚：cp finhack/versions/m3-15-check-calendar-lag-20261224/default_check.py.before finhack/check/default/default_check.py

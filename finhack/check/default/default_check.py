@@ -109,6 +109,40 @@ class DefaultCheck:
 
     FREQUENCIES = ['1d', '1m']
 
+    # 【裁决 4 / fulltest-m3 B12，2026-12-24】「数据滞后」阈值按表配置（天）。
+    # 原来所有带日期列的表一律 > 3 天告警。财务表按公告日取最大日期，相邻公告日的间隔天然以月计
+    # （生产库近 3 年实测最大间隔：income 50 / balancesheet 43 / cashflow 81 / forecast 76 / express 75 / audit 67 天），
+    # 月频 / 季频表同理——12-20 的体检报告 26 条告警里 18 条是这类，健康分被压到 22，真出事时看不出来。
+    # 口径：KEY_TABLES 里可写 'max_lag_days'（优先）；没写的查下表；astock_finance_* 默认 120；名字带 monthly 的默认 45；
+    # 其余 3 天（日频表，不变）。None = 不判滞后（已停采的表：那不是「滞后」，不该每天告警）。
+    TABLE_MAX_LAG_DAYS = {
+        'astock_finance_mainbz': 240,                    # 按报告期 end_date，半年一报：期末到入库最长约 184 天（实测间隔 92）
+        'astock_index_weight': 45,                       # 月频
+        'astock_market_pledge_stat': 30,                 # 周频（实测间隔 15）
+        'astock_market_top10_floatholders': 120,         # 季频（实测间隔 66）
+        'astock_market_top10_holders': 120,              # 季频
+        'astock_stk_rewards': 120,                       # 不定期公告（实测间隔 35）
+        'fund_portfolio': 120,                           # 季频（实测间隔 46）
+        'hk_daily': None,                                # 已停采（tushare hk_daily 单日配额追不上，港股走 finhack-dc）；库里只剩 2000 年前后的旧行
+    }
+    DEFAULT_MAX_LAG_DAYS = 3
+    FINANCE_MAX_LAG_DAYS = 120
+    MONTHLY_MAX_LAG_DAYS = 45
+
+    def _table_max_lag_days(self, table_name):
+        """该表的「数据滞后」阈值（天）；None = 不判。【fulltest-m3 B12，用户裁决 2026-12-24】"""
+        table_name = str(table_name)
+        cfg = self.KEY_TABLES.get(table_name) or {}
+        if 'max_lag_days' in cfg:
+            return cfg['max_lag_days']
+        if table_name in self.TABLE_MAX_LAG_DAYS:
+            return self.TABLE_MAX_LAG_DAYS[table_name]
+        if table_name.startswith('astock_finance'):
+            return self.FINANCE_MAX_LAG_DAYS
+        if 'monthly' in table_name:
+            return self.MONTHLY_MAX_LAG_DAYS
+        return self.DEFAULT_MAX_LAG_DAYS
+
     # 关键数据表配置
     KEY_TABLES = {
         # 行情数据
@@ -903,13 +937,16 @@ class DefaultCheck:
                         pass
 
             # 评估状态
+            max_lag = self._table_max_lag_days(table_name)        # 【B12】按表配置；None = 不判滞后
+            info['max_lag_days'] = max_lag
             if info['record_count'] == 0:
                 info['status'] = 'empty'
                 if info['is_critical']:
                     info['issues'].append('关键表为空')
-            elif info['data_freshness_days'] is not None and info['data_freshness_days'] > 7:
+            elif max_lag is not None and info['data_freshness_days'] is not None \
+                    and info['data_freshness_days'] > max(7, max_lag):
                 info['status'] = 'stale'
-                info['issues'].append(f'数据已过期 {info["data_freshness_days"]} 天')
+                info['issues'].append(f'数据已过期 {info["data_freshness_days"]} 天（本表阈值 {max(7, max_lag)} 天）')
             else:
                 info['status'] = 'ok'
 
@@ -934,10 +971,13 @@ class DefaultCheck:
             self._add_anomaly('critical', 'database', table_name,
                             f"关键表 {table_name} 为空", table_info)
 
-        # 2. 数据过期
-        if table_info.get('data_freshness_days') and table_info['data_freshness_days'] > 3:
+        # 2. 数据过期（【B12】阈值按表配置：日频表 3 天不变；财务 / 月频 / 季频表见 TABLE_MAX_LAG_DAYS；None = 不判）
+        max_lag = table_info.get('max_lag_days')
+        if max_lag is None and 'max_lag_days' not in table_info:
+            max_lag = self._table_max_lag_days(table_name)
+        if max_lag is not None and table_info.get('data_freshness_days') and table_info['data_freshness_days'] > max_lag:
             self._add_anomaly('warning', 'database', table_name,
-                            f"{table_name} 数据滞后 {table_info['data_freshness_days']} 天", table_info)
+                            f"{table_name} 数据滞后 {table_info['data_freshness_days']} 天（本表阈值 {max_lag} 天）", table_info)
 
         # 3. 数据不完整
         if table_info.get('completeness') and table_info['completeness'] < 50:
@@ -1071,7 +1111,9 @@ class DefaultCheck:
                             try:
                                 last_date = datetime.datetime.strptime(str(cp_info['last_date']), '%Y%m%d')
                                 cp_info['days_behind'] = (datetime.datetime.now() - last_date).days
-                                cp_info['status'] = 'outdated' if cp_info['days_behind'] > 3 else 'ok'
+                                _lag = self._table_max_lag_days(str(cp_info['table']))     # 【B12】检查点与表用同一套阈值
+                                cp_info['max_lag_days'] = _lag
+                                cp_info['status'] = 'outdated' if (_lag is not None and cp_info['days_behind'] > max(3, _lag)) else 'ok'
                             except Exception:
                                 cp_info['status'] = 'unknown'
                 except Exception as e:
@@ -1494,13 +1536,23 @@ class DefaultCheck:
                 max_date = max(existing_dates)
 
                 # 获取该范围内的交易日
-                range_trading_days = set(d for d in trading_days if min_date <= d <= max_date)
+                # 【裁决 4 / fulltest-m3 B11，2026-12-24】库里只有 A 股交易日历（astock_trade_cal）。非 cn_* 市场的休市日
+                # （美股感恩节、港股圣诞 / 复活节、外汇周末……）原来被算成「缺失交易日」并告警、扣分（12-20 报告：
+                # us_stock-1m 覆盖率 16.3%、us/hk/fx 各一条告警）。这些市场不做日历比对：覆盖率 / 缺失记为「无可比」，
+                # 新鲜度与「近 4 周同星期文件数骤降」照常。
+                has_calendar = market.startswith('cn_')
+                if has_calendar:
+                    range_trading_days = set(d for d in trading_days if min_date <= d <= max_date)
 
-                # 找出缺失的交易日
-                missing_dates = range_trading_days - existing_dates
+                    # 找出缺失的交易日
+                    missing_dates = range_trading_days - existing_dates
 
-                # 计算覆盖率
-                coverage = len(existing_dates & range_trading_days) / len(range_trading_days) * 100 if range_trading_days else 0
+                    # 计算覆盖率
+                    coverage = len(existing_dates & range_trading_days) / len(range_trading_days) * 100 if range_trading_days else 0
+                else:
+                    range_trading_days = set()
+                    missing_dates = set()
+                    coverage = None
 
                 # 计算新鲜度
                 freshness_days = None
@@ -1552,9 +1604,10 @@ class DefaultCheck:
                     'market_name': name,
                     'freq': freq,
                     'date_range': f"{min_date} ~ {max_date}",
-                    'expected_trading_days': len(range_trading_days),
-                    'actual_trading_days': len(existing_dates & range_trading_days),
-                    'coverage': round(coverage, 1),
+                    'calendar_compared': has_calendar,          # 【B11】False = 库里没有该市场的交易日历，覆盖率 / 缺失为 None
+                    'expected_trading_days': len(range_trading_days) if has_calendar else None,
+                    'actual_trading_days': len(existing_dates & range_trading_days) if has_calendar else None,
+                    'coverage': round(coverage, 1) if coverage is not None else None,
                     'freshness_days': freshness_days,
                     'missing_dates': sorted(list(missing_dates))[:50],
                     'missing_count': len(missing_dates),
@@ -1573,7 +1626,8 @@ class DefaultCheck:
                                     })
 
                 freshness_str = f", 新鲜度 {freshness_days} 天" if freshness_days else ""
-                print(f"    {name}-{freq}: 覆盖率 {coverage:.1f}%, 缺失 {len(missing_dates)} 天{freshness_str}")
+                coverage_str = f"覆盖率 {coverage:.1f}%, 缺失 {len(missing_dates)} 天" if has_calendar else "无该市场交易日历，不做缺失比对"
+                print(f"    {name}-{freq}: {coverage_str}{freshness_str}")
 
         # 检查 timebased 目录的 CSV 文件命名完整性（raw文件存在但merged文件缺失）
         self._check_timebased_naming_integrity()
@@ -2972,7 +3026,7 @@ class DefaultCheck:
         csv_integrity = self.report.get('csv_integrity', {})
 
         for key, info in csv_integrity.items():
-            coverage = info.get('coverage', 0)
+            coverage = info.get('coverage')
             missing_count = info.get('missing_count', 0)
             missing_dates = info.get('missing_dates', [])
             low_count_dates = info.get('low_count_dates', [])
@@ -2980,13 +3034,23 @@ class DefaultCheck:
             market_name = info.get('market_name', info.get('market', key))
             freq = info.get('freq', '')
 
-            # 覆盖率颜色
-            if coverage >= 95:
-                coverage_color = '#4caf50'
-            elif coverage >= 80:
-                coverage_color = '#ff9800'
+            # 覆盖率颜色（【B11】没有该市场交易日历时 coverage 为 None：灰色 + 文字说明，不显示 0%）
+            if coverage is None:
+                coverage_color = '#9e9e9e'
+                coverage_text = '—'
+                coverage_note = '（库里没有该市场的交易日历，不做缺失比对）'
+                expected_text = actual_text = '—'
             else:
-                coverage_color = '#f44336'
+                coverage_text = f'{coverage:.1f}%'
+                coverage_note = ''
+                expected_text = str(info.get('expected_trading_days', 0))
+                actual_text = str(info.get('actual_trading_days', 0))
+                if coverage >= 95:
+                    coverage_color = '#4caf50'
+                elif coverage >= 80:
+                    coverage_color = '#ff9800'
+                else:
+                    coverage_color = '#f44336'
 
             # 新鲜度显示
             freshness_str = "-"
@@ -3003,15 +3067,15 @@ class DefaultCheck:
                 <div class="market-card collapsible-container">
                     <div class="market-header collapsible-header" onclick="toggle(this)">
                         <span><span class="arrow expanded">▶</span><strong>{self._e(market_name)} - {self._e(freq)}</strong></span>
-                        <span>覆盖率: <span style="color:{coverage_color};font-weight:bold;">{coverage:.1f}%</span> | 新鲜度: {freshness_str} | 缺失 {missing_count} 天</span>
+                        <span>覆盖率: <span style="color:{coverage_color};font-weight:bold;">{coverage_text}</span>{self._e(coverage_note)} | 新鲜度: {freshness_str} | 缺失 {missing_count} 天</span>
                     </div>
                     <div class="collapsible-content show">
                         <div class="detail-panel">
                             <div class="stat-row">
                                 <div class="stat-item"><div class="stat-label">日期范围</div><div class="stat-value">{info.get('date_range', '-')}</div></div>
-                                <div class="stat-item"><div class="stat-label">应有交易日</div><div class="stat-value">{info.get('expected_trading_days', 0)}</div></div>
-                                <div class="stat-item"><div class="stat-label">实际交易日</div><div class="stat-value">{info.get('actual_trading_days', 0)}</div></div>
-                                <div class="stat-item"><div class="stat-label">数据覆盖率</div><div class="stat-value" style="color:{coverage_color};">{coverage:.1f}%</div></div>
+                                <div class="stat-item"><div class="stat-label">应有交易日</div><div class="stat-value">{expected_text}</div></div>
+                                <div class="stat-item"><div class="stat-label">实际交易日</div><div class="stat-value">{actual_text}</div></div>
+                                <div class="stat-item"><div class="stat-label">数据覆盖率</div><div class="stat-value" style="color:{coverage_color};">{coverage_text}</div></div>
                             </div>
 """
 
@@ -3445,7 +3509,7 @@ class DefaultCheck:
 
     def _html_pkl_detail(self, markets: List[str], market_names: List[str]) -> str:
         """生成PKL详情"""
-        factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in dir() else os.path.join(DATA_DIR, 'cache', 'factors')
+        factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in globals() else os.path.join(DATA_DIR, 'cache', 'factors')
 
         html = f"""
         <div class="data-card collapsible-container">
@@ -3520,7 +3584,7 @@ class DefaultCheck:
         years = {}
         try:
             # 检查因子缓存目录
-            factors_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in dir() else os.path.join(CACHE_DIR, 'factors', market, freq)
+            factors_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in globals() else os.path.join(CACHE_DIR, 'factors', market, freq)
             if os.path.exists(factors_dir):
                 for f in os.listdir(factors_dir):
                     if f.endswith('.pkl'):
@@ -3542,8 +3606,8 @@ class DefaultCheck:
 
     def _html_cache_detail(self, markets: List[str], market_names: List[str]) -> str:
         """生成缓存数据详情"""
-        factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in dir() else os.path.join(DATA_DIR, 'cache', 'factors')
-        cache_dir_base = CACHE_DIR if 'CACHE_DIR' in dir() else os.path.join(DATA_DIR, 'cache')
+        factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in globals() else os.path.join(DATA_DIR, 'cache', 'factors')
+        cache_dir_base = CACHE_DIR if 'CACHE_DIR' in globals() else os.path.join(DATA_DIR, 'cache')
 
         html = f"""
         <div class="data-card collapsible-container">
@@ -3625,7 +3689,7 @@ class DefaultCheck:
         years = {}
         try:
             # 使用FACTORS_CACHE_DIR常量
-            factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in dir() else os.path.join(DATA_DIR, 'cache', 'factors')
+            factors_cache_dir = FACTORS_CACHE_DIR if 'FACTORS_CACHE_DIR' in globals() else os.path.join(DATA_DIR, 'cache', 'factors')
             cache_dir = os.path.join(factors_cache_dir, market, freq)
             if os.path.exists(cache_dir):
                 for f in os.listdir(cache_dir):
@@ -3660,9 +3724,11 @@ class DefaultCheck:
 """
         for cp in checkpoints:
             days = cp['days_behind']
-            if days <= 7:
+            _lag = cp.get('max_lag_days')                             # 【B12】与状态判定同一套阈值；None = 不判
+            _good, _warn = (10 ** 9, 10 ** 9) if _lag is None else (max(7, _lag), max(30, _lag * 4))
+            if days <= _good:
                 health = '<div class="health-bar"><div class="fill health-good" style="width:100%"></div></div>'
-            elif days <= 30:
+            elif days <= _warn:
                 health = '<div class="health-bar"><div class="fill health-warning" style="width:60%"></div></div>'
             else:
                 health = f'<div class="health-bar"><div class="fill health-error" style="width:{max(10, 100-days)}%"></div></div>'
