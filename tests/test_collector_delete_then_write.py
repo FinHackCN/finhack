@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from conftest import TimeProxy
+
 
 class FlakyLock:
     """前 fail_times 次 acquire 拿不到锁（模拟别的线程连着占着写锁），之后是一把正常的可重入锁。"""
@@ -81,7 +83,7 @@ def project(tmp_path, monkeypatch):
     from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
     from finhack.library import alert as alert_mod
     monkeypatch.setattr(ap.tsAStockPrice, 'CHECKPOINT_DIR', str(ck))
-    monkeypatch.setattr(ap.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(ap, 'time', TimeProxy())          # 不等待重试；不动全局 time.sleep（见 conftest.TimeProxy）
     monkeypatch.setattr(alert_mod.alert, 'send', lambda *x, **k: None)
     # 适配器有两处缓存（DbAdapterFactory._adapters / DB._adapters），不清就会拿到上一个用例的库文件
     DbAdapterFactory._adapters.clear()
@@ -128,8 +130,11 @@ def _checkpoint(p, api, table):
 
 
 def _no_sleep(monkeypatch):
+    """重试不等待：采集器 helper 与 DB.delete_strictly（重试等待现在在这里）两处手里的 time 都换成替身。"""
     from finhack.collector.tushare import helper
-    monkeypatch.setattr(helper.time, 'sleep', lambda s: None)
+    import finhack.library.db as db_mod
+    for mod in (helper, db_mod):
+        monkeypatch.setattr(mod, 'time', TimeProxy())
 
 
 # ---------------- DB.delete / deleteStrictly ----------------
@@ -184,7 +189,9 @@ class TestDeleteResult:
             return True
 
         monkeypatch.setattr(helper.DB, 'delete', flaky)
-        monkeypatch.setattr(helper.time, 'sleep', sleeps.append)
+        import finhack.library.db as db_mod
+        monkeypatch.setattr(db_mod, 'time', TimeProxy(sleep=sleeps.append))     # 重试等待在 DB.delete_strictly 里
+        monkeypatch.setattr(helper, 'time', TimeProxy(sleep=sleeps.append))
         assert helper.tsSHelper.deleteStrictly('DELETE FROM t WHERE 1=1', 'tushare', retries=3, wait_seconds=30) is True
         assert len(calls) == 3 and sleeps == [30, 30]
 
@@ -197,7 +204,7 @@ class TestDeleteResult:
             raise TimeoutError('获取数据库写入锁超时(5分钟)')
 
         monkeypatch.setattr(helper.DB, 'delete', never)
-        monkeypatch.setattr(helper.time, 'sleep', lambda s: None)
+        _no_sleep(monkeypatch)
         assert helper.tsSHelper.deleteStrictly('DELETE FROM t WHERE 1=1', 'tushare', retries=3) is False
         assert len(calls) == 3
 
@@ -324,7 +331,7 @@ class TestIndexDaily:
         from finhack.collector.tushare import astockindex as ai
         from finhack.library.db import DB
         _no_sleep(monkeypatch)
-        monkeypatch.setattr(ai.time, 'sleep', lambda s: None)
+        monkeypatch.setattr(ai, 'time', TimeProxy())
         rows = [('000001.SH', D1, 3000.0), ('000300.SH', D1, 3900.0), ('399001.SZ', D1, 11000.0)]
         _create(project, 'astock_index_daily', rows)
         lock = FlakyLock(2)

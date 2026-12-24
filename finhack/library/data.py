@@ -553,9 +553,11 @@ class DataInterface:
 
         【2026-12-22 文档走查】等待改用 Event.wait，两点：
         ① shutdown() 时能真正停下——原来是 `while True` 的守护线程，接口关了它还在跑，每个项目实例留一个；
-        ② 不受 `time.sleep` 被替换的影响——有的测试会把 time.sleep 整体换成空函数（tests/test_v19_data_safety.py
-          的采集器用例），存活的清理线程就变成忙等：全量测试跑到那里时进程里有二十几个这样的线程，
+        ② 不受 `time.sleep` 被替换的影响——有的测试会把 time.sleep 整体换成空函数（如 tests/test_tushare_audit_20261221.py
+          的限流用例），存活的清理线程就变成忙等：全量测试跑到那里时进程里有二十几个这样的线程，
           主线程十分钟才走完一段本来 0.2 秒的代码。Event.wait 不走 time.sleep。
+        （全面测试第三轮 2026-12-21 独立查到同一根因、给了同一修法；2026-12-24 合并时保留这段实现，
+          另留线程句柄 self._cleanup_thread 供 shutdown() 等它退出。）
         """
         self._cleanup_stop = threading.Event()
 
@@ -576,6 +578,8 @@ class DataInterface:
                     logger.error(f"缓存清理任务异常: {e}")
 
         cleanup_thread = threading.Thread(target=cleanup_task, daemon=True, name='finhack-cache-cleanup')
+        # 【全面测试第三轮 2026-12-21】留一个句柄：shutdown() 等这条线程退出后再关线程池
+        self._cleanup_thread = cleanup_thread
         cleanup_thread.start()
     
     def _generate_cache_key(self, *args) -> str:
@@ -3123,9 +3127,12 @@ class DataInterface:
                 adj_for_merge['time'] = adj_for_merge['time'].astype('datetime64[ns]')
                 
                 # 将复权因子数据与K线数据对齐
+                # 【全面测试第三轮 2026-12-21】右侧按稳定排序：复权因子表同一代码同一天有重复行时，「取哪一条」要有定数——
+                # 规格是保留文件中靠后的一条（与 drop_duplicates(keep='last') 一致）。整表版本来就是稳定排序，这里原来用默认快排，
+                # 取到靠前还是靠后取决于数据，两版结果就随标的数而变。
                 merged_data = pd.merge_asof(
-                    symbol_data.sort_values('time'),
-                    adj_for_merge[['time', 'adj_factor']].sort_values('time'),
+                    symbol_data.sort_values('time', kind='stable'),
+                    adj_for_merge[['time', 'adj_factor']].sort_values('time', kind='stable'),
                     on='time',
                     direction='backward'  # 使用向前查找
                 )
@@ -3140,7 +3147,7 @@ class DataInterface:
                 #   1874 万行（实测 0.3s/标的，5500 只约 24 分钟/次），且缓存键按
                 #   codes 列表区分逐标的撑爆 reference_cache。
                 _sym_factors = symbol_adj[['date', 'adj_factor']].dropna(
-                    subset=['adj_factor']).sort_values('date')
+                    subset=['adj_factor']).sort_values('date', kind='stable')      # 首个 / 最新因子：同一天重复时取靠后的一条
 
                 if adj_type == 'front':
                     # 前复权：当前价格 = 原始价格 * 当前复权因子 / 最新复权因子
@@ -3267,6 +3274,10 @@ class DataInterface:
         """关闭数据接口（缓存清理线程一并停下）"""
         if getattr(self, '_cleanup_stop', None) is not None:
             self._cleanup_stop.set()
+        # 【全面测试第三轮 2026-12-21】等缓存清理线程把手里这一轮做完（最多 5 秒），再关线程池、清缓存
+        cleanup_thread = getattr(self, '_cleanup_thread', None)
+        if cleanup_thread is not None and cleanup_thread is not threading.current_thread():
+            cleanup_thread.join(timeout=5)
         self.thread_pool.shutdown(wait=True)
         self.clear_cache()
         logger.info("数据接口已关闭")

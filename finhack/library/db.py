@@ -2,6 +2,7 @@ import sys
 import os
 import re
 import threading
+import time
 import pandas as pd
 from finhack.library.config import Config
 import finhack.library.log as Log
@@ -492,7 +493,8 @@ class DB:
         Returns:
             True：删除已执行；False：连续 retries 次都没执行（或适配器没执行）
         """
-        import time
+        # 【全面测试第三轮 2026-12-21】time 改为模块顶部导入：函数内 import 拿到的永远是真 time 模块，测试没法只给本模块
+        # 换一个「不等待」的 time 替身，只能去动全局 time.sleep——那会让同进程里别的后台线程空转。
         sleep = sleep or time.sleep
         err = None
         for attempt in range(1, max(1, int(retries)) + 1):

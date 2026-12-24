@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 # 默认值（开启、1 个月）= 此前的实际行为，没有配置时行为不变。
 _PRELOAD_FALSE = {'false', '0', 'no', 'off', ''}
 _PRELOAD_TRUE = {'true', '1', 'yes', 'on'}
+# 【全面测试第三轮 2026-12-21】「当前月之外再加载前几个月」的上限：每多一个月就多一整月的 1m 行情常驻内存
+# （全市场一个月约上千万行），原实现写多大都照收。
+_PRELOAD_MAX_EXTRA_MONTHS = 36
 
 
 def _preload_flag(value, default: bool) -> bool:
@@ -54,16 +57,26 @@ def _preload_flag(value, default: bool) -> bool:
 
 
 def _preload_months(value, default: int) -> int:
-    """月数配置：非负整数（字符串也行）；负数 / 认不出的值用默认。"""
+    """月数配置：非负整数（字符串也行；3.0 / '3.0' 这种整数值的浮点写法也认）；负数 / 认不出的值用默认；
+    超过 _PRELOAD_MAX_EXTRA_MONTHS 按上限处理并告警。"""
     if value is None:
         return default
+    months = -1
+    text = str(value).strip()
     try:
-        months = int(str(value).strip())
+        months = int(text)
     except (TypeError, ValueError):
-        months = -1
+        try:
+            number = float(text)                      # 配置文件 / 命令行里写成 3.0 的：是整数就认，2.9 这种不猜
+            months = int(number) if number.is_integer() else -1
+        except (TypeError, ValueError, OverflowError):
+            months = -1
     if months < 0:
         logger.warning(f"[预加载] preload_extra_months 认不出或为负，按默认 {default} 处理: {value!r}")
         return default
+    if months > _PRELOAD_MAX_EXTRA_MONTHS:
+        logger.warning(f"[预加载] preload_extra_months={months} 超过上限 {_PRELOAD_MAX_EXTRA_MONTHS}，按上限处理")
+        return _PRELOAD_MAX_EXTRA_MONTHS
     return months
 
 
@@ -75,8 +88,8 @@ def _preload_setting(context, key):
     try:
         if isinstance(context, dict):
             settings = context.get('settings')
-            if isinstance(settings, dict) and key in settings:
-                return settings[key]
+            if isinstance(settings, dict) and key in settings and settings[key] is not None:
+                return settings[key]                  # 值是 None = 这里没配：接着看 data_config
             data_config = context.get('data_config')
             if isinstance(data_config, dict):
                 return data_config.get(key)
@@ -108,12 +121,18 @@ def collect_preload_settings(cmdline_args, merged_config) -> dict:
     """把命令行 / 配置文件里确实给了的 preload_data、preload_extra_months 收进一个 dict（命令行 > 配置文件）。
 
     值原样透传（命令行与 args.conf 里都是字符串），由 resolve_preload_options 解释。
+    「没给」的口径（【全面测试第三轮 2026-12-21】）：命令行的值是 None，或 preload_extra_months 给的是空串——
+    不覆盖配置文件里的有效值。preload_data 的空串仍按「关」理解（见 _PRELOAD_FALSE），这是原有语义。
     trader 把结果 update 进 context['settings']。
     """
     out = {}
     for key in ('preload_data', 'preload_extra_months'):
-        if isinstance(cmdline_args, dict) and key in cmdline_args:
-            out[key] = cmdline_args[key]
+        cmdline_value = cmdline_args.get(key) if isinstance(cmdline_args, dict) else None
+        if cmdline_value is None or (key == 'preload_extra_months'
+                                     and isinstance(cmdline_value, str) and not cmdline_value.strip()):
+            cmdline_value = None
+        if cmdline_value is not None:
+            out[key] = cmdline_value
         elif isinstance(merged_config, dict) and key in merged_config:
             out[key] = merged_config[key]
     return out

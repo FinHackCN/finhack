@@ -19,6 +19,8 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from conftest import TimeProxy, patch_tushare_collector_no_sleep
+
 D1, D2 = '20260304', '20260305'            # 事故里的两个交易日：D1 缺、D2 是库里最新的一天
 ROWS = [('000001.SH', '{d}', 3000.0), ('000300.SH', '{d}', 3900.0), ('399001.SZ', '{d}', 11000.0)]
 RATE_LIMIT = '抱歉，您每分钟最多访问该接口800次'
@@ -98,9 +100,8 @@ def project(tmp_path, monkeypatch):
     from finhack.library.db_adpter.adapter_factory import DbAdapterFactory
     from finhack.library import alert as alert_mod
     monkeypatch.setattr(ap.tsAStockPrice, 'CHECKPOINT_DIR', str(ck))
-    monkeypatch.setattr(time, 'sleep', lambda s: None)                 # astockprice / tushare_collector 直接用 time.sleep
     from finhack.collector.tushare import helper
-    monkeypatch.setattr(helper.time, 'sleep', lambda s: None)          # helper.py 里是 import time → 同一个模块对象
+    patch_tushare_collector_no_sleep(monkeypatch)                      # 只换采集器各模块手里的 time，不动全局 time.sleep
     monkeypatch.setattr(alert_mod.alert, 'send', lambda *x, **k: None)
     # 适配器有两处缓存，不清就会拿到上一个用例的库文件
     DbAdapterFactory._adapters.clear()
@@ -242,7 +243,7 @@ class TestSingleDateMode:
     def test_rate_limit_is_retried_a_bounded_number_of_times(self, project, monkeypatch, mod, cls, fn, table):
         from finhack.collector.tushare import helper
         sleeps = []
-        monkeypatch.setattr(helper.time, 'sleep', sleeps.append)
+        monkeypatch.setattr(helper, 'time', TimeProxy(sleep=sleeps.append))
         _create(project, table, _rows(D2))
         pro = FakePro({fn: {D1: _rows(D1)}}, errors={fn: [Exception(RATE_LIMIT), Exception(RATE_LIMIT)]})
         assert _method(mod, cls, fn)(pro, 'tushare', target_date=D1) is True

@@ -7,6 +7,7 @@ runtime.constant so the full import chain works.
 import os
 import sys
 import types
+import time
 import pytest
 import pandas as pd
 from datetime import datetime
@@ -39,6 +40,45 @@ if 'runtime.constant' not in sys.modules:
                   'CHECKPOINT_DIR', 'STRATEGIES_DIR']:
         setattr(_rt, _attr, '/tmp/dummy')
     sys.modules['runtime.constant'] = _rt
+
+
+class TimeProxy:
+    """time 模块的替身：只有 sleep 被替换（空操作 / 转发给给定函数），其余属性原样转发；每次 sleep 记进 calls。
+
+    给「重试不等待 / 记录每次等待秒数」的用例用。不要 monkeypatch 全局的 time.sleep（`monkeypatch.setattr(time, 'sleep', …)`，
+    或 setattr(某模块.time, 'sleep', …)——那是同一个模块对象）：同进程里别的后台线程靠 time.sleep 计时，全局打桩期间
+    它们全部变成死循环抢 CPU。全面测试第三轮（2026-12-21）实测：整份测试跑到采集器用例时，80 多条 DataInterface
+    缓存清理线程一起空转，用例慢到像卡死。用法：monkeypatch.setattr(被测模块, 'time', TimeProxy())。
+    """
+
+    def __init__(self, sleep=None):
+        self._sleep = sleep
+        self.calls = []
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def sleep(self, seconds):
+        self.calls.append(seconds)
+        if self._sleep is not None:
+            self._sleep(seconds)
+
+
+def patch_tushare_collector_no_sleep(monkeypatch):
+    """采集器路径上的「不等待」：tushare 采集器所有自己 import time 的子模块，加重试等待会经过的库模块
+    （DB.delete_strictly / monitor 的重试包装），手里的 time 引用都换成 TimeProxy。
+    不碰 finhack/library/thread.py：它的 sleep 在后台监控线程里，换成不等待的替身反而会让那条线程空转。"""
+    import importlib
+    names = [f'finhack.collector.tushare.{n}' for n in (
+        'tushare_collector', 'helper', 'astockprice', 'astockindex', 'astockbasic', 'astockother',
+        'astockfinance', 'astockfinance_vip', 'cb', 'fund')]
+    names += ['finhack.library.db', 'finhack.library.monitor']
+    for full in names:
+        try:
+            mod = importlib.import_module(full)
+        except Exception:                      # 可选依赖缺失的子模块：没导入就不会跑，不用管
+            continue
+        monkeypatch.setattr(mod, 'time', TimeProxy())
 
 
 def _make_context(market='cn_stock', freq='1d', cash=1000000.0):
