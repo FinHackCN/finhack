@@ -114,7 +114,10 @@ class DefaultCheck:
     # （生产库近 3 年实测最大间隔：income 50 / balancesheet 43 / cashflow 81 / forecast 76 / express 75 / audit 67 天），
     # 月频 / 季频表同理——12-20 的体检报告 26 条告警里 18 条是这类，健康分被压到 22，真出事时看不出来。
     # 口径：KEY_TABLES 里可写 'max_lag_days'（优先）；没写的查下表；astock_finance_* 默认 120；名字带 monthly 的默认 45；
-    # 其余 3 天（日频表，不变）。None = 不判滞后（已停采的表：那不是「滞后」，不该每天告警）。
+    # 名字带 weekly 的默认 21；其余 3 天（日频表，不变）。None = 不判滞后（已停采的表：那不是「滞后」，不该每天告警）。
+    # 阈值取自生产库近 3 年相邻日期的最大间隔（见上），再用同一份生产数据实跑复核：改前 22 条告警、健康分 34；
+    # 第一次只改财务 / 月频表后剩 8 条，其中周频表（index_weekly 间隔 7~13、price_weekly 9~15）与 cb_call（不定期公告，10~39）
+    # 仍是同一类误报——补上这两类。
     TABLE_MAX_LAG_DAYS = {
         'astock_finance_mainbz': 240,                    # 按报告期 end_date，半年一报：期末到入库最长约 184 天（实测间隔 92）
         'astock_index_weight': 45,                       # 月频
@@ -123,11 +126,13 @@ class DefaultCheck:
         'astock_market_top10_holders': 120,              # 季频
         'astock_stk_rewards': 120,                       # 不定期公告（实测间隔 35）
         'fund_portfolio': 120,                           # 季频（实测间隔 46）
+        'cb_call': 45,                                   # 可转债转股价修正，事件驱动不定期（实测间隔 10~39）
         'hk_daily': None,                                # 已停采（tushare hk_daily 单日配额追不上，港股走 finhack-dc）；库里只剩 2000 年前后的旧行
     }
     DEFAULT_MAX_LAG_DAYS = 3
     FINANCE_MAX_LAG_DAYS = 120
     MONTHLY_MAX_LAG_DAYS = 45
+    WEEKLY_MAX_LAG_DAYS = 21
 
     def _table_max_lag_days(self, table_name):
         """该表的「数据滞后」阈值（天）；None = 不判。【fulltest-m3 B12，用户裁决 2026-12-24】"""
@@ -141,6 +146,8 @@ class DefaultCheck:
             return self.FINANCE_MAX_LAG_DAYS
         if 'monthly' in table_name:
             return self.MONTHLY_MAX_LAG_DAYS
+        if 'weekly' in table_name:
+            return self.WEEKLY_MAX_LAG_DAYS
         return self.DEFAULT_MAX_LAG_DAYS
 
     # 关键数据表配置

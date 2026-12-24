@@ -117,6 +117,11 @@ class TestB12PerTableLagThreshold:
         ('hk_daily', 9847, 0),                       # 已停采的表：不判滞后
         ('astock_daily', 3, 0),                      # 日频表：3 天不变
         ('astock_daily', 4, 1),
+        ('astock_index_weekly', 13, 0),              # 周频：生产实测间隔 7~13 天
+        ('astock_price_weekly', 15, 0),
+        ('astock_index_weekly', 22, 1),
+        ('cb_call', 39, 0),                          # 可转债转股价修正：事件驱动不定期（实测间隔 10~39）
+        ('cb_call', 46, 1),
     ])
     def test_lag_anomaly_follows_table_threshold(self, tmp_path, monkeypatch, table, lag, expect):
         DC, base, kline = _mk(tmp_path, monkeypatch)
