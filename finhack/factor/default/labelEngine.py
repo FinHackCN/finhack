@@ -355,6 +355,12 @@ def _compute(spec, df, params):
         tree = ast.parse(formula)   # 语法检查（缺括号等在求值前给出可读错误）
     except SyntaxError as e:
         raise LabelSpecError(f"label[{name}] formula 语法错误 [{formula}]: {e}") from e
+    # 【全面测试第二轮 2026-12-20；2026-12-25 收尾并入】属性访问一律拒绝（与因子域 _preflight_formula 同口径）：eval 的空内建
+    # 挡不住 `rank.__globals__['__builtins__']['print'](…)` 这类属性链（修前实测这条公式在沙箱里真的执行了 print）——
+    # label 规格来自项目内 factorlist/labellist/*.json，能写这个文件的人等于能在 server 进程里执行任意代码。DSL 只用算子与 $字段。
+    _attrs = sorted({n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)})[:8]
+    if _attrs:
+        raise LabelSpecError(f"label[{name}] formula 不允许属性访问（.{_attrs[0]} 等），只支持算子与 $字段")
     try:
         res = eval(formula, {'__builtins__': {}}, ns)
     except Exception as e:
