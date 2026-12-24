@@ -281,19 +281,47 @@ def compare_runs(model_ids=None, limit=20, order_by='created_at'):
         return []
 
 
+def _conn_is_temp(conn=_CONN):
+    """【全面测试 O1 2026-12-20】连接名指向的是不是临时库：type=sqlite 且 path/db 在 /tmp 下。
+    DB 门面读的是 Config.get_config('db', <连接名>)（与 DbAdapterFactory.get_adapter 同源），这里用同一口径判断，
+    供 _selftest / 测试夹具做硬闸：连到的不是临时库直接抛错，绝不带着生产连接串做建表/写入/删除。"""
+    try:
+        from finhack.library.config import Config
+        cfg = Config.get_config('db', conn) or {}
+    except Exception as ex:                      # 读不到配置按「不是临时库」处理（fail-closed）
+        cfg = {}
+    if not isinstance(cfg, dict) or str(cfg.get('type', '')).lower() != 'sqlite':
+        return False, cfg
+    target = str(cfg.get('path') or cfg.get('db') or '')
+    return target.startswith(('/tmp/', '/private/tmp/')), cfg
+
+
+def _assert_temp_db(conn=_CONN):
+    """O1 硬闸：只允许对临时库做自检。生产 db.conf 的 [finhack] 是 MySQL 时直接抛 RuntimeError。"""
+    ok, cfg = _conn_is_temp(conn)
+    if not ok:
+        raise RuntimeError(
+            f"recorder 自检拒绝运行：连接名 {conn!r} 指向非临时库（type={cfg.get('type')} host={cfg.get('host')} "
+            f"db={cfg.get('db')} path={cfg.get('path')}）；自检会对该库建表/写入/删除，只允许 sqlite 临时库"
+            f"（db.conf [{conn}] type=sqlite 且 path 在 /tmp 下）")
+
+
 def _selftest():
-    """自检（只读库+DDL 幂等+run 生命周期；不写入 auto_train 真实行）。"""
+    """自检（只读库+DDL 幂等+run 生命周期；不写入 auto_train 真实行）。
+    【全面测试 O1 2026-12-20】先过硬闸：只对临时库跑；自检用的 model_id 改为 32 位 hex（F2 白名单生效后
+    原来的 'selftest0'/'winmodel0' 会在 finish_run/record_window 处被拒）。"""
+    _assert_temp_db()
     r = ensure_tables()
     assert isinstance(r['altered'], list)
     run_id = new_run(run_type='selftest', market='cn_stock',
                      config={'a': 1, 's': 'x'}, status='running')
     assert len(run_id) >= 12
-    finish_run(run_id, model_id='selftest0', status='ok', metrics={'ic': 0.01})
+    finish_run(run_id, model_id='a' * 32, status='ok', metrics={'ic': 0.01})
     row = get_run(run_id)
     assert row is not None and row['status'] == 'ok', row
     assert json.loads(row['metrics_json'])['ic'] == 0.01
     record_window(run_id, 0, '20200101', '20221231', '20230101', '20230201',
-                  '20230201', '20230501', 'winmodel0', valid_ic=0.02, n_pred=1200)
+                  '20230201', '20230501', '0' * 32, valid_ic=0.02, n_pred=1200)
     wins = DB.select_to_df(f"SELECT * FROM train_windows WHERE run_id='{run_id}'", _CONN)
     assert wins is not None and len(wins) == 1
     # 清理自检行（保持库干净）

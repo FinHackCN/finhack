@@ -194,11 +194,53 @@ def test_pred_daily_bad_today_raises(db_guard, monkeypatch, tmp_path):
 # ------------------------------------------------------------------ D1 测试隔离硬闸（静态检查 worktree 副本）
 
 def test_m5_units_recorder_test_has_temp_db_gate():
-    p = os.path.join(ROOT, 'test_m5', 'test_m5_units.py')
-    if not os.path.exists(p):                  # test_m5/ 是仓外测试的副本，只在测试班 worktree 里存在
-        pytest.skip('test_m5 副本不在仓内（仓外 /mnt/ssd2/finhack-dev/test/m5 的硬闸见 OUT/patch/test_m5_units_isolation.patch）')
+    # 仓外真身优先（2026-12-20 用户裁决：硬闸 patch 已应用到 /mnt/ssd2/finhack-dev/test/m5/test_m5_units.py），
+    # 没有再看测试班 worktree 里的副本；都没有就跳过。
+    real = '/mnt/ssd2/finhack-dev/test/m5/test_m5_units.py'
+    p = real if os.path.exists(real) else os.path.join(ROOT, 'test_m5', 'test_m5_units.py')
+    if not os.path.exists(p):
+        pytest.skip('test_m5_units.py 不在本机（仓外测试），跳过静态检查')
     src = open(p, encoding='utf-8').read()
-    i_gate = src.find('    _assert_temp_db()')          # 调用点（缩进 4 格），不是 def 行
+    i_gate = src.find('_assert_temp_db()')             # 第一处是 def 行也无妨：调用点必须早于 ensure_tables
+    i_call = src.find('    _assert_temp_db()')
     i_ensure = src.find('recorder.ensure_tables()')
-    assert i_gate != -1 and i_ensure != -1 and i_gate < i_ensure, 'test_recorder 必须先过硬闸再 ensure_tables'
+    assert i_call != -1 and i_ensure != -1 and i_call < i_ensure, 'test_recorder 必须先过硬闸再 ensure_tables'
     assert 'test_recorder 拒绝运行' in src and 'raise RuntimeError' in src
+    assert "'wm0'" not in src, '窗口模型 id 须为 32 hex（recorder.record_window 现在过白名单）'
+
+
+# ------------------------------------------------------------------ O1 recorder._selftest 硬闸（2026-12-20 用户裁决）
+
+def test_selftest_refuses_non_temp_db_before_any_db_call(db_guard, monkeypatch):
+    """生产 db.conf 的 [finhack] 是 MySQL：_selftest 必须在建表之前就拒绝（原来直接对生产库 DDL + INSERT + DELETE）。"""
+    from finhack.trainer import recorder
+    monkeypatch.setattr(recorder, '_conn_is_temp', lambda conn=recorder._CONN: (False, {'type': 'mysql', 'host': 'x', 'db': 'finhack'}))
+    with pytest.raises(RuntimeError) as ei:
+        recorder._selftest()
+    assert '拒绝运行' in str(ei.value) and 'host=x' in str(ei.value)
+    assert db_guard == [], db_guard                    # 一条 SQL 都没发
+
+
+def test_selftest_proceeds_on_temp_sqlite(db_guard, monkeypatch):
+    from finhack.trainer import recorder
+    monkeypatch.setattr(recorder, '_conn_is_temp', lambda conn=recorder._CONN: (True, {'type': 'sqlite', 'path': '/tmp/x.sqlite'}))
+    with pytest.raises((GuardedDB, AssertionError)):   # 过闸后照旧走到 ensure_tables/INSERT（guard 拦下、recorder 按设计降级），
+        recorder._selftest()                           # 最后在 get_run 断言处失败——关键是不得抛 RuntimeError（硬闸）
+    assert db_guard, '过闸后应尝试访问库'
+
+
+def test_conn_is_temp_reads_real_config_fail_closed():
+    from finhack.trainer import recorder
+    ok, cfg = recorder._conn_is_temp()                 # 本机生产配置：mysql → False
+    assert ok is False and isinstance(cfg, dict)
+    ok2, _ = recorder._conn_is_temp('__no_such_conn__')
+    assert ok2 is False                                # 读不到配置按「不是临时库」处理
+
+
+def test_selftest_ids_pass_whitelist():
+    import inspect
+    from finhack.trainer import recorder
+    src = inspect.getsource(recorder._selftest)
+    # 只看调用点，不看 docstring（docstring 里提到了旧 id）
+    assert "model_id='selftest0'" not in src and "'winmodel0', valid_ic" not in src
+    assert "model_id='a' * 32" in src and "'0' * 32, valid_ic" in src

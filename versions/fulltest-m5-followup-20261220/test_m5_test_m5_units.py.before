@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+"""M5 ML 工作包单元测试（纯逻辑，不依赖真实因子数据/不写生产库——recorder 用后即删）。
+
+运行：/root/anaconda3/envs/finhack-dev/bin/python test_m5_units.py
+"""
+import os
+import sys
+
+PKG = '/mnt/ssd2/finhack-dev/finhack'
+PROJ_CACHE = '/mnt/ssd2/finhack-dev/demo_project/data/cache'
+sys.path.insert(0, PKG)
+sys.path.insert(0, PROJ_CACHE)
+
+import numpy as np
+import pandas as pd
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, detail=''):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f'  ✓ {name}')
+    else:
+        FAIL += 1
+        print(f'  ✗ {name}  {detail}')
+
+
+def test_labels():
+    print('[1] labels 注册表')
+    from finhack.trainer.labels import list_labels, get_label_fn
+    labs = {x['name'] for x in list_labels()}
+    check('内置 abs/mv 在册', {'abs', 'mv'} <= labs, labs)
+    check('扩展标签在册', {'rank_ret', 'excess_ret'} <= labs, labs)
+    # 数值等价：abs 标签与原实现逐字一致
+    rng = np.random.default_rng(7)
+    n = 60
+    df = pd.DataFrame({
+        'time': pd.Timestamp('2024-01-01') + pd.to_timedelta(np.repeat(np.arange(n // 2), 2), unit='D'),
+        'code': ['A', 'B'] * (n // 2),
+        'open': 10 + rng.normal(0, .1, n),
+        'high': 11 + rng.normal(0, .1, n),
+        'low': 9 + rng.normal(0, .1, n),
+        'close': 10.5 + rng.normal(0, .2, n),
+    })
+    lab = get_label_fn('abs')(df, 3, 'cn_stock', '1d')
+    manual = df.groupby('code', group_keys=False).apply(lambda x: x['close'].shift(-3) / x['open'].shift(-1))
+    # DSL/注册表两路径的返回行序可能不同（DSL 回写 df 序，注册表 apply 按 code 重排）——
+    # sort_index 统一序后逐点比较（锚定数值等价，不锚定行序）
+    check('abs 标签与旧实现逐点一致',
+          np.allclose(lab.dropna().sort_index().values, manual.dropna().sort_index().values,
+                      equal_nan=True))
+    try:
+        get_label_fn('nope')
+        check('未知名报错', False)
+    except ValueError as e:
+        check('未知名报错并列出可用标签', ('可用标签' in str(e)) or ('可用:' in str(e)))
+
+
+def test_processors():
+    print('[2] processors 防泄漏语义')
+    from finhack.trainer.processors import run_processors, list_processors
+    rng = np.random.default_rng(3)
+    rows = []
+    for d in range(40):
+        for c in range(8):
+            rows.append({'time': pd.Timestamp('2024-01-01') + pd.Timedelta(days=d),
+                         'code': f'S{c}', 'f': 100 + c + rng.normal(0, 4)})
+    df = pd.DataFrame(rows)
+    # ① 截面型：同日改动不影响异日
+    d2 = df.copy()
+    d2.loc[d2['time'] == d2['time'].max(), 'f'] *= 100
+    a = run_processors(df.copy(), ['f'], ['cs_zscore'])
+    b = run_processors(d2, ['f'], ['cs_zscore'])
+    hist = df['time'] < df['time'].max()
+    check('cs_zscore 无未来引用（末日改动不影响历史）',
+          np.allclose(a.loc[hist, 'f'], b.loc[hist, 'f'], equal_nan=True))
+    # ② ts_zscore expanding：行 i 只用 ≤i 数据
+    a2 = run_processors(df.copy(), ['f'], ['ts_zscore'])
+    d3 = df.copy()
+    d3.loc[d3.index[-1], 'f'] = 1e5
+    b2 = run_processors(d3, ['f'], ['ts_zscore'])
+    check('ts_zscore expanding 前向（尾行改动不影响前面）',
+          np.allclose(a2['f'].iloc[:-1], b2['f'].iloc[:-1], equal_nan=True))
+    check('ts_zscore min_periods 生效（首段 NaN）', a2['f'].iloc[:59].isna().sum() > 0)
+    # ③ cs_mad 截断
+    d4 = df.copy()
+    d4.loc[5, 'f'] = 1e6
+    r4 = run_processors(d4, ['f'], ['cs_mad'])
+    check('cs_mad 极值被截断', r4.loc[5, 'f'] < 1e5, r4.loc[5, 'f'])
+    check('processor 清单齐', {x['name'] for x in list_processors()} ==
+          {'cs_mad', 'cs_zscore', 'cs_ranknorm', 'ts_zscore'})
+
+
+def test_rolling_windows():
+    print('[3] rolling 窗口生成 + embargo')
+    from finhack.trainer.rolling import gen_windows, _drop_tail_days_seg
+    days = [f'2024{d:04d}' for d in range(1, 301)]
+    ws = gen_windows(days, 100, 20, 60)
+    # i=0,60,120 三窗（i=180 需 301 天越界）；衔接断言隐含覆盖全部相邻窗
+    check('窗口数 3（i=0,60,120）', len(ws) == 3, [w[0] for w in ws])
+    check('首窗 test 起点 = day120', ws[0][4] == days[120])
+    check('末窗不越界', ws[-1][5] == days[-1] or ws[-1][5] <= days[-1])
+    # 衔接：窗 i test_end+1 == 窗 i+1 test_start（step 推进无缝）
+    for i in range(len(ws) - 1):
+        te_next_idx = days.index(ws[i + 1][4])
+        te_cur_idx = days.index(ws[i][5])
+        check(f'窗 {i}→{i+1} test 衔接', te_next_idx == te_cur_idx + 1,
+              (ws[i][5], ws[i + 1][4]))
+    seg = pd.DataFrame({'time_str': days[:30], 'v': range(30)})
+    out = _drop_tail_days_seg(seg, 7)
+    check('embargo 丢尾部 7 交易日', len(out) == 23 and out['time_str'].max() < days[23])
+
+
+def test_recorder():
+    print('[4] recorder DDL 幂等 + run 生命周期')
+    from finhack.trainer import recorder
+    r1 = recorder.ensure_tables()
+    r2 = recorder.ensure_tables()  # 第二次应零 DDL
+    check('ensure_tables 幂等', r2['altered'] == [], r2)
+    rid = recorder.new_run(run_type='unittest', config={'x': 1})
+    recorder.finish_run(rid, status='ok', metrics={'ic': 0.02})
+    row = recorder.get_run(rid)
+    check('run 可查', row is not None and row['status'] == 'ok')
+    check('metrics_json 往返', __import__('json').loads(row['metrics_json'])['ic'] == 0.02)
+    recorder.record_window(rid, 0, '20200101', '20211231', '20220101', '20220201',
+                           '20220201', '20220301', 'wm0', valid_ic=0.03, n_pred=500)
+    from finhack.library.db import DB
+    w = DB.select_to_df(f"SELECT * FROM train_windows WHERE run_id='{rid}'", 'finhack')
+    check('窗口记录写入', w is not None and len(w) == 1)
+    DB.exec(f"DELETE FROM train_windows WHERE run_id='{rid}'", 'finhack')
+    DB.exec(f"DELETE FROM train_runs WHERE run_id='{rid}'", 'finhack')
+    check('auto_train 新列在位', 'daily_pred' in recorder._cols('auto_train'))
+
+
+def test_evaluate_internal():
+    print('[5] evaluate 内部函数')
+    from finhack.trainer.evaluate import _daily_cs
+    days = pd.date_range('2024-01-01', periods=8, freq='D')
+    codes = [f'C{i:03d}' for i in range(30)]
+    df = pd.DataFrame([{'time': t, 'code': c, 'p': i, 'r': i}
+                       for t in days for i, c in enumerate(codes)])
+    ic = _daily_cs(df, 'p', 'r', 'rank')
+    check('完美预测 rank IC=1', (ic > 0.999).all(), ic.mean())
+    df2 = df.copy()
+    df2['p'] = -df2['p']
+    ic2 = _daily_cs(df2, 'p', 'r', 'rank')
+    check('反向预测 rank IC=-1', (ic2 < -0.999).all())
+
+
+def test_search_space():
+    print('[6] search space 采样')
+    from finhack.trainer.search import _sample, DEFAULT_SPACE
+    import types
+
+    class FakeTrial:
+        def suggest_int(self, k, lo, hi):
+            return lo
+        def suggest_float(self, k, lo, hi, log=False):
+            return lo
+        def suggest_categorical(self, k, ch):
+            return ch[0]
+    p = _sample(FakeTrial(), DEFAULT_SPACE)
+    check('全部键采样', set(DEFAULT_SPACE) <= set(p), p)
+
+
+if __name__ == '__main__':
+    for fn in (test_labels, test_processors, test_rolling_windows,
+               test_recorder, test_evaluate_internal, test_search_space):
+        fn()
+    print(f'\n===== {PASS} passed, {FAIL} failed =====')
+    sys.exit(1 if FAIL else 0)
