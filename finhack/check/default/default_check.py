@@ -382,7 +382,10 @@ class DefaultCheck:
         self._print_summary()
 
         # 保存报告
-        self._save_reports()
+        # 【M3-15 2026-12-24】写不出报告必须让调用方知道：12-21 合入的机械转义让 HTML 生成抛 KeyError，
+        # 原来这里只打印一句警告、退出码 0——生产上 check_report 从那天起一直停在 12-20 的那份，没人发现。
+        if not self._save_reports():
+            raise UserFacingError("体检报告没能写出来（原因见上方「保存报告失败」的报错）；磁盘上的仍是上一份报告")
 
         print("\n" + "="*100)
         print("  检查完成!")
@@ -2420,9 +2423,15 @@ class DefaultCheck:
             print(f"    JSON:     {json_file}")
             print(f"    Markdown: {md_file}")
             print(f"    HTML:     {html_file}")
+            return True
 
         except Exception as e:
-            print(f"\n  [警告] 保存报告失败: {e}")
+            # 【M3-15 2026-12-24】返回 False 让 _run 报错退出；这里只负责不丢上一份报告。原来只打印一句警告，
+            # 三份报告一份没写出来、退出码仍是 0——dashboard 的刷新任务显示成功，报告却一直停在上一份。
+            print(f"\n  [警告] 保存报告失败: {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
 
     def _generate_markdown_report(self) -> str:
         """生成Markdown报告"""
@@ -3353,7 +3362,15 @@ class DefaultCheck:
                     css_class = 'year-complete' if count > 0 else 'year-empty'
                     html += f"<div class='year-cell {css_class}' title='{self._e(year)}: {count} 个文件'>{self._e(year)}</div>"
 
-                html += """
+                # 【2026-12-24 M3-15】这段原来是非 f 字符串 + .format(health=…, pct=…, msg=…)；第二轮做「动态插值统一转义」时
+                # 机械地把 {health} / {msg} 换成了 {self._e(health)} / {self._e(msg)}——在 .format 模板里这会被当成
+                # 名为 self 的占位符 → KeyError: 'self'，整份 HTML 生成失败，_save_reports 三份报告一份都写不出来
+                # （退出码仍是 0）。生产实证：12-21 合入后 finhack check 再没存下过报告，dashboard 看到的一直是 12-20 的那份。
+                # 只要有任何一个市场的时间序列目录，就会走到这里。改成 f-string，转义照旧。
+                health = date_info.get('health', 'good')
+                pct = date_info.get('health_pct', 100)
+                msg = date_info.get('health_msg', '')
+                html += f"""
                             </div>
                             <div style="margin-top:8px;">
                                 <strong>健康度:</strong>
@@ -3363,7 +3380,7 @@ class DefaultCheck:
                         </div>
                     </div>
                 </div>
-""".format(health=date_info.get('health', 'good'), pct=date_info.get('health_pct', 100), msg=date_info.get('health_msg', ''))
+"""
 
         # Code-based CSV (如果有)
         html += "<div style='padding:15px 0 8px;font-weight:600;color:#4caf50;'>📊 代码序列 (Code-Based)</div>"
