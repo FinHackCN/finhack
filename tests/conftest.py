@@ -65,20 +65,24 @@ class TimeProxy:
 
 
 def patch_tushare_collector_no_sleep(monkeypatch):
-    """采集器路径上的「不等待」：tushare 采集器所有自己 import time 的子模块，加重试等待会经过的库模块
+    """采集器路径上的「不等待」：tushare 采集器包里每个自己 import time 的子模块，加重试等待会经过的库模块
     （DB.delete_strictly / monitor 的重试包装），手里的 time 引用都换成 TimeProxy。
+    子模块按包里实际有的扫，不写死清单（2026-12-24 合并时发现原来写死的 10 个漏了 hstock / ustock / fx 等 7 个——
+    用例一旦走到它们就会真等重试）；函数体内 import time 的换不到，那种只能改被测代码。
     不碰 finhack/library/thread.py：它的 sleep 在后台监控线程里，换成不等待的替身反而会让那条线程空转。"""
     import importlib
-    names = [f'finhack.collector.tushare.{n}' for n in (
-        'tushare_collector', 'helper', 'astockprice', 'astockindex', 'astockbasic', 'astockother',
-        'astockfinance', 'astockfinance_vip', 'cb', 'fund')]
+    import pkgutil
+    import finhack.collector.tushare as collector_pkg
+    names = [collector_pkg.__name__]
+    names += [f'{collector_pkg.__name__}.{m.name}' for m in pkgutil.iter_modules(collector_pkg.__path__)]
     names += ['finhack.library.db', 'finhack.library.monitor']
     for full in names:
         try:
             mod = importlib.import_module(full)
         except Exception:                      # 可选依赖缺失的子模块：没导入就不会跑，不用管
             continue
-        monkeypatch.setattr(mod, 'time', TimeProxy())
+        if getattr(mod, 'time', None) is time:      # 只换「模块自己 import time」拿到的那份引用
+            monkeypatch.setattr(mod, 'time', TimeProxy())
 
 
 def _make_context(market='cn_stock', freq='1d', cash=1000000.0):

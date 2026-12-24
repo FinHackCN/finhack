@@ -66,6 +66,31 @@ def test_time_proxy_only_replaces_sleep():
     assert time.sleep is real_sleep
 
 
+def test_collector_no_sleep_reaches_every_submodule_that_imports_time(monkeypatch):
+    """patch_tushare_collector_no_sleep 换掉的是采集器包里「每一个」自己 import time 的子模块（清单按包实际内容扫）。
+
+    【2026-12-24 合并时补】原来写死的 10 个漏了 hstock / ustock / fx 等 7 个：用例一旦走到它们就会真等重试（只慢不红）。
+    """
+    import importlib
+    import pkgutil
+    from conftest import patch_tushare_collector_no_sleep
+    import finhack.collector.tushare as pkg
+    import finhack.library.db as db_mod
+    import finhack.library.monitor as mon
+    real_sleep = time.sleep
+    patch_tushare_collector_no_sleep(monkeypatch)
+    mods = [db_mod, mon]
+    for m in pkgutil.iter_modules(pkg.__path__):
+        try:
+            mods.append(importlib.import_module(f'{pkg.__name__}.{m.name}'))
+        except Exception:                       # 可选依赖缺失的子模块：夹具同样跳过
+            continue
+    holders = [m for m in mods if 'time' in vars(m)]
+    missed = [m.__name__ for m in holders if not isinstance(vars(m)['time'], TimeProxy)]
+    assert len(holders) >= 10 and missed == [], missed       # 一个都没扫到也算红
+    assert time.sleep is real_sleep                          # 全局 time.sleep 没动
+
+
 def test_global_time_sleep_is_intact_right_now():
     """整份测试跑到这里时，全局 time.sleep 必须还是原函数（别的夹具打桩过了头就会在这里露馅）。"""
     assert time.sleep.__module__ == 'time'               # 被换成 lambda 时 __module__ 会是那个测试模块
