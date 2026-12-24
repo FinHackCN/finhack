@@ -18,7 +18,7 @@ import threading
 import psutil
 import talib
 
-from finhack.library.data import get_data_interface
+from finhack.library.data import get_data_interface, drop_bad_price_rows
 from finhack.library.parquet_filter import KlinePushdownError, build_kline_filter
 from finhack.library.user_error import UserFacingError
 
@@ -561,7 +561,7 @@ class DataCenter:
                     table, _pushed = self._read_year_parquet(
                         parquet_file, required_columns, start_date, end_date,
                         None if market == 'cn_future' else universe, inclusive_end=True)
-                    df = table.to_pandas()
+                    df = drop_bad_price_rows(table.to_pandas())     # 【M3-15】预加载也不把坏行（价 ≤ 0 / 空）装进内存
 
                     logger.debug(f"[预加载] Parquet文件大小: {len(df):,}行")
 
@@ -1137,7 +1137,7 @@ class DataCenter:
                 columns=['time', 'code'] + ['open', 'high', 'low', 'close', 'volume', 'amount'],
                 use_threads=False
             )
-            df = table.to_pandas()
+            df = drop_bad_price_rows(table.to_pandas())             # 【M3-15】预加载也不把坏行（价 ≤ 0 / 空）装进内存
 
             logger.debug(f"[预加载] {year}年日线原始数据: {len(df):,}行")
 
@@ -1268,7 +1268,7 @@ class DataCenter:
 
             try:
                 # 读取CSV（无表头）
-                stock_df = pd.read_csv(csv_file, header=None, names=csv_columns)
+                stock_df = drop_bad_price_rows(pd.read_csv(csv_file, header=None, names=csv_columns))   # 【M3-15】
 
                 # 转换时间列
                 stock_df['time'] = pd.to_datetime(stock_df['time'])
@@ -1473,7 +1473,7 @@ class DataCenter:
             if pushed:
                 print(f"[预加载] 过滤下推: {start_date:%Y-%m-%d}~{end_date:%Y-%m-%d} "
                       f"universe {len(universe) if universe else '全市场'} → {table.num_rows:,}行", flush=True)
-            df = table.to_pandas()
+            df = drop_bad_price_rows(table.to_pandas())                 # 【M3-15】预加载也不把坏行（价 ≤ 0 / 空）装进内存
             logger.debug(f"[预加载] {year}年Parquet原始数据: {len(df):,}行")
 
             # 在DataFrame层面进行时间和代码过滤（更可靠）

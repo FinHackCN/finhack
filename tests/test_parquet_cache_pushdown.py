@@ -34,7 +34,7 @@ def _write_year(root, market, year, bars=BARS, codes=CODES, tz='+08:00', freq='1
     import pyarrow.parquet as pq
     n = len(bars) * len(codes)
     df = pd.DataFrame({'time': [pd.Timestamp(t) for t in bars for _ in codes] * 1, 'code': [c for _ in bars for c in codes]})
-    df = df[['time', 'code']].assign(**{c: [float(i) for i in range(n)] for c in COLS})
+    df = df[['time', 'code']].assign(**{c: [float(i + 1) for i in range(n)] for c in COLS})   # 从 1 起：第 0 行的 0 价会被读取层当坏行丢掉（M3-15）
     df['time'] = pd.to_datetime(df['time']).dt.tz_localize(tz) if tz else pd.to_datetime(df['time'])
     path = os.path.join(root, 'kline', 'codebased', market, freq, f'{year}.parquet')
     os.makedirs(os.path.dirname(path), exist_ok=True)

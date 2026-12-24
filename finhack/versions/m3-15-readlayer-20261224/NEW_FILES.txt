@@ -1,0 +1,3 @@
+tests/test_kline_read_bad_rows.py
+finhack/versions/m3-15-readlayer-20261224/ (本目录)
+回滚：cp finhack/versions/m3-15-readlayer-20261224/data.py.before finhack/library/data.py && cp finhack/versions/m3-15-readlayer-20261224/data_center.py.before finhack/trader/backtest/core/data_center.py

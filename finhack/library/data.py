@@ -267,6 +267,34 @@ def kline_corrupt_message(entries) -> str:
                  "或 skip（静默跳过），也可用环境变量 FINHACK_KLINE_CORRUPT_POLICY 临时指定。")
     return '\n'.join(lines)
 
+
+# 【M3-15 2026-12-24】读取层兜底：开/高/低/收任一为空或 ≤ 0 的行不交给调用方。
+# 口径与四处写入端清洗相同（collector save 导 CSV、build_codebased_parquet、kline cache 两处、finhack-dc time2code）。
+# 为什么读取层还要兜：① 存量层（1m 整年 parquet 303 万行、按代码 1m CSV 2,297 万行）在写入端修好之前已经在盘上；
+# ② 每晚由别的进程重建的层（time2code 19:40、parquet_1m 21:30）在它们的修复生效前还会写进新的坏行；
+# ③ 第三方 / 用户自备的 CSV、parquet 不经过本项目的写入端。用户裁决（2026-12-24）：写入时过滤 + 读取层兜底，两处都做。
+# 只过滤、不改值；四个价格列不全（调用方只要了 volume 之类）就不判；没有坏行时原对象原样返回（不多拷贝一份）。
+_PRICE_COLS = ('open', 'high', 'low', 'close')
+
+
+def drop_bad_price_rows(df):
+    """去掉开/高/低/收任一为空或 ≤ 0 的行；没有坏行或无法判定时原样返回。"""
+    if df is None or len(df) == 0:
+        return df
+    cols = [c for c in _PRICE_COLS if c in df.columns]
+    if len(cols) < 4:
+        return df
+    prices = df[cols]
+    if not all(pd.api.types.is_numeric_dtype(prices[c]) for c in cols):
+        prices = prices.apply(pd.to_numeric, errors='coerce')
+    keep = prices.notna().all(axis=1) & ~(prices <= 0).any(axis=1)
+    n_bad = int((~keep).sum())
+    if n_bad == 0:
+        return df
+    logger.debug(f"[Kline] 读取层丢弃 {n_bad}/{len(df)} 行（开/高/低/收任一为空或 ≤ 0）")
+    return df[keep]
+
+
 # 提高递归上限：pandas 的 dtype 推断(is_float_dtype 等)内部带递归，在回测引擎较深的事件
 # 调用栈下，对个别空/畸形数据查询会触发 RecursionError(maximum recursion depth exceeded)，
 # 导致 get_klines 卡死。提高到 6000 给 pandas 留足栈空间（Python 默认 1000，6000 仍安全）。
@@ -1082,6 +1110,7 @@ class DataInterface:
         for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
             df[col] = pd.to_numeric(df[col], errors='coerce')
         df = df.dropna(subset=['close'])
+        df = drop_bad_price_rows(df)        # 【M3-15】开/高/低/收任一为空或 ≤ 0 的行不交给调用方
         df['time'] = df['time'].str.strip()
         try:
             df['time'] = pd.to_datetime(df['time'], format='mixed')
@@ -1491,6 +1520,7 @@ class DataInterface:
 
             # 设置MultiIndex
             df = df.set_index(['time', 'code'])
+            df = drop_bad_price_rows(df)       # 【M3-15】存量整年 parquet 里的坏行在读取层兜底
 
             # 确保只包含请求的字段
             available_fields = [f for f in fields if f in df.columns]
@@ -1833,6 +1863,12 @@ class DataInterface:
                             _BADROWS_WARNED.add(symbol_file)
                         if _first:
                             logger.warning(f"{symbol_file} 有 {_n_bad} 行是坏的（时间解析不出 / 没有收盘价，多半是写到一半被掐断），已丢弃")
+
+                    # 【M3-15】开/高/低/收任一为空或 ≤ 0 的行不交给调用方（每晚由 time2code 重建的这一层，
+                    # 写入端修好之前还会带进新的坏行；第三方 / 自备 CSV 也不经过本项目的写入端）
+                    year_data = drop_bad_price_rows(year_data)
+                    if year_data.empty:
+                        continue
 
                     # 【期货多后缀】将code列统一为查询时的symbol，确保后续过滤能匹配
                     if market == 'cn_future' and actual_symbol != symbol:
