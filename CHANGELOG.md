@@ -19,11 +19,99 @@
 
 | 版本 | 发布日期 | 含本文件的条目（批次） | 用户向说明 |
 | --- | --- | --- | --- |
-| 未发布（`main`） | — | `fulltest-m6-r3`、`ledger-lows-20261224`、`seed-collect-followup` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
+| 未发布（`main`） | — | `wrapup-20261225`、`m3-16-concept-detail-lag`、`m3-14-15-rulings`、`fulltest-m6-r3`、`ledger-lows-20261224`、`seed-collect-followup`、`fulltest-m1-b11`、`fulltest-m5-followup`、`legacy-template-hosts`、`ml-trainer-review-fix` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
 | [`v0.1.0`](https://github.com/FinHackCN/finhack/releases/tag/v0.1.0) | 2026-12-24 | `release-0.1.0` 及其下方的全部条目（首个正式版） | [`v0.1.0.md`](.github/release-notes/v0.1.0.md) |
 
 ---
 
+## wrapup-20261225 — 2026-12-25（收尾：未并入分支与在途改动全部入库——regbeta 前视守卫与 label 沙箱逃逸守卫来自搁置五天的 m4-r2 分支；快照 `versions/wrapup-20261225/`）
+
+**改了什么:** ① `finhack/factor/default/alphaEngine.py`：regbeta / sma / smean / covariance / correlation 的窗口 <1（含 regbeta 默认的 0 = 全样本回归 = 前视）
+在求值前拒绝（FormulaEvalError，窗口必须 ≥1）。② `finhack/factor/default/labelEngine.py`：label 公式里的属性访问一律拒绝（eval 的空内建挡不住
+`rank.__globals__['__builtins__']['print'](…)` 这类属性链）。③ 在途两批入库：模板旧宿主 qmt / sim / miniqmt 下线 + BaseLoader 宿主加载失败退出码 0 → 1
+（legacy-template-hosts，12-19 做完）、recorder 自检只允许 sqlite 临时库（fulltest-m5-followup，12-21 做完）；`docs/配置参考.md` 按当前模板重新生成。
+④ CHANGELOG 补记 fulltest-m1-b11 与 ml-trainer-review-fix 两条（代码早已在 main，只差条目）与 ml-trainer-review-fix 的快照目录。
+⑤ M3-16（兄弟会话 `47af336`，停采表不判滞后）快进并入。⑥ 本条之后发 v0.1.1（见 release-0.1.1）。
+
+**为什么:** 用户 12-25「看看还有没有未完成、未合并的分支，收个尾，然后发版」。盘点本地 31 条分支：29 条已并入 main；
+`test/20261220-fulltest-m4-r2-coder` 的两个提交在 main 上按内容核对都没有——HTTP 因子路由那部分已由 D5「统一」另做（不取，避免两套并存），
+剩下两处是真缺口：regbeta 两参写法 `regbeta($close,$open)` 就是一个前视因子（前缀不变性对拍截断前后最大差 0.93）且不经任何防泄漏守卫；
+label 公式写属性链可在 server 进程里执行任意代码（修前实测 print 真的执行了）。live 工作树 52 个在途改动按回滚快照目录归到两批，
+条目早已写好只是没提交（「提交时机由用户拍板」）。
+
+**判定规则:** `tests/test_m4_r2_window_guards.py` 17 例——修前 10 红（9 个 0 / 负窗口写法与 regbeta 默认窗口；6 个合法窗口写法是守卫）；
+`tests/test_m4_r2_label_attr.py` 4 例——修前 2 红（拒绝没发生、stdout 出现 ESCAPED）；模板 4 份 label 规格（abs / excess_ret / mv / rank_ret）零属性访问；
+在途两批相关 9 个测试文件 161 passed / 5 skipped；`test_config_reference_is_generated_from_the_current_template` 修前红（模板去了 [trader-qmt]、
+配置参考没跟上）修后绿。全量数字见 release-0.1.1 条目。效果不好按回滚流程恢复（`versions/wrapup-20261225/README.md`）。
+
+## m3-16-concept-detail-lag — 2026-12-25（停采表 astock_market_concept_detail 不再被判「数据滞后」；仓外备案：merged / time2code 小价格精度、conv_1d 清洗对齐）
+
+**改了什么:**
+`finhack/check/default/default_check.py`：`TABLE_MAX_LAG_DAYS` 加 `'astock_market_concept_detail': None`——与 `hk_daily` 同一规则（已停采的表不判滞后）。
+表状态过期线 / 检查点过期判定 / 进度条本来就用同一套阈值，一并生效。
+
+**为什么:** 12-24 新口径（`m3-14-15-rulings`）下体检还剩 8 条告警，其中「`astock_market_concept_detail` 滞后 4 天」是对一张没人采的表判滞后：
+采集线程在 `finhack/collector/tushare/tushare_collector.py` 里自 2025-06-11 起（提交 `5788277e`）就是注释状态，夜链每天不采；库里只有
+2026-12-21 tushare 核查时用新写的 `dc_member` 逐板块实现一次性重建的单日快照（88,790 行、单一 `trade_date`、无索引、全仓没有下游引用）。
+「滞后天数」只会随日历每天 +1，永远好不了，属于配置造成的假信号。
+
+**判定规则:** 同一份生产数据跑 `finhack check`，`database` 类告警里不再有这张表的「数据滞后」；表状态 / 检查点按「不判滞后」显示正常。
+对赌：`tests/test_check_calendar_lag_dirs.py` +2（共 27）：滞后 4 天不告警（改前红）；豁免与「采集线程仍是注释」绑定——谁重新启用采集，
+这条会红，提醒把豁免一并删掉。全量 `pytest tests` 3060 passed / 35 skipped / 2 xfailed。
+
+**没动 / 留给用户:** 要不要把这张表重新纳入每日采集是产品决定——新实现（按板块逐个取 `dc_member`）约 576 次接口调用 / 日，单测过了，
+但没在夜链里无人值守跑过；启用时把 `tushare_collector.py` 那行注释放开、同时删掉本豁免。
+
+**仓外（不在本仓库，仅备案）:** finhack-dc `merge_kline.py` 提交 `2591462`——merged 的数值落盘：`%.3f` 会写成 0.000 / -0.000 的非零值改留
+8 位小数再去尾零，其余逐字节不变（期权 0.0001 一跳、美股涡轮、低价币原来在 merged 里就是 0.000；对赌 36 例，含一条「定宽字符串数组赋值被静默截断」
+的回归）；历史 merged 的重做与 cn_option 2024 / 2025 按代码 CSV 的重跑由 finhack-m3 任务工作区的无人值守驱动执行。
+`demo_project/scripts/convert_1m_to_1d.py`：聚合前丢掉开/高/低/收任一为空或 ≤ 0 的 1m bar（原件 `convert_1m_to_1d.py.bak-20261225`）。
+
+**回滚:** `cp finhack/versions/m3-16-concept-detail-lag-20261225/default_check.py.before finhack/check/default/default_check.py`，然后重启 dashboard。
+
+---
+## m3-14-15-rulings — 2026-12-24（用户五条裁决落地：kline cache 分批 schema / 失败信号 / 参数校验误拦；行情读取层兜底；体检三条口径 + 报告写不出来要报错；快照于 `versions/m3-14-kline-cache-schema-20261221/`、`versions/m3-15-readlayer-20261224/`、`versions/m3-15-check-calendar-lag-20261224/`）
+
+**改了什么:**
+① `finhack/kline/default/default_kline.py`、`finhack/core/loader/kline_loader.py`（M3-14）：行过滤后的批次 `reset_index(drop=True)`——丢过行的批次多带一列
+`__index_level_0__`、没丢过的不带，首批没有坏行时第二批一写入就 `Table schema does not match`，整个年份的 parquet 建不出来（finhack-dc 每晚 21:30 的
+`parquet_1m` 自 12-20 起对 cn_stock 就是这样失败的）；`cache()` 在「有源文件却没建成 parquet」时返回 3、加载器转成退出码（原来 rc=0，调度日志记成 ✅）；
+「没事可做」（年份目录不存在 / 没有 CSV / 缓存已是最新）仍返回 None、rc=0。
+② `DefaultKline._validate_args`：B11（`fulltest-m1-b11`）的参数校验把磁盘上有数据的频率也当成拼错——us_stock / hk_stock 在市场表里只登记 1d，生产上一直有
+1m 数据、finhack-dc 每晚显式 `--freq=1m` 重建，ff11468 合入后这一步退出码 4，脚本先删后建，两个市场当年 1m parquet 自 12-21 起缺失；现在磁盘上有该市场
+该频率目录就不拦，目录也没有才按市场表判定。
+③ `finhack/library/data.py`、`finhack/trader/backtest/core/data_center.py`（M3-15）：读取层兜底——开/高/低/收任一为空或 ≤ 0 的行不交给调用方，四条读取路径
+同一口径（按代码 CSV、整年 parquet 缓存、timebased 日文件、回测预加载直接读文件的 4 处）。只过滤不改值；四个价格列不全就不判；没有坏行时原对象原样返回。
+④ `finhack/check/default/default_check.py`：B11 非 `cn_*` 市场不再拿 A 股交易日历判「缺失交易日」（覆盖率 / 应有 / 实际交易日记 null、`calendar_compared=false`，
+HTML 显示「无该市场交易日历，不做缺失比对」）；B12「数据滞后」阈值按表配置（`KEY_TABLES` 可写 `max_lag_days`，否则查 `TABLE_MAX_LAG_DAYS`，
+`astock_finance_*` 120 天、名字带 monthly 的 45 天、带 weekly 的 21 天、`TABLE_MAX_LAG_DAYS` 另列 9 张（mainbz 240、top10 120、cb_call 45……），其余 3 天不变，
+None = 不判（已停采的 `hk_daily`），表状态过期线 / 检查点过期判定 / 检查点进度条用同一套阈值；阈值取自生产库近 3 年相邻日期的最大间隔
+（income 50 / balancesheet 43 / cashflow 81 / forecast 76 / mainbz 92 / index_weekly 13 / cb_call 39 天），再用同一份生产数据实跑复核；
+B16 另 5 处 `'X' in dir()` 改 `globals()`；**报告保存**：第二轮做 HTML 机械转义时把一段 `.format` 模板里的 `{health}` / `{msg}` 换成了
+`{self._e(health)}` / `{self._e(msg)}` → `KeyError: 'self'`，三份报告一份都写不出来且退出码 0——改回 f-string，`_save_reports` 返回成败，`_run` 写不出报告抛
+`UserFacingError`（退出码 4）。
+⑤ 仓外：finhack-dc `time2code.py`（提交 `edd8eca`，未 push）——按代码 1m CSV 写入时丢掉坏行，3 位小数会抹成 0 的非零值改留 8 位小数；
+`demo_project/scripts/daily_check.py`：`daily_check_r2.patch` 落生产（目录名只认 ASCII 数字 9 处 + 回写报告原子替换）。
+
+**为什么:** ① 12-20 起 cn_stock 2026 年 1m parquet 每晚被删后建不出来，回测回落到逐码读 CSV（慢且带坏行）；② 12-21 起 us_stock / hk_stock 也缺；
+盘上存量坏行：1m 整年 parquet 303 万行、按代码 1m CSV 2,297 万行（cn_index 395002.SZ 整只 480/480 行读到 0 价），且每晚由别的进程重建的层在
+写入端修好之前还会带进新的——用户裁决「写入时过滤 + 读取层兜底，两处都做」；④ 12-20 的体检报告 26 条告警里 18 条是「财务表 / 月频表滞后」与
+「非 A 股市场休市日被算成缺失」，健康分被压到 22；本轮用同一份生产数据实跑对照：修前 22 条告警 / 34 分 / 报告没写出来，修后 8 条 / 76 分 / 三份报告写出。
+另：12-21 合入后 `finhack check` 再没存下过报告（dashboard 一直显示 12-20 07:51 的那份，刷新任务却显示成功）。
+⑤ 回源抽样：crypto 两个市场 89/89 行「价格为 0」其实源里是正价格、被 3 位小数抹成 0（低价币 / 期权 / 涡轮），不是无成交。
+
+**判定规则:** `finhack kline cache --market=us_stock --freq=1m --year=2026 -p <项目>` 不再退出码 4；有源文件没建成时退出码 3、没事可做仍 0；
+`get_klines` 的四条路径返回的行情里 OHLC 任一为空或 ≤ 0 的行数为 0；`finhack check` 在有非 `cn_*` 市场时间序列目录的项目上 `data/reports/check_report.{json,md,html}`
+三份都更新、退出码 0，财务表滞后 ≤ 本表阈值不再告警。对赌：`tests/test_kline_cache_batch_schema.py` 6 例 + `test_kline_cache_invalid_args.py` +1（修前 5 红）、
+`tests/test_kline_read_bad_rows.py` 9 例、`tests/test_check_calendar_lag_dirs.py` 25 例（修前 18 红）、`tests/test_check_report_saved.py` 2 例（修前 2 红）；
+finhack-dc `test_time2code_bad_rows.py` 33 例（修前 33 红）。
+
+**回滚:** `cp versions/m3-14-kline-cache-schema-20261221/{default_kline.py.before→finhack/kline/default/, kline_loader.py.before→finhack/core/loader/}`；
+`cp versions/m3-15-readlayer-20261224/data.py.before finhack/library/data.py && cp versions/m3-15-readlayer-20261224/data_center.py.before finhack/trader/backtest/core/`；
+`cp versions/m3-15-check-calendar-lag-20261224/default_check.py.before finhack/check/default/default_check.py`；然后重启 dashboard。
+finhack-dc：`git -C /mnt/ssd2/finhack-dc revert edd8eca`；daily_check：原件在 finhack-m3 任务工作区 `work/repair/backup_m3-15_20261224/daily_check.py.before`。
+
+---
 ## fulltest-m6-r3 — 2026-12-21 做完，2026-12-24 合入 main（全面测试 finhack-m6 第三轮：复权重复因子口径统一 / 预加载配置收紧 / 测试夹具不再废全局 time.sleep；快照于 `versions/fulltest-m6-r3-20261221/`）
 
 **改了什么:** ① `finhack/library/data.py` 逐标的版 `_apply_adjustment` 三处排序改稳定排序（`kind='stable'`）：因子表同一代码同一天有重复行时取靠后的一条，
@@ -83,6 +171,21 @@ CI 的 macOS 结论要等推到远端后的那一轮（Intel 池能否稳定拿�
 
 **没动的:** B195 homepage（仓库 About 里的 Website 仍指向 2023 老 wiki 页名，现为跳转页；需要带 `repo` 范围的 classic 令牌或网页改）；
 演示包 B 仍没有产出（GitHub 托管 runner 在海外，取不到东方财富的数据；要在能访问东财 / 新浪的网络下采）；台账新登记 B209（CI 的 macOS arm64 job 排队 15 分钟被平台取消）。
+
+## fulltest-m1-b11 — 2026-12-21（kline cache 拼错参数假成功 → 报错退出码 4；快照 `fulltest-m1-b11-20261221/`）
+
+**改了什么:** `DefaultKline.cache()` 开工前先校验显式给出的 `year`（4 位数字）/ `market`（框架市场表或磁盘上有目录）/ `freq`（该市场
+`freq_support`），不合法抛 `UserFacingError`——CLI 原样打印、退出码 4、不出 traceback，`/api/run/kline_cache` 的任务随之显示失败。
+另修：显式 year 但该年份目录不存在时 `os.listdir` 只接 PermissionError → FileNotFoundError traceback，改为 WARNING 跳过。
+
+**为什么:** 全面测试 M1 第二轮 B11（独立进程实测）：`kline cache year=abcd` / `freq=5t` 只打 WARNING「没有处理任何数据」然后
+rc=0「K线数据缓存完成」——拼错年份无人知晓，经 dashboard 触发时任务显示成功。用户裁决 A（报错并非零退出）。
+
+**判定规则:** `finhack kline cache year=abcd -p <项目>` 退出码 4 且 stderr 含 `year='abcd'`；`year=2026 market=cn_stock freq=1d`
+（没数据）仍 rc=0。对赌 `tests/test_kline_cache_invalid_args.py` 9 例（含 env -i 子进程实跑）。效果不好按回滚流程恢复：
+`cp versions/fulltest-m1-b11-20261221/finhack_kline_default_default_kline.py.before finhack/kline/default/default_kline.py`。
+
+---
 
 ## seed-collect-followup — 2026-12-24（seed-collect 首跑失败跟进：海外 IP 取不到股票列表 / 工作流假成功 / 空目录校验通过 / 包内布局错；快照于 `versions/seed-collect-followup-20261224/`）
 
@@ -337,6 +440,29 @@ py3.11 job 实测 `test_webui_fulltest.py::test_write_routes_bad_bodies` 报 33 
 股票列表 5930、日历 22 天不变），新增行为只在修后成立。效果不好按回滚流程恢复。
 
 **回滚:** `cp versions/fulltest-m2-d567-20261221/*.before 回原位`（文件名下划线还原路径）+ 重启对应服务。
+
+## fulltest-m5-followup — 2026-12-21（用户裁决「全部按推荐来」；快照于 `versions/fulltest-m5-followup-20261220/`）
+
+**改了什么:**
+1. `finhack/trainer/recorder.py`：`_selftest()` 开头加硬闸 `_assert_temp_db()`——连接名 `finhack` 不是 sqlite 临时库（path 在 /tmp 下）
+   就直接 `RuntimeError`，一条 SQL 都不发（原来对生产 MySQL 建表 + INSERT + DELETE，全面测试登记为 O1）。判定口径
+   `_conn_is_temp()` 与 `DbAdapterFactory.get_adapter` 读同一份 `db.conf`（`Config.get_config('db', conn)`），读不到配置按「不是临时库」处理。
+   同一处把自检用的 `'selftest0'`/`'winmodel0'` 改成 32 位 hex——F2 白名单合入 main 后旧 id 会在 `finish_run`/`record_window` 被拒，
+   自检本来就跑不过（全面测试补收漏项）。
+2. `tests/test_m5_fulltest_entries.py`：+4 例（非临时库拒绝且零 SQL / 临时 sqlite 放行 / 真实配置 fail-closed / 自检 id 过白名单），
+   D1 静态检查改为优先读仓外真身 `/mnt/ssd2/finhack-dev/test/m5/test_m5_units.py`。
+3. 仓外（非本仓）`/mnt/ssd2/finhack-dev/test/m5/test_m5_units.py`：D1 硬闸已应用——`test_recorder` 先过闸，生产配置下打印
+   「跳过（硬闸）」并继续跑其余用例（不再对生产库建表/增删）；窗口模型 id 改 32 hex。备份在快照目录。
+**为什么做:** 用户 12-20 裁决四项全部按推荐执行：① 全面测试分支合入——已由合并整理班完成（`7ef9f93` 已是 main 祖先，本条不重复）；
+② 仓外 M5 单测硬闸 patch 应用；③ O1 `_selftest` 同款硬闸；④ `preds_daily_status.json` 等 07:00 调度恢复（无动作）。
+**验证:** main 工作树 `tests/test_m5_fulltest_entries.py` + `test_fresh_env.py` + trainer 相关 **112 passed**（新增 33 例全绿）；
+变异对赌：去掉 `_selftest` 的闸调用 → 1 failed，还原 → 33 passed；仓外 `test_m5_units.py` 实跑 **18 passed / 0 failed**，
+`test_recorder` 被硬闸跳过（消息含 `type=mysql host=192.168.8.115`）；`recorder._selftest()` 在生产配置下直接拒绝、零 SQL；
+`test_m5_review_fixes` 36/36。
+**行为变化:** `python -m finhack.trainer.recorder`（自检）在生产配置下从「对生产库做 DDL/增删」变为报错退出；要跑自检须把
+`db.conf [finhack]` 指到 /tmp 下的 sqlite。仓外 M5 单测同理。
+**ROLLBACK:** `cp versions/fulltest-m5-followup-20261220/finhack_trainer_recorder.py.before finhack/trainer/recorder.py`；
+仓外文件 `cp versions/fulltest-m5-followup-20261220/test_m5_test_m5_units.py.before /mnt/ssd2/finhack-dev/test/m5/test_m5_units.py`。
 
 ## library-runtime-lazy — 2026-12-21（用户裁决「4 要」；快照于 `versions/library-runtime-lazy-20261221/`）
 
@@ -716,6 +842,34 @@ R7（http 读路径畸形响应）+ 新发现 6 类确定性缺陷；变异抽�
 **ROLLBACK:** `cp versions/m3-11-collector-fix-20261219/*.before` 回对应原位（6 个文件，文件名里的 `_` 对应 `/`）
 + 删 `tests/test_collector_fix_by_date.py`。数据回滚：空壳与 16 个期货文件从备份目录按相对路径 `mv` 回
 `data/market/kline/` 对应位置；cn_cb/2010 用备份目录里的 `codebased_before.tar.gz` 解包覆盖。
+
+## legacy-template-hosts — 2026-12-19（快照于 `versions/legacy-template-hosts-20261219/`；用户裁决，推翻 v20 B173）
+
+**改了什么:**
+1. 项目模板 `finhack/widgets/templates/empty_project/trader/{qmt,sim,miniqmt}/`（40 个文件）移到快照目录（`MANIFEST.md5` 40 行）；
+   模板 `trader/` 只剩 `__init__.py`（项目级覆盖 / 自定义 vendor 的占位）。模板 `data/config/args.conf` 去掉只给 qmt 旧宿主用的 `[trader-qmt]` 段。
+2. 说明同步：模板 `strategy/README.md`（旧宿主一节改成历史说明）、`README.md`（两处）、`docs/回测与策略.md`、`docs/架构与扩展.md`。
+3. 测试：`test_v20_strategy_dirs` / `test_v24_code_gaps` 里「旧宿主目录必须存在」改为「必须不存在」；
+   `test_r14_backtest_fixes::test_qmt_context_default_matches_market_config` 下线（守护的模板 `miniqmt/context.py` 已不存在，
+   基准默认值规则仍由同文件 `test_cli_default_benchmark_comes_from_market_config` 守护）；新增 `tests/test_legacy_hosts_closeout.py`（4 例）。
+4. **BaseLoader 宿主加载失败退出码**：`finhack/core/loader/base_loader.py` 两处裸 `exit()`（退出码 0）→ `sys.exit(1)`
+   + 一行【finhack】说明（「模块里没有类 X」「类 X 实例化 / 调用出错」两条路径）。
+
+**为什么做 / 推翻 B173 的依据:** B173（v20，12-16）决定保留模板里的旧宿主，理由是「框架里没有，删了这些 --vendor 就没了」。
+12-19 用模板真实新建项目实测：`finhack trader run --vendor=qmt|miniqmt` 宿主模块**能加载**（它们早已迁到现行
+`finhack.core.loader.class_loader` 与 `finhack.library.db.DB`，不是 demo_project 里那套 mydb 断链代码），但类只有
+`run(self, args=None)`、没有 `__init__(args)`，与 BaseLoader 契约不符 → `TypeError: QmtTrader() takes no arguments`，
+而且进程**退出码 0**；`--vendor=sim` 因宿主文件名 `qmt_trader.py` 不合约定从来不可达。即：现有文件跑不起来，还以 rc=0
+伪装成功——留在模板里只会让每个新项目带上它；代码在 git 与快照里都可找回。rc=0 是加载器自身的缺陷，一并修掉：
+任何宿主加载失败都不该再被调度当成成功。
+**行为变化:** 新建项目里 `--vendor=qmt|miniqmt|sim` → 「没有供给侧」提示、退出码 2（原来 qmt/miniqmt 是 TypeError + rc=0，
+sim 本就 rc=2）；任何 vendor 的宿主类名不对 / 实例化失败 → 退出码 1（原 0）。已有项目不受影响（自己目录里的副本照旧
+「项目优先」；demo_project 那套已另行归档，见「ml-trainer-review-fix 续二」）。
+**验证:** 全量 pytest `tests/` **1572 passed / 5 skipped / 0 failed**（基线 1535 passed / 2 failed：2 个既有 failed 已由
+71a1da9 修掉；本次净 +4 例）；docs 改动后复跑读文档 / 模板的 14 个测试文件 274 passed；新建项目实测 `--vendor=qmt` → rc=2
+「没有供给侧 'qmt'」；自定义坏宿主（无 `__init__(args)` / 类名不对）→ rc=1 + 说明行（修前 rc=0）。
+**ROLLBACK:** 见 `versions/legacy-template-hosts-20261219/README.md`（3 个目录 mv 回模板 + 9 个 `.before` cp 回原位 + 删新增测试；
+只回滚退出码修复则只 cp base_loader 一行）。
 
 ## m3-10-data-fix — 2026-12-19（纯数据操作，无代码改动；用户裁决 12:20Z；备份在任务工作区，非本仓）
 
@@ -2133,6 +2287,113 @@ selftest 四条均为 shift/delay/fwd 无 delta。
   label 域 delta/shift 负期对称放行且值正确（labels.py 'mv' 契约不变）。
 
 **结果（回填）:** KEEP——修复有效（红→绿）、零回归（数值 20/20 + 既有套件全绿）。
+
+## ml-trainer-review-fix — 2026-12-19（快照于 `versions/ml-trainer-review-fix-20261219/`）
+
+ML 训练模块整体审查修复（审查报告任务 07 `artifacts/ml-trainer-code-review.md`）。
+
+**改了什么:**
+P0 断链（两处，同一条链路）：`Trainer.getPredData` 被 9 处调用点以旧式 3 位置参数
+`getPredData(model_id, start, end)` 调用（框架 `trader/default/function.py:load_preds_data` + 项目内
+qmt/sim/miniqmt/testmodule），对 5 必填签名必 TypeError；且返回 MultiIndex 帧而 `pred()` 用
+`df[['code','time']]` 取列 → KeyError。现 getPredData 内部识别旧式调用并纠偏（首参 32 位 hex）、
+market/freq 缺省取 global_var.args、返回带 time/code 列的帧；`load_preds_data` 改显式关键字调用并按
+`auto_train.algorithm` 分派 lgb / sklearn（rolling run 给明确报错指向 pred 因子）。
+P1 七项：①推理口径统一——getPredData 对 config_json 非空的新模型保 NaN 并回放训练期 processors
+（历史 0 填充模型保留 fillna(0) 旧行为）；②processors 回放新增 MultiIndex 面板入口
+`run_processors_panel`（原直接传 MultiIndex 帧给 cs_mad/cs_ranknorm/ts_zscore 必 KeyError），
+ts_zscore 标 `stateful=True`，日更遇之 skip 并写明原因；③monitor lagged IC 放开 `shift<=3` 限制
+（主流 shift=5/10 模型此前永无 IC 监控）；④search 目标由全验证集「池化 spearman」改为逐日 rank IC
+（原口径被牛熊日截面水平差主导，与 best_valid_rankic 名实不符）；⑤移除 norm 半成品（train 不做 /
+valid 做 / pred 全期统计三口径分叉）；⑥auto_train 入库失败 run 标 `degraded` 而非 `ok`；
+⑦model_id 拼 SQL 前过 `recorder.assert_model_id` 白名单（DB 门面无参数化）。
+P2：早停键名兼容 `early_stopping_rounds`；入参日期统一 `_norm_date` 剥 '-'；`auto_train.param` /
+rolling param 走 `_json_sql_safe`；monitor `_lagged_ic` 收益列名 close→ret、异常与落库失败不再
+`except: pass`；`extract_processors` 上收 processors.py（daily 与 getPredData 共用）。
+
+**真实数据实锤的隐藏 bug（审查读代码未发现）:** `monitor._lagged_ic` 的
+`df[df.index.get_level_values('time')==t0]['close']` 布尔筛选后 MultiIndex (time,code) 两层都保留，
+`c1/c0` 按索引对齐时两边 time 不同、交集为空 → 全 NaN → 恒 `len(j)<30` 返回 None——**lagged IC
+在真实数据上从未算出来过**（单测桩掉本函数时看不出来）。改 `xs(level='time')` 取截面。
+
+**为什么做:** 用户要求「按审查建议修复，充分验证，确保不引入回归」。
+
+**基线（修复前）:** 新增回归测试 `test/m5/test_m5_review_fixes.py` 31 红 / 2 绿；
+pytest 全量 2 failed（test_oob_hardcoded_paths 两例，环境既有）/ 1535 passed / 5 skipped。
+
+**KEEP 判定:** test_m5_review_fixes **36/36**；既有 test_m5_units 23/23；labelEngine / labels /
+processors / recorder 四套 selftest OK；pytest 全量修复后 **2 failed / 1535 passed / 5 skipped
+——与修复前逐项相同，零回归**。
+
+**冒烟/验证（2026-12-19 真实数据）:**
+- load_preds_data 函数级：真实 lgb 模型 29c750df 旧式调用端到端推理，返回含 pred/time/code 且非常数；
+  sklearn 模型分派到 SklearnTrainer.pred。
+- 两条推理路径口径：getPredData→pred 与 pred_daily 对 5577 只票逐票对照 **max|A−B| = 0.0**
+  （临时开 daily_pred、dry_run、验完恢复）。
+- monitor：shift=5 的两个 rolling 模型 lagged IC 首次算出（−0.032 / +0.103）。
+- search 2-trial（300 票真实数据）跑通，best_valid_rankic=0.0111。
+- rolling 日更：12-10 批的 train_windows 最新窗文件定位对两个 rolling run 均有效（审查报告
+  P1#3「rolling 无法日更」为误判，已撤回）。
+
+**未能按原计划验证:** default vendor 旧风格回测——`demo_project/strategy/` 与 `examples/` 已不存在，
+无策略文件即 exit 2；项目内 `trader/{qmt,sim,miniqmt}/function.py` 在 import 阶段因
+`finhack.library.mydb` 缺失而不可加载（既有、demo_project 禁改，另行处理）。
+
+**ROLLBACK:** `cd /data/ssd2/finhack-dev/finhack && for f in versions/ml-trainer-review-fix-20261219/*.before;
+do cp $f <对应路径>; done`（11 文件：trainer/ 10 个 + trader/default/function.py）+ 重启 dashboard。
+注意：带横线日期入参现在规范化后参与 hash，与旧写法训练的同参模型 hash 不同（WebUI 一直传
+无横线日期，不受影响）。
+
+### ml-trainer-review-fix 续 — 旧宿主 function.py 副本下线（2026-12-19，用户裁决选项 0）
+
+**改了什么:** demo_project（非本仓）内三份旧版实盘宿主副本 `trader/{qmt,sim,miniqmt}/function.py` 归档至
+`demo_project/trader/_archive/{qmt,sim,miniqmt}_function.py.legacy-20261219`（附 README + 归档前 md5）。
+原位置不再有该模块——效果等同下线；因 demo_project 不在任何 git 仓库下（物理删除不可恢复），采用
+`.legacy` 后缀归档而非删除，`mv` 回去即可还原。
+**为什么做:** 三份副本 `import` 即失败（`finhack.library.mydb` 自早期提交 eb1f4e3 起已不存在），且其
+`load_preds_data` 含本条目已修复的 P0 断链；用户裁决「迁移到框架版 function.py，下线项目级副本」。
+**冒烟（import，每个对象独立子进程）:** 归档前 旧副本 3/3 FAIL(mydb)、引用方 9/9 FAIL（6 mydb + 3
+`finhack.library.class_loader` 缺失）；归档后 旧副本 3/3 FAIL(module not found)、引用方仍 9/9 FAIL
+（失败点前移）——**无任何模块由可用变为不可用**；框架版 `load_preds_data` 端到端归档前后一致
+（33464 行，pred_std 0.005150146128896241）；test_m5_review_fixes 36/36。
+**不在本次范围（遗留）:** `qmt/ sim/ miniqmt/` 其余文件与 `trader/rqalpha/rqalpha_trader.py` 同根因断链
+（mydb / class_loader），未动；`--vendor=qmt|sim|miniqmt` 本就不可用，下线后报模块找不到。
+**ROLLBACK:** 见 `_archive/README.md`（三条 mv）。
+
+### ml-trainer-review-fix 续二 — 旧版实盘宿主整组归档（2026-12-19，用户裁决选项 0「整组归档」）
+
+**改了什么:** demo_project（非本仓）内 `trader/{qmt,sim,miniqmt}/` 三个目录的全部文件（13+12+12）+
+`trader/rqalpha/rqalpha_trader.py`，共 38 个文件（191,829 字节），镜像移入
+`demo_project/trader/_archive/legacy_hosts_20261219/<原相对路径>.legacy-20261219`（附 `MANIFEST.md5` /
+`MANIFEST.files.tsv`；`__pycache__` 一并移入）；`trader/{qmt,sim,miniqmt}` 移空后 `rmdir`。全程只 `mv` 不删，
+文件内容与 mtime（2025-07-25）未动，md5 38/38 核对一致。
+**为什么做:** 同根因断链——宿主入口第 3 行 `from finhack.library.class_loader import ClassLoader`（已被
+`finhack/core/loader/class_loader.py` 取代）、`calendar.py`/`rqalpha_trader.py` 依赖已不存在的
+`finhack.library.mydb`。归档前冒烟 38 个模块 19 个不可导入（含全部宿主入口），可导入的 19 个只是无业务依赖的
+叶子（`__init__/client/context/dictobj/qmtClient/qmt_pb2*`），框架、test、demo_project 其余目录、finhack-dc
+均无外部引用（`mysql_project/` 有同款副本；本仓项目模板里的 qmt/sim/miniqmt 是**另一套**，见文末更正）。
+**顺带修正的一处遮蔽:** `ClassLoader.get_module` 项目级优先，`finhack trader run --vendor=rqalpha
+--project_path=<demo_project>` 一直加载到旧 `rqalpha_trader.py` 并在 import 处崩——本仓
+`api/functional.py::backtest_vendor_subprocess` 的注释正是为此绕开 CLI。归档后 CLI 落到框架自带的
+`finhack/trader/rqalpha/rqalpha_trader.py`（finhack env 实测到达其策略文件检查）。
+**冒烟（每个对象独立子进程；CLI 用不存在的策略名，只会早退）:** 归档后 38/38 module not found（预期）；保留件
+`trader`、`trader.rqalpha.append_code` 前后均 OK；CLI `--vendor=qmt|miniqmt` 从 rc=1 `class_loader` traceback
+变 rc=2「没有供给侧」提示，`--vendor=sim` 前后同为 rc=2，`--vendor=rqalpha`（finhack-dev env）从 traceback
+变框架「外部引擎 rqalpha 没有安装」提示；对照 `--vendor=backtest` 前后逐字相同（策略不存在 rc=1）；框架版
+`load_preds_data` 前后一致（33464 行，pred_std 0.005150146128896241）；test_m5_review_fixes 36/36；冒烟期间
+demo_project 零新增文件。还原演练（临时目录、README 原样命令）：38/38 md5 一致。
+**未处理（用户裁决 2026-12-19 晚）:** `trader/rqalpha/append_code.py` 保留（孤儿但不碍事）；`mysql_project/` 同款副本不动。
+**更正（同日晚，执行裁决前核实）:** 本条初版写「本仓项目模板 `widgets/templates/empty_project/trader/{qmt,sim,miniqmt}`
+是同一套断链代码、`finhack init` 仍会复制进去」——**错了**，那是按 grep 命中的同名 import 结构推的，没逐文件核对。
+核实（md5 逐文件比对 + 用模板真实新建项目冒烟）：模板这 40 个文件里 33 个与 demo_project 归档件 md5 相同，7 个不同——
+三份 `*_trader.py`（2026-02-03）已迁到现行 `finhack.core.loader.class_loader`，三份 `calendar.py` 已迁到 `finhack.library.db.DB`，
+`miniqmt/context.py`（2026-12-15，R14 基准修复）；模板里**没有** `mydb` / 旧 `class_loader` 依赖。它们是 v20 B173「按决定保留」
+的旧宿主（`tests/test_v20_strategy_dirs.py`、`test_v24_code_gaps.py` 锁住目录存在，`test_r14_backtest_fixes.py` 读模板
+`miniqmt/context.py`）。实际状态是「能 import、跑不起来」：新建项目里 `finhack trader run --vendor=qmt|miniqmt` 加载宿主成功，
+但 `QmtTrader()/MiniqmtTrader()` 无 `__init__(args)`，与 BaseLoader 契约不符 → `TypeError: … takes no arguments`，且进程
+**rc=0**；`--vendor=sim` 因宿主文件名 `qmt_trader.py` 不合约定不可达；三份 `function.py` 与 demo_project 归档件 md5 相同
+（仍含本条目已修的 P0 `load_preds_data` 写法）。用户随后裁决移除——**已执行**，见顶部「legacy-template-hosts」条目（推翻 B173 的依据与找回办法在那里）。
+**ROLLBACK:** 见 `_archive/README.md`（一段 for 循环 mv 回 38 个文件 + `md5sum -c` 校验）。
 
 ## audit-v2-followup — 2026-12-19（快照于 `versions/audit-v2-followup-20261219/`）
 
