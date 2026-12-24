@@ -128,6 +128,10 @@ class DefaultCheck:
         'fund_portfolio': 120,                           # 季频（实测间隔 46）
         'cb_call': 45,                                   # 可转债转股价修正，事件驱动不定期（实测间隔 10~39）
         'hk_daily': None,                                # 已停采（tushare hk_daily 单日配额追不上，港股走 finhack-dc）；库里只剩 2000 年前后的旧行
+        # 已停采：tushare_collector.py 里 concept_detail 的线程登记自 2025-06-11 起是注释状态，夜链每天不采；
+        # 库里只有 2026-12-21 tushare 核查时一次性重建的单日快照（88,790 行、全仓无下游引用）。
+        # 生产 12-24 实测「滞后 4 天」是对一张没人采的表判滞后。若重新启用采集，请同时删掉这一行（有对赌用例盯着）。
+        'astock_market_concept_detail': None,
     }
     DEFAULT_MAX_LAG_DAYS = 3
     FINANCE_MAX_LAG_DAYS = 120

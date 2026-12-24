@@ -115,6 +115,7 @@ class TestB12PerTableLagThreshold:
         ('astock_price_monthly', 46, 1),
         ('fund_portfolio', 60, 0),
         ('hk_daily', 9847, 0),                       # 已停采的表：不判滞后
+        ('astock_market_concept_detail', 4, 0),      # 停采表：夜链不采（线程登记是注释状态），生产 12-24 实测「滞后 4 天」
         ('astock_daily', 3, 0),                      # 日频表：3 天不变
         ('astock_daily', 4, 1),
         ('astock_index_weekly', 13, 0),              # 周频：生产实测间隔 7~13 天
@@ -132,6 +133,20 @@ class TestB12PerTableLagThreshold:
         assert len(hits) == expect, (table, lag, hits)
         if hits:
             assert f'本表阈值 {chk._table_max_lag_days(table)} 天' in hits[0]['message']
+
+    def test_concept_detail_exempt_as_long_as_collection_is_disabled(self, tmp_path, monkeypatch):
+        """豁免与「采集没开」绑定：生产库里这张表只有 2026-12-21 一次性重建的单日快照（88,790 行），
+        tushare_collector.py 里 concept_detail 的线程登记自 2025-06-11 起是注释状态。谁重新启用采集，这条会红，提醒把豁免一并删掉。"""
+        DC, base, kline = _mk(tmp_path, monkeypatch)
+        chk = DC.DefaultCheck(SimpleNamespace())
+        assert chk._table_max_lag_days('astock_market_concept_detail') is None
+        pkg = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(DC.__file__))))     # finhack/check/default/ → finhack/
+        src = os.path.join(pkg, 'collector', 'tushare', 'tushare_collector.py')
+        active = [l for l in open(src, encoding='utf-8').read().splitlines() if not l.lstrip().startswith('#')]
+        assert not any("'concept_detail'" in l for l in active), '采集线程已启用：请删掉 TABLE_MAX_LAG_DAYS 里的豁免'
+        mk = os.path.join(os.path.dirname(src), 'astockmarket.py')
+        assert os.path.exists(src) and os.path.exists(mk), (src, mk)
+        assert 'def concept_detail' in open(mk, encoding='utf-8').read()
 
     def test_key_tables_config_wins(self, tmp_path, monkeypatch):
         DC, base, kline = _mk(tmp_path, monkeypatch)
