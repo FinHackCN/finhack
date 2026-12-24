@@ -182,14 +182,9 @@ class TestB93:
         assert "get('benchmark', 'skip')" in src
         assert benchmark_code('cn_stock') == '000300.SH'
 
-    def test_qmt_context_default_matches_market_config(self):
-        from finhack.library.market_context import benchmark_code
-        import os
-        from finhack.library.utils import Utils
-        p = os.path.join(Utils.get_template_path(), 'trader', 'miniqmt', 'context.py')
-        src = open(p, encoding='utf-8').read()
-        assert "'benchmark':'000001'" not in src and "_default_benchmark" in src
-        assert benchmark_code('cn_stock') == '000300.SH'
+    # test_qmt_context_default_matches_market_config 已下线（2026-12-19）：它守护的是模板 trader/miniqmt/context.py 的
+    # 基准默认值写法，该文件随模板里的 qmt / miniqmt / sim 旧版宿主一并移除（用户裁决，快照在
+    # versions/legacy-template-hosts-20261219/）。基准默认值取 MARKET_CONFIG 的规则仍由上面的用例守护。
 
     def test_missing_benchmark_warning_explains_consequence(self):
         import inspect

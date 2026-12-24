@@ -206,7 +206,7 @@ class MaCrossStrategy:
 | 目录 | 谁在读 | 策略怎么写 |
 |---|---|---|
 | `strategies/{market}/{name}.py` | 回测 `--vendor=backtest`、模拟盘 / 实盘 `--vendor=unitrader`，以及 rqalpha / backtrader 等外部引擎宿主——**新项目只用这个** | 一个由 `__strategy__` 导出的类（上面的写法）；模板自带 `strategies/cn_stock/buyhold.py`、`ma_cross.py`、`ml_topn.py` |
-| `strategy/{name}.py` | **旧版实盘宿主**（不带 `--vendor` 的 `finhack trader run` / `auto`，以及模板 `trader/qmt`、`trader/miniqmt`、`trader/sim` 下 2023 年的项目级宿主）——为还在用旧版的项目保留 | 模块级函数 `initialize(context)`、`run_daily(...)`，即其中的 `DemoStrategy.py` 这类 |
+| `strategy/{name}.py` | **旧版实盘宿主**（不带 `--vendor` 的 `finhack trader run` / `auto`）——为还在用旧版的项目保留；模板曾自带的 `trader/qmt`、`trader/miniqmt`、`trader/sim` 2023 年项目级宿主已于 2026-12-19 移除（跑不起来，见 strategy/README.md） | 模块级函数 `initialize(context)`、`run_daily(...)`，即其中的 `DemoStrategy.py` 这类 |
 
 在新项目里不带 `--vendor` 直接 `finhack trader run`，命令会提示改用 `--vendor=backtest` / `unitrader`（退出码 2）。细节见项目里的 `strategy/README.md`（建项目时一起拷进去）。
 
@@ -351,7 +351,7 @@ versions/ + CHANGELOG.md      每次行为性改动的记录与回滚快照
 │   └── cache/ logs/
 ├── strategies/{market}/      策略（模板自带 buyhold / ma_cross / ml_topn）——回测 / 模拟盘读这里
 ├── strategy/                 旧版实盘宿主的策略目录（新项目不用管，区别见其中 README.md）
-├── trader/                   模板带的旧版宿主项目级副本（qmt / miniqmt / sim）；框架自带的宿主在 finhack/trader/ 下
+├── trader/                   项目级宿主覆盖 / 自定义 vendor 的占位目录（模板不再带 qmt / miniqmt / sim 旧宿主）；框架自带的宿主在 finhack/trader/ 下
 └── indicators/               指标库（模板自带 cn_stock 的全部基础指标）
 ```
 

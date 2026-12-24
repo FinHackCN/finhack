@@ -109,7 +109,11 @@ class BaseLoader():
             
             print("完整错误追踪:", file=sys.stderr)
             traceback.print_exc()
-            exit()
+            # 【2026-12-19】原来这里是裸 exit() → 退出码 0：宿主类名不对（如 QmtTrader 无 __init__(args) 的旧宿主）在调度里
+            # 会被当成成功。改为非 0 退出，并给一行面向用户的说明。
+            print(f"【finhack】{self.module_name} 模块的供给侧 '{self.vendor}' 加载失败：模块里没有类 '{class_name}'"
+                  f"（宿主需按 __init__(args) + run() 的约定实现；写法见 finhack/trader/ 下自带宿主）", file=sys.stderr, flush=True)
+            sys.exit(1)
             
         except Exception as e:
             # 处理其他类型的异常
@@ -123,7 +127,10 @@ class BaseLoader():
             
             print("完整错误追踪:", file=sys.stderr)
             traceback.print_exc()
-            exit()
+            # 【2026-12-19】同上：裸 exit() 退出码 0 → 非 0（实例化失败 = 宿主代码缺陷，不是用户参数问题，按 1 退出）
+            print(f"【finhack】{self.module_name} 模块的供给侧 '{self.vendor}' 加载失败：类 '{class_name}' 实例化 / 调用出错"
+                  f"（{type(e).__name__}: {str(e)[:120]}）；宿主需按 __init__(args) + run() 的约定实现", file=sys.stderr, flush=True)
+            sys.exit(1)
         
     def background(self,args):
         pass

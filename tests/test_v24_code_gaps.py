@@ -54,8 +54,11 @@ class TestB176TemplateRqalpha:
     def test_template_no_longer_ships_the_legacy_rqalpha_host(self):
         legacy = os.path.join(TEMPLATE, 'trader', 'rqalpha')
         assert not os.path.exists(legacy), '模板里的 trader/rqalpha/ 会按「项目优先」遮蔽框架自带的新版 rqalpha 宿主'
-        for d in ('trader/qmt', 'trader/miniqmt', 'trader/sim', 'strategies/cn_stock'):     # 框架里没有的旧宿主照旧保留
-            assert os.path.isdir(os.path.join(TEMPLATE, d)), d
+        # qmt / miniqmt / sim 曾「按决定保留」（B173）；2026-12-19 用户裁决推翻：实测它们与 BaseLoader 契约不符
+        # （类无 __init__(args) → TypeError 且 rc=0），模板不再带，快照在 versions/legacy-template-hosts-20261219/
+        for d in ('trader/qmt', 'trader/miniqmt', 'trader/sim'):
+            assert not os.path.exists(os.path.join(TEMPLATE, d)), d
+        assert os.path.isdir(os.path.join(TEMPLATE, 'strategies/cn_stock'))
 
     def test_new_project_resolves_rqalpha_vendor_to_the_framework_host(self, project):
         """修前：新项目里 trader/rqalpha/rqalpha_trader.py 存在 → ClassLoader 加载的是读 strategy/ 的旧副本。"""
