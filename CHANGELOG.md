@@ -19,8 +19,29 @@
 
 | 版本 | 发布日期 | 含本文件的条目（批次） | 用户向说明 |
 | --- | --- | --- | --- |
-| 未发布（`main`） | — | `ledger-lows-20261224`、`seed-collect-followup` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
+| 未发布（`main`） | — | `fulltest-m6-r3`、`ledger-lows-20261224`、`seed-collect-followup` | 发下一个 Release 时写 `.github/release-notes/<tag>.md` |
 | [`v0.1.0`](https://github.com/FinHackCN/finhack/releases/tag/v0.1.0) | 2026-12-24 | `release-0.1.0` 及其下方的全部条目（首个正式版） | [`v0.1.0.md`](.github/release-notes/v0.1.0.md) |
+
+---
+
+## fulltest-m6-r3 — 2026-12-21 做完，2026-12-24 合入 main（全面测试 finhack-m6 第三轮：复权重复因子口径统一 / 预加载配置收紧 / 测试夹具不再废全局 time.sleep；快照于 `versions/fulltest-m6-r3-20261221/`）
+
+**改了什么:** ① `finhack/library/data.py` 逐标的版 `_apply_adjustment` 三处排序改稳定排序（`kind='stable'`）：因子表同一代码同一天有重复行时取靠后的一条，
+与整表版 `_apply_adjustment_fast`、与 `drop_duplicates(keep='last')` 一致。② `finhack/trader/backtest/core/data_center.py` 预加载配置收紧：`preload_extra_months`
+认整数值的浮点写法（`3.0` / `'3.0'` / `'1e1'`，`2.9` 不猜）；命令行给 `None`（月数给空串）视为没给、不覆盖配置文件（`preload_data=` 空串仍是「关」）；
+`settings` 里的 `None` 落到 `data_config`；月数上限 36（超出告警并按上限）。③ 测试夹具：`tests/conftest.py` 新增 `TimeProxy`（只替换 sleep 的 time 替身）与
+`patch_tushare_collector_no_sleep`（按包里实际有的子模块扫）；4 个测试文件里 11 处「把全局 `time.sleep` 打桩成空操作」的写法全部换掉；
+`finhack/library/db.py` 的 `DB.delete_strictly` 把 `import time` 提到模块顶部（语义不变）。④ 缓存清理线程：`DataInterface` 留线程句柄 `_cleanup_thread`，
+`shutdown()` 等它退出（最多 5 秒）再关线程池。
+**为什么:** ① 是全面测试第二轮登记的 B4：两版复权对「同码同日重复」取哪一条不一致（逐标的版用默认快排，结果看数据）。② 是 B5：配置写法的边界原来要么误判、
+要么被命令行空值盖掉、要么没有上限。③④ 是第三轮查「整份全量卡住」：每个 `DataInterface` 实例一条关不掉的清理线程 + 采集器用例夹具废掉全局 `time.sleep`，
+打桩期间醒来的清理线程集体空转（faulthandler 栈：85 条线程都在 `cleanup_expired`）。Event.wait 计时这一修法 2026-12-22 已由 `cleanroom-walkthrough` 批先行落地
+（同一个根因），本批合并时保留那条实现，只并入句柄与等待退出。
+**判定规则:** `tests/test_fulltest_m6_r3_20261221.py` 32 例——`shutdown()` 之后清理线程必须退出；全局 `time.sleep` 被打成空操作时清理线程 0.3 秒内不得空转
+（修前 71,722 次）；整表版 == 逐标的版 == 「保留靠后一条」的去重表；预加载配置 25 例参数化；夹具覆盖采集器包里每个自己 `import time` 的子模块
+（换回写死的子模块清单即红）。另 `tests/test_v19_data_safety.py` 1 例守卫：夹具运行期间全局 `time.sleep` 必须还是原函数。
+**行为变化:** 因子表同码同日重复时逐标的版取哪一条（生产因子表实测 0 重复，现网结果不变）；预加载配置的边界写法；`shutdown()` 最多多等 5 秒。其余是测试。
+**回滚:** 按 `versions/fulltest-m6-r3-20261221/README.md` 里的 9 行命令还原（`.before` 是 2026-12-24 合并前 main 的版本），再 `pip install -e .`、预检后重启 dashboard。
 
 ---
 

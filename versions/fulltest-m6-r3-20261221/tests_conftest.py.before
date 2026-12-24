@@ -66,6 +66,18 @@ def _make_context(market='cn_stock', freq='1d', cash=1000000.0):
     }
 
 
+@pytest.fixture(autouse=True)
+def _reset_db_breaker():
+    """【2026-12-23】dbMonitor 的跳闸状态是进程级的（finhack/library/monitor.py 的 _DB_BREAKER：60 秒内同一 host:port/库的
+    库调用直接抛「数据库连不上」）。模拟「库连不上」的用例会把真实测试配置（127.0.0.1:3307/finhack）的跳闸留给后面的用例——
+    全量里 test_mysql_adapter_select_one 的假连接用例就被它波及（单跑 18 绿、全量 4 红）。每条用例前后都清空；
+    跳闸本身的时序在 tests/test_db_unavailable_fast_fail.py 里单测。"""
+    from finhack.library import monitor
+    monitor._DB_BREAKER.clear()
+    yield
+    monitor._DB_BREAKER.clear()
+
+
 @pytest.fixture
 def cn_stock_tc():
     """TradeCenter with cn_stock context."""

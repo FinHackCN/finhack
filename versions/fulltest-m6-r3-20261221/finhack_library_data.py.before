@@ -19,7 +19,7 @@ from datetime import datetime, date, timedelta
 from typing import Dict, List, Any, Optional, Union, Tuple
 from enum import Enum
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed, wait, ALL_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, wait, ALL_COMPLETED
 import time
 
 import pandas as pd
@@ -549,26 +549,33 @@ class DataInterface:
             logger.warning(f"预加载复权因子数据失败: {e}")
     
     def _start_cache_cleanup(self):
-        """启动缓存清理任务"""
+        """启动缓存清理任务（每个项目实例一个守护线程，按 cleanup_interval 清过期缓存）。
+
+        【2026-12-22 文档走查】等待改用 Event.wait，两点：
+        ① shutdown() 时能真正停下——原来是 `while True` 的守护线程，接口关了它还在跑，每个项目实例留一个；
+        ② 不受 `time.sleep` 被替换的影响——有的测试会把 time.sleep 整体换成空函数（tests/test_v19_data_safety.py
+          的采集器用例），存活的清理线程就变成忙等：全量测试跑到那里时进程里有二十几个这样的线程，
+          主线程十分钟才走完一段本来 0.2 秒的代码。Event.wait 不走 time.sleep。
+        """
+        self._cleanup_stop = threading.Event()
+
         def cleanup_task():
-            while True:
+            while not self._cleanup_stop.wait(self.cache_config['cleanup_interval']):
                 try:
-                    time.sleep(self.cache_config['cleanup_interval'])
-                    
                     total_cleaned = 0
                     total_cleaned += self.kline_cache.cleanup_expired()
                     total_cleaned += self.factor_cache.cleanup_expired()
                     total_cleaned += self.reference_cache.cleanup_expired()
                     total_cleaned += self.calendar_cache.cleanup_expired()
                     total_cleaned += self.metadata_cache.cleanup_expired()
-                    
+
                     if total_cleaned > 0:
                         logger.debug(f"清理过期缓存条目: {total_cleaned}")
-                        
+
                 except Exception as e:
                     logger.error(f"缓存清理任务异常: {e}")
-        
-        cleanup_thread = threading.Thread(target=cleanup_task, daemon=True)
+
+        cleanup_thread = threading.Thread(target=cleanup_task, daemon=True, name='finhack-cache-cleanup')
         cleanup_thread.start()
     
     def _generate_cache_key(self, *args) -> str:
@@ -882,17 +889,19 @@ class DataInterface:
             #   码数适中，定点读显著快于整表读）。
             # 整表读保留: cn_future（按 base code 匹配需上游过滤）、global_cryptoswap
             #   （单文件 ~92MB/92万行/多块布局，定点读索引开销反而不划算，整表读更稳）。
+            # 【B83 2026-12-24】按下标顺序收结果（而不是 as_completed 的完成顺序）：下面的去重「保留最后一条」
+            # 要有确定的含义——按月份顺序排在后面的文件赢，与 codebased 路径的 keep='last' 同口径。
             codes_for_read = None if market in ('cn_future', 'global_cryptoswap') else codes
             futures = []
-            for (year, month), dates in monthly_groups.items():
+            for (year, month), dates in sorted(monthly_groups.items()):
                 future = self.thread_pool.submit(
                     self._load_month_timebased, year, month, dates, market, freq, fields, codes_for_read
                 )
-                futures.append(future)
+                futures.append(((year, month), future))
             
             # 合并结果
             all_data = []
-            for future in as_completed(futures):
+            for (year, month), future in futures:
                 try:
                     month_data = future.result()
                     if not month_data.empty:
@@ -913,14 +922,23 @@ class DataInterface:
                             filtered_data = filtered_data.set_index(['time', 'code'])
                         else:
                             filtered_data = month_data[month_data.index.get_level_values(1).isin(codes)]
-                        all_data.append(filtered_data)
+                        all_data.append(((year, month), filtered_data))
                 except UserFacingError:
                     raise
                 except Exception as e:
                     logger.error(f"加载月份数据失败: {e}")
             
             if all_data:
-                result = pd.concat(all_data, ignore_index=False)
+                result = pd.concat([d for _, d in sorted(all_data, key=lambda x: x[0])], ignore_index=False)
+                # 【B83】同一 (time, code) 去重——与 codebased 主路径同口径（那边合并后一直有 drop_duplicates 兜底，
+                # 这边没有）：日文件里同一行被追加两次、或某天的文件里带着别的日期的行时，原来会重复计数
+                # （成交量翻倍、收益算错、回测撮合重复）。没有重复时不动数据。
+                dup_mask = result.index.duplicated(keep='last')
+                if bool(dup_mask.any()):
+                    n_dup = int(dup_mask.sum())
+                    result = result[~dup_mask]
+                    logger.warning(f"[Timebased] 同一 (time, code) 重复 {n_dup} 行，已去重（保留最后一条）："
+                                   f"market={market}, freq={freq}, {start_date}~{end_date}")
                 # 按日期和股票代码排序
                 result.sort_index(inplace=True)
                 return result
@@ -3246,7 +3264,9 @@ class DataInterface:
         }
     
     def shutdown(self):
-        """关闭数据接口"""
+        """关闭数据接口（缓存清理线程一并停下）"""
+        if getattr(self, '_cleanup_stop', None) is not None:
+            self._cleanup_stop.set()
         self.thread_pool.shutdown(wait=True)
         self.clear_cache()
         logger.info("数据接口已关闭")
